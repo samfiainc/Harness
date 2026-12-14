@@ -1,0 +1,243 @@
+//! Delegation to sub-agents through the `task` tool.
+
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+
+use async_trait::async_trait;
+use futures::stream;
+use harness_core::{Role, RuntimeConfig, ToolCall, Usage};
+use harness_provider::{
+    CompletionRequest, ModelProvider, ProviderError, ProviderStream, StopReason, StreamEvent,
+    text_response,
+};
+use harness_runtime::{
+    Agent, MemoryStore, PermissionMode, Permissions, SessionStore, TASK_TOOL, builtin_subagents,
+};
+use harness_tools::{Checkpoint, Workspace, standard_registry};
+use serde_json::json;
+use tempfile::tempdir;
+use tokio_util::sync::CancellationToken;
+
+/// Replays scripted turns in order and records every request.
+struct Script {
+    turns: Mutex<VecDeque<Vec<StreamEvent>>>,
+    requests: Mutex<Vec<CompletionRequest>>,
+}
+
+impl Script {
+    fn new(turns: impl IntoIterator<Item = Vec<StreamEvent>>) -> Arc<Self> {
+        Arc::new(Self {
+            turns: Mutex::new(turns.into_iter().collect()),
+            requests: Mutex::default(),
+        })
+    }
+
+    fn requests(&self) -> Vec<CompletionRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ModelProvider for Script {
+    fn id(&self) -> &str {
+        "script"
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+        _: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.requests.lock().unwrap().push(request);
+        let events = self.turns.lock().unwrap().pop_front().expect("script ran out of turns");
+        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+    }
+}
+
+fn calls(calls: impl IntoIterator<Item = ToolCall>) -> Vec<StreamEvent> {
+    calls
+        .into_iter()
+        .map(StreamEvent::ToolCall)
+        .chain([StreamEvent::Done(StopReason::ToolUse)])
+        .collect()
+}
+
+fn task(agent: &str, prompt: &str) -> ToolCall {
+    ToolCall::new(TASK_TOOL, json!({"description": "do a thing", "prompt": prompt, "agent": agent}))
+}
+
+fn usage(input: u64, output: u64) -> Usage {
+    Usage { input_tokens: input, output_tokens: output, ..Usage::default() }
+}
+
+#[tokio::test]
+async fn explore_runs_in_a_fresh_read_only_context_and_reports_back() {
+    let temp = tempdir().unwrap();
+    std::fs::write(temp.path().join("answer.txt"), "forty-two").unwrap();
+    let provider = Script::new([
+        calls([task("explore", "What is in answer.txt?")]),
+        calls([ToolCall::new("read_file", json!({"path": "answer.txt"}))]),
+        text_response("answer.txt contains forty-two (answer.txt:1).", usage(100, 10)),
+        text_response("The answer is forty-two.", usage(30, 5)),
+    ]);
+    let store = Arc::new(MemoryStore::new());
+    let agent =
+        Agent::new(provider.clone(), store.clone(), standard_registry(), RuntimeConfig::default())
+            .with_subagents(builtin_subagents());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    let report =
+        agent.run(&mut session, "find the answer", CancellationToken::new()).await.unwrap();
+    assert_eq!(report.response, "The answer is forty-two.");
+    assert_eq!(report.usage, usage(130, 15), "sub-agent tokens are charged to the parent run");
+
+    // The parent sees only the report, not the sub-agent's tool traffic.
+    let result = &session.messages[2];
+    assert_eq!(result.role, Role::Tool);
+    assert_eq!(result.text(), "answer.txt contains forty-two (answer.txt:1).");
+    assert_eq!(result.metadata["structured"]["agent"], "explore");
+    assert_eq!(session.messages.len(), 4);
+
+    let requests = provider.requests();
+    let parent_tools: Vec<&str> = requests[0].tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert!(parent_tools.contains(&TASK_TOOL));
+    assert!(parent_tools.contains(&"write_file"));
+    let child = &requests[1];
+    let child_tools: Vec<&str> = child.tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert!(child_tools.contains(&"read_file"));
+    assert!(!child_tools.contains(&"write_file"), "explore is read-only");
+    assert!(!child_tools.contains(&TASK_TOOL), "sub-agents cannot delegate further");
+    assert!(child.messages[0].text().contains("read-only research sub-agent"));
+    assert_eq!(child.messages.len(), 2, "the child starts from a fresh context");
+    assert_eq!(child.messages[1].text(), "What is in answer.txt?");
+
+    // The child session is durable and linked to its parent.
+    let sessions = store.list().await.unwrap();
+    assert_eq!(sessions.len(), 2);
+    let child_session =
+        store.load(sessions.iter().find(|s| s.id != session.id).unwrap().id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(child_session.id).unwrap(),
+        result.metadata["structured"]["session_id"]
+    );
+    assert_eq!(child_session.parent_id, Some(session.id));
+    assert_eq!(child_session.title, "↳ explore: do a thing");
+}
+
+#[tokio::test]
+async fn sub_agent_edits_land_in_the_parent_checkpoint() {
+    let temp = tempdir().unwrap();
+    let checkpoints = tempdir().unwrap();
+    std::fs::write(temp.path().join("file.txt"), "original").unwrap();
+    let provider = Script::new([
+        calls([task("general", "Rewrite file.txt")]),
+        calls([ToolCall::new("write_file", json!({"path": "file.txt", "content": "rewritten"}))]),
+        text_response("Rewrote file.txt.", Usage::default()),
+        text_response("Done.", Usage::default()),
+    ]);
+    let agent = Agent::new(
+        provider,
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    )
+    .with_checkpoint_root(checkpoints.path())
+    .with_subagents(builtin_subagents());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    let report = agent.run(&mut session, "rewrite", CancellationToken::new()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(temp.path().join("file.txt")).unwrap(), "rewritten");
+    let restored = Checkpoint::restore(
+        checkpoints.path(),
+        &Workspace::new(temp.path()).unwrap(),
+        report.checkpoint_id.unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.restored, vec!["file.txt"]);
+    assert_eq!(std::fs::read_to_string(temp.path().join("file.txt")).unwrap(), "original");
+}
+
+#[tokio::test]
+async fn sub_agents_obey_the_parents_permissions() {
+    let temp = tempdir().unwrap();
+    let provider = Script::new([
+        calls([task("general", "Create new.txt")]),
+        calls([ToolCall::new("write_file", json!({"path": "new.txt", "content": "x"}))]),
+        text_response("I was not permitted to write.", Usage::default()),
+        text_response("Could not do it.", Usage::default()),
+    ]);
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    )
+    .with_permissions(Permissions::new(PermissionMode::Ask))
+    .with_subagents(builtin_subagents());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    agent.run(&mut session, "go", CancellationToken::new()).await.unwrap();
+    assert!(!temp.path().join("new.txt").exists());
+    let child_saw = provider.requests()[2].messages.last().unwrap().text();
+    assert!(child_saw.contains("Permission denied"), "{child_saw}");
+}
+
+#[tokio::test]
+async fn invalid_delegations_are_reported_to_the_model() {
+    let temp = tempdir().unwrap();
+    let provider = Script::new([
+        calls([
+            task("wizard", "do magic"),
+            ToolCall::new(TASK_TOOL, json!({"description": "x", "prompt": "  "})),
+        ]),
+        text_response("ok", Usage::default()),
+    ]);
+    let agent = Agent::new(
+        provider,
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    )
+    .with_subagents(builtin_subagents());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    agent.run(&mut session, "go", CancellationToken::new()).await.unwrap();
+    let unknown = session.messages[2].text();
+    assert!(unknown.contains("unknown agent `wizard`"), "{unknown}");
+    assert!(unknown.contains("explore, general"), "{unknown}");
+    assert!(session.messages[3].text().contains("prompt must not be empty"));
+}
+
+#[tokio::test]
+async fn a_step_limited_sub_agent_returns_a_flagged_partial_report() {
+    let temp = tempdir().unwrap();
+    std::fs::write(temp.path().join("a.txt"), "a").unwrap();
+    let mut types = builtin_subagents();
+    types[0].max_steps = 1;
+    let provider = Script::new([
+        calls([task("explore", "look around")]),
+        vec![
+            StreamEvent::TextDelta("Still looking.".into()),
+            StreamEvent::ToolCall(ToolCall::new("read_file", json!({"path": "a.txt"}))),
+            StreamEvent::Done(StopReason::ToolUse),
+        ],
+        text_response("Partial.", Usage::default()),
+    ]);
+    let agent = Agent::new(
+        provider,
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    )
+    .with_subagents(types);
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    agent.run(&mut session, "go", CancellationToken::new()).await.unwrap();
+    let report = session.messages[2].text();
+    assert!(report.starts_with("Still looking."), "{report}");
+    assert!(report.contains("hit its step limit"), "{report}");
+}
