@@ -5,6 +5,7 @@
 mod anthropic;
 mod error;
 mod mock;
+mod ollama;
 mod openai;
 mod provider;
 mod types;
@@ -12,6 +13,7 @@ mod types;
 pub use anthropic::AnthropicProvider;
 pub use error::{ProviderError, ProviderErrorKind};
 pub use mock::{ScriptedProvider, text_response};
+pub use ollama::OllamaProvider;
 pub use openai::OpenAiProvider;
 pub use provider::ModelProvider;
 pub use types::{CompletionRequest, ProviderStream, StopReason, StreamEvent};
