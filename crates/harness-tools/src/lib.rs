@@ -9,6 +9,7 @@ mod list_files;
 mod read_file;
 mod registry;
 mod run_command;
+mod search;
 mod tool;
 mod workspace;
 mod write_file;
@@ -19,6 +20,7 @@ pub use list_files::ListFiles;
 pub use read_file::ReadFile;
 pub use registry::ToolRegistry;
 pub use run_command::RunCommand;
+pub use search::SearchContent;
 pub use tool::{SharedTool, Tool, ToolContext, ToolOutput};
 pub use workspace::Workspace;
 pub use write_file::WriteFile;
@@ -31,5 +33,6 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(WriteFile).expect("write_file registration");
     registry.register(EditFile).expect("edit_file registration");
     registry.register(RunCommand).expect("run_command registration");
+    registry.register(SearchContent).expect("search_content registration");
     registry
 }

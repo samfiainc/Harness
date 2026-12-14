@@ -12,6 +12,7 @@ repository.workspace = true
 harness-core = { path = "../harness-core" }
 async-trait.workspace = true
 ignore = "0.4"
+regex = "1.12"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
