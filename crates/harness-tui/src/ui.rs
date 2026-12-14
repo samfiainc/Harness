@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     APPROVAL_OPTIONS, AppState, ApprovalModal, COMMANDS, CompletionKind, InputState, Overlay,
-    RunState, SessionPicker, Theme, TranscriptView, diff,
+    RunState, SessionPicker, Theme, TranscriptView, diff, keymap,
     text::{self, display_width, wrap_spans},
     tools,
     transcript::SPINNER,
@@ -21,27 +21,6 @@ use crate::{
 const MAX_INPUT_ROWS: usize = 8;
 /// Rows of a completion popup.
 const MAX_POPUP_ROWS: usize = 8;
-
-/// Key bindings shown by `/help`, as (keys, action).
-pub(crate) const KEY_HELP: &[(&str, &str)] = &[
-    ("Enter", "send (queues while a run is active)"),
-    ("Shift+Enter  Alt+Enter  Ctrl+J", "new line"),
-    ("Esc", "interrupt run / close popup / clear input"),
-    ("Ctrl+C", "interrupt run; press again to quit"),
-    ("Ctrl+D", "quit when the input is empty"),
-    ("Up  Down", "move between lines; prompt history"),
-    ("Ctrl+A  Ctrl+E  Home  End", "start / end of line"),
-    ("Alt+B  Alt+F  Ctrl+Left  Ctrl+Right", "previous / next word"),
-    ("Ctrl+K  Ctrl+U  Ctrl+W  Alt+D", "kill to end / to start / word back / word forward"),
-    ("Ctrl+Y", "yank the last kill"),
-    ("Tab", "accept the highlighted completion"),
-    ("PageUp  PageDown  mouse wheel", "scroll the transcript"),
-    ("Ctrl+Home  Ctrl+End", "jump to the top / follow the end"),
-    ("Ctrl+O", "expand or collapse tool output (or click a card)"),
-    ("Ctrl+T", "show or hide thinking"),
-    ("Ctrl+L", "redraw the screen"),
-    ("Ctrl+Z", "suspend to the shell"),
-];
 
 /// Draws one frame of the whole interface into `frame`.
 ///
@@ -83,12 +62,15 @@ pub fn draw(
     } else {
         match state.overlay() {
             Overlay::None => None,
-            Overlay::Help => {
-                draw_help(frame, area, &theme);
-                Some(None)
-            }
+            Overlay::Help => None,
             Overlay::Sessions(picker) => Some(draw_sessions(frame, area, picker, &theme)),
         }
+    };
+    let modal_cursor = if state.approval().is_none() && *state.overlay() == Overlay::Help {
+        draw_help(frame, area, state, &theme);
+        Some(None)
+    } else {
+        modal_cursor
     };
     // A modal owns the cursor (or hides it); otherwise it sits in the editor.
     let position = modal_cursor.unwrap_or(cursor).filter(|position| area.contains(*position))?;
@@ -586,22 +568,17 @@ fn draw_approval(
     inner.contains(position).then_some(position)
 }
 
-fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let width = area.width.saturating_sub(2).clamp(1, 92);
-    let inner_width = usize::from(width.saturating_sub(4)).max(1);
-    let key_width = KEY_HELP
+/// The help overlay's content: commands, then the key table section by section.
+fn help_lines(inner_width: usize, theme: &Theme) -> Vec<Line<'static>> {
+    let sections = keymap::help_sections();
+    let left_width = sections
         .iter()
-        .map(|(keys, _)| display_width(keys))
+        .flat_map(|(_, rows)| rows.iter().map(|(keys, _)| display_width(keys)))
+        .chain(COMMANDS.iter().map(|spec| display_width(&spec.usage())))
         .max()
         .unwrap_or(0)
         .min(inner_width / 2);
-    let command_width = COMMANDS
-        .iter()
-        .map(|spec| display_width(&spec.usage()))
-        .max()
-        .unwrap_or(0)
-        .min(inner_width / 2);
-    let row = |left: &str, left_width: usize, right: &str| -> Line<'static> {
+    let row = |left: &str, right: &str| -> Line<'static> {
         let left = text::truncate(left, left_width);
         let pad = left_width - display_width(&left) + 2;
         let right = text::truncate(right, inner_width.saturating_sub(left_width + 2));
@@ -612,12 +589,36 @@ fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
         ])
     };
     let mut lines = vec![Line::styled(" Commands", theme.heading)];
-    lines.extend(COMMANDS.iter().map(|spec| row(&spec.usage(), command_width, spec.summary)));
-    lines.push(Line::default());
-    lines.push(Line::styled(" Keys", theme.heading));
-    lines.extend(KEY_HELP.iter().map(|(keys, action)| row(keys, key_width, action)));
-    lines.push(Line::default());
-    lines.push(Line::styled(" press any key to close", theme.dim));
+    lines.extend(COMMANDS.iter().map(|spec| row(&spec.usage(), spec.summary)));
+    for (title, rows) in sections {
+        lines.push(Line::default());
+        lines.push(Line::styled(format!(" Keys · {title}"), theme.heading));
+        lines.extend(rows.iter().map(|(keys, help)| row(keys, help)));
+    }
+    lines
+}
+
+fn draw_help(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
+    let width = area.width.saturating_sub(2).clamp(1, 96);
+    let inner_width = usize::from(width.saturating_sub(4)).max(1);
+    let mut lines = help_lines(inner_width, theme);
+    // Borders and the footer take three rows; the rest scrolls.
+    let room = usize::from(area.height).saturating_sub(3).max(1);
+    let max_scroll = lines.len().saturating_sub(room);
+    state.clamp_help_scroll(max_scroll);
+    let scroll = state.help_scroll();
+    let total = lines.len();
+    lines = lines.into_iter().skip(scroll).take(room).collect();
+    let footer = if max_scroll == 0 {
+        " esc close".to_owned()
+    } else {
+        format!(
+            " ↑↓ PageUp PageDown scroll · esc close · {}–{} of {total}",
+            scroll + 1,
+            scroll + lines.len()
+        )
+    };
+    lines.push(Line::styled(text::truncate(&footer, inner_width + 1), theme.dim));
     draw_modal(frame, area, "Help", lines, width, theme);
 }
 
@@ -894,7 +895,23 @@ mod tests {
         for spec in COMMANDS {
             assert!(text.contains(&format!("/{}", spec.name)), "{}", spec.name);
         }
-        assert!(text.contains("Ctrl+O") && text.contains("press any key"));
+        assert!(text.contains("Keys · Prompt") && text.contains("esc close"), "{text}");
+        assert!(text.contains("1–41 of"), "a long help says where it is: {text}");
+
+        // Every row of the key table can be reached by scrolling.
+        let mut seen = String::new();
+        for _ in 0..40 {
+            seen.push_str(&screen(&mut state, 100, 24).join("\n"));
+            state.scroll_help(10);
+        }
+        for (title, rows) in keymap::help_sections() {
+            assert!(seen.contains(title), "{title}");
+            for (keys, help) in rows {
+                assert!(seen.contains(&keys) && seen.contains(help), "{keys}: {help}");
+            }
+        }
+        let last = screen(&mut state, 100, 24).join("\n");
+        assert!(last.contains("Shift+drag"), "scrolling stops at the end: {last}");
 
         let choices = (0..30)
             .map(|n| SessionChoice {

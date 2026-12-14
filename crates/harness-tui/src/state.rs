@@ -286,6 +286,7 @@ pub struct AppState {
 
     approvals: VecDeque<ApprovalModal>,
     overlay: Overlay,
+    help_scroll: usize,
     theme: Theme,
     show_thinking: bool,
     expand_tools: bool,
@@ -326,6 +327,7 @@ impl AppState {
             scroll: ScrollState::following(),
             approvals: VecDeque::new(),
             overlay: Overlay::None,
+            help_scroll: 0,
             theme: Theme::default(),
             show_thinking: false,
             expand_tools: false,
@@ -900,6 +902,23 @@ impl AppState {
 
     pub fn set_overlay(&mut self, overlay: Overlay) {
         self.overlay = overlay;
+        self.help_scroll = 0;
+    }
+
+    /// First row of the help overlay that is shown.
+    #[must_use]
+    pub const fn help_scroll(&self) -> usize {
+        self.help_scroll
+    }
+
+    /// Scrolls the help overlay by `rows` (negative is up). The render layer clamps the
+    /// position to the help's length with [`AppState::clamp_help_scroll`].
+    pub fn scroll_help(&mut self, rows: isize) {
+        self.help_scroll = self.help_scroll.saturating_add_signed(rows);
+    }
+
+    pub fn clamp_help_scroll(&mut self, max: usize) {
+        self.help_scroll = self.help_scroll.min(max);
     }
 
     // --- preferences --------------------------------------------------------------

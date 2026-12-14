@@ -23,6 +23,7 @@ mod gitinfo;
 mod highlight;
 mod history;
 mod input;
+mod keymap;
 mod keys;
 mod markdown;
 mod state;

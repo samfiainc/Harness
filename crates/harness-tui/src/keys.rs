@@ -12,6 +12,7 @@ use harness_core::SessionId;
 use crate::{
     AppState, ApprovalChoice, ApprovalResponse, Command, NoticeLevel, Overlay, RunState,
     Submission, TranscriptView,
+    keymap::{self, Context, KeyAction},
 };
 
 /// Lines scrolled per mouse wheel notch.
@@ -97,13 +98,89 @@ fn paste(state: &mut AppState, pasted: &str) {
 }
 
 fn handle_key(key: KeyEvent, state: &mut AppState, page_height: usize) -> Action {
-    let control = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let prompt_empty = state.input().is_empty();
+    let find = |context| keymap::lookup(context, &key, prompt_empty);
 
-    // Bindings that work everywhere, including under modals.
-    match key.code {
-        KeyCode::Char('c') if control => {
+    // The help overlay scrolls with the keys that otherwise scroll the transcript.
+    if *state.overlay() == Overlay::Help && state.approval().is_none() {
+        if let Some(action) = find(Context::Help).or_else(|| find(Context::Global)) {
+            return perform(action, key, state, page_height);
+        }
+        state.set_overlay(Overlay::None);
+        return Action::None;
+    }
+    if let Some(action) = find(Context::Global) {
+        return perform(action, key, state, page_height);
+    }
+    if let Some(modal) = state.approval() {
+        let context =
+            if modal.feedback().is_some() { Context::Feedback } else { Context::Approval };
+        return match find(context) {
+            Some(action) => perform(action, key, state, page_height),
+            None => {
+                type_into_feedback(key, state);
+                Action::None
+            }
+        };
+    }
+    if matches!(state.overlay(), Overlay::Sessions(_)) {
+        return match find(Context::Sessions) {
+            Some(action) => perform(action, key, state, page_height),
+            None => {
+                if let (Overlay::Sessions(picker), KeyCode::Char(character)) =
+                    (state.overlay_mut(), key.code)
+                    && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                {
+                    picker.push_filter(character);
+                }
+                Action::None
+            }
+        };
+    }
+    if state.completion().is_some()
+        && let Some(action) = find(Context::Completion)
+    {
+        return perform(action, key, state, page_height);
+    }
+    match find(Context::Prompt) {
+        Some(action) => perform(action, key, state, page_height),
+        None => {
+            if let KeyCode::Char(character) = key.code
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+            {
+                if !state.input_mut().insert(character) {
+                    state.push_notice(NoticeLevel::Warning, "the prompt is full");
+                }
+                state.refresh_completion();
+            }
+            Action::None
+        }
+    }
+}
+
+/// Typing into the approval modal's feedback line.
+fn type_into_feedback(key: KeyEvent, state: &mut AppState) {
+    let KeyCode::Char(character) = key.code else { return };
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return;
+    }
+    if let Some(feedback) = state.approval_mut().and_then(|modal| modal.feedback_mut()) {
+        feedback.insert(character);
+        // The modal shows one line: keep the cursor at the end.
+        feedback.buffer_end();
+    }
+}
+
+/// Carries out a bound key's action.
+fn perform(action: KeyAction, key: KeyEvent, state: &mut AppState, page_height: usize) -> Action {
+    let page = page_height.saturating_sub(1).max(1);
+    // Whether the prompt's text or cursor changed, so the completion popup must follow.
+    let mut edited = false;
+    match action {
+        // --- anywhere ---
+        KeyAction::Interrupt => {
             return match state.run_state() {
                 RunState::Running => Action::Cancel,
                 RunState::Cancelling => Action::Quit,
@@ -116,181 +193,187 @@ fn handle_key(key: KeyEvent, state: &mut AppState, page_height: usize) -> Action
                 RunState::Idle => Action::Quit,
             };
         }
-        KeyCode::Char('z') if control => return Action::Suspend,
-        KeyCode::Char('l') if control => return Action::Redraw,
-        KeyCode::PageUp => {
-            state.scroll_mut().up(page_height.saturating_sub(1).max(1));
-            return Action::None;
-        }
-        KeyCode::PageDown => {
-            state.scroll_mut().down(page_height.saturating_sub(1).max(1));
-            return Action::None;
-        }
-        KeyCode::Home if control => {
-            state.scroll_mut().top();
-            return Action::None;
-        }
-        KeyCode::End if control => {
-            state.scroll_mut().bottom();
-            return Action::None;
-        }
-        KeyCode::Up if shift => {
-            state.scroll_mut().up(1);
-            return Action::None;
-        }
-        KeyCode::Down if shift => {
-            state.scroll_mut().down(1);
-            return Action::None;
-        }
-        _ => {}
-    }
+        KeyAction::Suspend => return Action::Suspend,
+        KeyAction::Redraw => return Action::Redraw,
+        KeyAction::PageUp => state.scroll_mut().up(page),
+        KeyAction::PageDown => state.scroll_mut().down(page),
+        KeyAction::ScrollTop => state.scroll_mut().top(),
+        KeyAction::ScrollBottom => state.scroll_mut().bottom(),
+        KeyAction::ScrollLineUp => state.scroll_mut().up(1),
+        KeyAction::ScrollLineDown => state.scroll_mut().down(1),
 
-    if state.approval().is_some() {
-        return approval_key(key, state);
-    }
-    match state.overlay() {
-        Overlay::Help => {
-            state.set_overlay(Overlay::None);
-            return Action::None;
-        }
-        Overlay::Sessions(_) => return sessions_key(key, state),
-        Overlay::None => {}
-    }
-
-    if state.completion().is_some() {
-        match key.code {
-            KeyCode::Up => {
-                state.completion_mut().map(crate::Completion::select_previous);
-                return Action::None;
-            }
-            KeyCode::Down => {
-                state.completion_mut().map(crate::Completion::select_next);
-                return Action::None;
-            }
-            KeyCode::Char('p') if control => {
-                state.completion_mut().map(crate::Completion::select_previous);
-                return Action::None;
-            }
-            KeyCode::Char('n') if control => {
-                state.completion_mut().map(crate::Completion::select_next);
-                return Action::None;
-            }
-            KeyCode::Tab => {
-                state.accept_completion();
-                state.refresh_completion();
-                return Action::None;
-            }
-            KeyCode::Enter if !(shift || alt) => {
-                let runnable = state.accept_completion();
-                return if runnable { submit(state) } else { Action::None };
-            }
-            KeyCode::Esc => {
-                state.dismiss_completion();
-                return Action::None;
-            }
-            _ => {}
-        }
-    }
-
-    let mut edited = true;
-    match key.code {
-        KeyCode::Enter if shift || alt => {
+        // --- prompt ---
+        KeyAction::Newline => {
             state.input_mut().insert('\n');
+            edited = true;
         }
-        KeyCode::Char('j') if control => {
-            state.input_mut().insert('\n');
-        }
-        KeyCode::Enter => {
+        KeyAction::Submit => {
             // A trailing backslash continues the prompt on a new line, for terminals
             // that cannot report Shift+Enter.
             let input = state.input();
             if input.value()[..input.cursor()].ends_with('\\') {
                 state.input_mut().backspace();
                 state.input_mut().insert('\n');
+                edited = true;
             } else {
                 return submit(state);
             }
         }
-        KeyCode::Esc => {
+        KeyAction::Escape => {
             if state.run_state() == RunState::Running {
                 return Action::Cancel;
             }
             state.input_mut().clear();
             state.history_mut().reset_navigation();
+            edited = true;
         }
-        KeyCode::Char('d') if control => {
+        KeyAction::DeleteOrQuit => {
             if state.input().is_empty() {
                 return Action::Quit;
             }
             state.input_mut().delete();
+            edited = true;
         }
-        KeyCode::Char('o') if control => {
-            state.toggle_tool_expansion();
-            edited = false;
-        }
-        KeyCode::Char('t') if control => {
-            state.toggle_thinking();
-            edited = false;
-        }
-        KeyCode::Up => {
+        KeyAction::ToggleTools => state.toggle_tool_expansion(),
+        KeyAction::ToggleThinking => state.toggle_thinking(),
+        KeyAction::LineUp => {
             if !state.input_mut().up() {
                 state.history_previous();
             }
-            edited = false;
         }
-        KeyCode::Down => {
+        KeyAction::LineDown => {
             if !state.input_mut().down() {
                 state.history_next();
             }
-            edited = false;
         }
-        KeyCode::Char('p') if control => {
+        KeyAction::HistoryPrevious => {
             state.history_previous();
-            edited = false;
         }
-        KeyCode::Char('n') if control => {
+        KeyAction::HistoryNext => {
             state.history_next();
-            edited = false;
         }
-        KeyCode::Home if state.input().is_empty() => {
-            state.scroll_mut().top();
-            edited = false;
+        KeyAction::ShowHelp => state.set_overlay(Overlay::Help),
+        KeyAction::LineStart
+        | KeyAction::LineEnd
+        | KeyAction::WordLeft
+        | KeyAction::WordRight
+        | KeyAction::Left
+        | KeyAction::Right
+        | KeyAction::KillToLineEnd
+        | KeyAction::KillToLineStart
+        | KeyAction::KillWordBack
+        | KeyAction::KillSubwordBack
+        | KeyAction::KillWordForward
+        | KeyAction::Yank
+        | KeyAction::Backspace
+        | KeyAction::Delete => {
+            let input = state.input_mut();
+            match action {
+                KeyAction::LineStart => input.home(),
+                KeyAction::LineEnd => input.end(),
+                KeyAction::WordLeft => input.word_left(),
+                KeyAction::WordRight => input.word_right(),
+                KeyAction::Left => input.left(),
+                KeyAction::Right => input.right(),
+                KeyAction::KillToLineEnd => input.kill_to_line_end(),
+                KeyAction::KillToLineStart => input.kill_to_line_start(),
+                KeyAction::KillWordBack => input.kill_word_back(),
+                KeyAction::KillSubwordBack => input.kill_subword_back(),
+                KeyAction::KillWordForward => input.kill_word_forward(),
+                KeyAction::Yank => input.yank(),
+                KeyAction::Backspace => input.backspace(),
+                _ => input.delete(),
+            }
+            edited = true;
         }
-        KeyCode::End if state.input().is_empty() => {
-            state.scroll_mut().bottom();
-            edited = false;
+
+        // --- completion popup ---
+        KeyAction::CompletionPrevious => {
+            state.completion_mut().map(crate::Completion::select_previous);
         }
-        KeyCode::Home => state.input_mut().home(),
-        KeyCode::End => state.input_mut().end(),
-        KeyCode::Char('a') if control => state.input_mut().home(),
-        KeyCode::Char('e') if control => state.input_mut().end(),
-        KeyCode::Left if control || alt => state.input_mut().word_left(),
-        KeyCode::Right if control || alt => state.input_mut().word_right(),
-        KeyCode::Char('b') if alt => state.input_mut().word_left(),
-        KeyCode::Char('f') if alt => state.input_mut().word_right(),
-        KeyCode::Left => state.input_mut().left(),
-        KeyCode::Right => state.input_mut().right(),
-        KeyCode::Char('b') if control => state.input_mut().left(),
-        KeyCode::Char('f') if control => state.input_mut().right(),
-        KeyCode::Char('k') if control => state.input_mut().kill_to_line_end(),
-        KeyCode::Char('u') if control => state.input_mut().kill_to_line_start(),
-        KeyCode::Char('w') if control => state.input_mut().kill_word_back(),
-        KeyCode::Char('y') if control => state.input_mut().yank(),
-        KeyCode::Char('d') if alt => state.input_mut().kill_word_forward(),
-        KeyCode::Backspace if alt || control => state.input_mut().kill_subword_back(),
-        KeyCode::Char('h') if control => state.input_mut().backspace(),
-        KeyCode::Backspace => state.input_mut().backspace(),
-        KeyCode::Delete => state.input_mut().delete(),
-        KeyCode::Char(character)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
-        {
-            if !state.input_mut().insert(character) {
-                state.push_notice(NoticeLevel::Warning, "the prompt is full");
+        KeyAction::CompletionNext => {
+            state.completion_mut().map(crate::Completion::select_next);
+        }
+        KeyAction::CompletionInsert => {
+            state.accept_completion();
+            edited = true;
+        }
+        KeyAction::CompletionAccept => {
+            let runnable = state.accept_completion();
+            return if runnable { submit(state) } else { Action::None };
+        }
+        KeyAction::CompletionDismiss => state.dismiss_completion(),
+
+        // --- approval modal ---
+        KeyAction::ApprovalPrevious => {
+            state.approval_mut().map(crate::ApprovalModal::select_previous);
+        }
+        KeyAction::ApprovalNext => {
+            state.approval_mut().map(crate::ApprovalModal::select_next);
+        }
+        KeyAction::ApprovalConfirm | KeyAction::FeedbackSend => {
+            let choice = state.approval_mut().and_then(crate::ApprovalModal::confirm);
+            return approve(choice, state);
+        }
+        KeyAction::ApprovalDeny => return approve(Some(ApprovalChoice::Deny), state),
+        KeyAction::ApprovalAllowOnce => return approve(Some(ApprovalChoice::AllowOnce), state),
+        KeyAction::ApprovalAllowSession => {
+            return approve(Some(ApprovalChoice::AllowSession), state);
+        }
+        KeyAction::ApprovalDigit => {
+            let index = match key.code {
+                KeyCode::Char(digit @ '1'..='9') => digit as usize - '1' as usize,
+                _ => return Action::None,
+            };
+            let choice = state.approval_mut().and_then(|modal| modal.choose(index));
+            return approve(choice, state);
+        }
+        KeyAction::FeedbackBack => {
+            let choice = state.approval_mut().and_then(crate::ApprovalModal::cancel);
+            return approve(choice, state);
+        }
+        KeyAction::FeedbackBackspace
+        | KeyAction::FeedbackLeft
+        | KeyAction::FeedbackRight
+        | KeyAction::FeedbackKillLine
+        | KeyAction::FeedbackKillWord => {
+            if let Some(feedback) = state.approval_mut().and_then(|modal| modal.feedback_mut()) {
+                match action {
+                    KeyAction::FeedbackBackspace => feedback.backspace(),
+                    KeyAction::FeedbackLeft => feedback.left(),
+                    KeyAction::FeedbackRight => feedback.right(),
+                    KeyAction::FeedbackKillLine => feedback.kill_to_line_start(),
+                    _ => feedback.kill_word_back(),
+                }
             }
         }
-        _ => edited = false,
+
+        // --- session picker ---
+        KeyAction::PickerClose => state.set_overlay(Overlay::None),
+        KeyAction::PickerPrevious | KeyAction::PickerNext | KeyAction::PickerBackspace => {
+            if let Overlay::Sessions(picker) = state.overlay_mut() {
+                match action {
+                    KeyAction::PickerPrevious => picker.select_previous(),
+                    KeyAction::PickerNext => picker.select_next(),
+                    _ => picker.pop_filter(),
+                }
+            }
+        }
+        KeyAction::PickerOpen => {
+            let Overlay::Sessions(picker) = state.overlay() else { return Action::None };
+            let selected = picker.selected_id();
+            state.set_overlay(Overlay::None);
+            if let Some(id) = selected.filter(|id| *id != state.session_id()) {
+                return Action::OpenSession(id);
+            }
+        }
+
+        // --- help overlay ---
+        KeyAction::HelpUp => state.scroll_help(-1),
+        KeyAction::HelpDown => state.scroll_help(1),
+        KeyAction::HelpPageUp => state.scroll_help(-(page as isize)),
+        KeyAction::HelpPageDown => state.scroll_help(page as isize),
+        KeyAction::HelpClose => state.set_overlay(Overlay::None),
     }
     if edited {
         state.refresh_completion();
@@ -306,59 +389,8 @@ fn submit(state: &mut AppState) -> Action {
     }
 }
 
-fn approval_key(key: KeyEvent, state: &mut AppState) -> Action {
-    let Some(modal) = state.approval_mut() else { return Action::None };
-    let choice = if let Some(feedback) = modal.feedback_mut() {
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Enter => modal.confirm(),
-            KeyCode::Esc => modal.cancel(),
-            KeyCode::Backspace => {
-                feedback.backspace();
-                None
-            }
-            KeyCode::Left => {
-                feedback.left();
-                None
-            }
-            KeyCode::Right => {
-                feedback.right();
-                None
-            }
-            KeyCode::Char('u') if control => {
-                feedback.kill_to_line_start();
-                None
-            }
-            KeyCode::Char('w') if control => {
-                feedback.kill_word_back();
-                None
-            }
-            KeyCode::Char(character) if !control => {
-                feedback.insert(character);
-                // The modal shows one line: keep the cursor at the end.
-                feedback.buffer_end();
-                None
-            }
-            _ => None,
-        }
-    } else {
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
-                modal.select_previous();
-                None
-            }
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                modal.select_next();
-                None
-            }
-            KeyCode::Enter => modal.confirm(),
-            KeyCode::Esc | KeyCode::Char('n') => Some(ApprovalChoice::Deny),
-            KeyCode::Char('y') => Some(ApprovalChoice::AllowOnce),
-            KeyCode::Char('a') => Some(ApprovalChoice::AllowSession),
-            KeyCode::Char(digit @ '1'..='4') => modal.choose(digit as usize - '1' as usize),
-            _ => None,
-        }
-    };
+/// Hands a decision made in the approval modal to the shell.
+fn approve(choice: Option<ApprovalChoice>, state: &mut AppState) -> Action {
     let Some(choice) = choice else { return Action::None };
     let session_id = state.session_id();
     match state.resolve_approval() {
@@ -367,30 +399,6 @@ fn approval_key(key: KeyEvent, state: &mut AppState) -> Action {
         }
         None => Action::None,
     }
-}
-
-fn sessions_key(key: KeyEvent, state: &mut AppState) -> Action {
-    let Overlay::Sessions(picker) = state.overlay_mut() else { return Action::None };
-    match key.code {
-        KeyCode::Esc => state.set_overlay(Overlay::None),
-        KeyCode::Up => picker.select_previous(),
-        KeyCode::Down | KeyCode::Tab => picker.select_next(),
-        KeyCode::Backspace => picker.pop_filter(),
-        KeyCode::Enter => {
-            let selected = picker.selected_id();
-            state.set_overlay(Overlay::None);
-            if let Some(id) = selected.filter(|id| *id != state.session_id()) {
-                return Action::OpenSession(id);
-            }
-        }
-        KeyCode::Char(character)
-            if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            picker.push_filter(character);
-        }
-        _ => {}
-    }
-    Action::None
 }
 
 #[cfg(test)]
@@ -734,6 +742,34 @@ mod tests {
         key(&mut state, KeyCode::Up);
         key(&mut state, KeyCode::Esc);
         assert_eq!(*state.overlay(), Overlay::None);
+    }
+
+    #[test]
+    fn help_opens_from_an_empty_prompt_scrolls_and_closes() {
+        let (_, mut state, _) = setup();
+        assert_eq!(press(&mut state, KeyCode::Char('?'), KeyModifiers::SHIFT), Action::None);
+        assert_eq!(*state.overlay(), Overlay::Help);
+        key(&mut state, KeyCode::Down);
+        key(&mut state, KeyCode::PageDown);
+        assert!(state.help_scroll() > 1, "the help scrolls instead of the transcript");
+        key(&mut state, KeyCode::PageUp);
+        key(&mut state, KeyCode::Up);
+        assert_eq!(state.help_scroll(), 0);
+        assert_eq!(*state.overlay(), Overlay::Help);
+        key(&mut state, KeyCode::Esc);
+        assert_eq!(*state.overlay(), Overlay::None);
+
+        key(&mut state, KeyCode::F(1));
+        assert_eq!(*state.overlay(), Overlay::Help);
+        assert_eq!(ctrl(&mut state, 'l'), Action::Redraw, "global keys still work under it");
+        key(&mut state, KeyCode::Char('q'));
+        assert_eq!(*state.overlay(), Overlay::None);
+
+        type_text(&mut state, "why?");
+        assert_eq!(state.input().value(), "why?", "? is ordinary text in a draft");
+        assert_eq!(*state.overlay(), Overlay::None);
+        key(&mut state, KeyCode::F(1));
+        assert_eq!(*state.overlay(), Overlay::Help, "F1 works with a draft");
     }
 
     #[test]
