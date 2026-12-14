@@ -331,9 +331,18 @@ impl Agent {
         if !matches!(session.status, SessionStatus::Running | SessionStatus::WaitingForApproval) {
             return Ok(false);
         }
+        // Close the run that was interrupted, under its own id, so its start
+        // and end pair up for anyone reading the event log.
+        let events = self.store.events(session.id).await?;
+        let interrupted = events.iter().rev().find_map(|event| match event.kind {
+            EventKind::RunStarted { .. } => Some(event.run_id),
+            EventKind::RunFinished { .. } => Some(None),
+            _ => None,
+        });
+        let run_id = interrupted.flatten();
         self.emit(
             session,
-            None,
+            run_id,
             EventKind::Warning {
                 message: "the previous run was interrupted before it finished; recovered".into(),
             },
@@ -341,7 +350,7 @@ impl Agent {
         .await?;
         self.emit(
             session,
-            None,
+            run_id,
             EventKind::RunFinished { reason: FinishReason::Cancelled, usage: Usage::default() },
         )
         .await?;

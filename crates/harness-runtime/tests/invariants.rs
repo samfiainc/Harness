@@ -715,3 +715,75 @@ fn the_view_of_any_compacted_transcript_is_valid_complete_and_free_of_duplicates
         assert_eq!(view[1..], expected[..], "{context}");
     }
 }
+
+/// Signals when it starts and then never finishes.
+struct Stuck(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl Tool for Stuck {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "stuck".into(),
+            description: "test".into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    async fn execute(&self, _: Value, _: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_recovered_crash_closes_the_run_that_crashed_and_the_session_resumes() {
+    let temp = tempdir().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let mut tools = registry();
+    tools.register(Stuck(entered.clone())).unwrap();
+    let provider = Arc::new(ScriptedProvider::new([
+        tool_turn([ToolCall::new("look", json!({})), ToolCall::new("stuck", json!({}))]),
+        text_response("Back again.", Usage::default()),
+    ]));
+    let store = Arc::new(MemoryStore::new());
+    let agent = Agent::new(provider, store.clone(), tools, RuntimeConfig::default());
+    let session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    let id = session.id;
+
+    // The process dies in the middle of a tool call.
+    let crashed = tokio::spawn({
+        let agent = agent.clone();
+        let mut session = session;
+        async move { agent.run(&mut session, "go", CancellationToken::new()).await }
+    });
+    entered.notified().await;
+    crashed.abort();
+    assert!(crashed.await.unwrap_err().is_cancelled());
+
+    let mut session = store.load(id).await.unwrap();
+    assert_eq!(session.status, SessionStatus::Running);
+    assert!(validate_transcript(&session.messages).is_err(), "the crash left a call unanswered");
+    assert!(agent.recover_interrupted(&mut session).await.unwrap());
+    assert!(!agent.recover_interrupted(&mut session).await.unwrap(), "recovery happens once");
+    assert_eq!(session.status, SessionStatus::Idle);
+
+    let report = agent.run(&mut session, "continue", CancellationToken::new()).await.unwrap();
+    assert_eq!(report.response, "Back again.");
+    let events = store.events(session.id).await.unwrap();
+    let runs = |wanted: fn(&EventKind) -> bool| -> Vec<_> {
+        events.iter().filter(|event| wanted(&event.kind)).map(|event| event.run_id).collect()
+    };
+    let started = runs(|kind| matches!(kind, EventKind::RunStarted { .. }));
+    assert!(started.iter().all(Option::is_some));
+    assert_eq!(started, runs(|kind| matches!(kind, EventKind::RunFinished { .. })));
+    let interrupted = session
+        .messages
+        .iter()
+        .find(|message| message.metadata["synthetic"] == json!(true))
+        .expect("the unanswered call got a synthetic result");
+    assert!(interrupted.text().contains("interrupted"));
+    assert_eq!(
+        events.iter().filter(|e| matches!(e.kind, EventKind::RunFinished { .. })).count(),
+        2
+    );
+}
