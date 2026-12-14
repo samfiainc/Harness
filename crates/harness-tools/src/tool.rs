@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use harness_core::{ToolCall, ToolResult, ToolSpec};
+use harness_core::{SessionId, ToolCall, ToolResult, ToolSpec};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -40,6 +40,8 @@ pub struct ToolContext {
     pub timeout: Duration,
     pub max_output_bytes: usize,
     pub checkpoint: Option<Checkpoint>,
+    /// The session the call belongs to, when it runs inside one.
+    pub session_id: Option<SessionId>,
 }
 
 impl ToolContext {
@@ -51,6 +53,7 @@ impl ToolContext {
             timeout: Duration::from_secs(120),
             max_output_bytes: 128 * 1024,
             checkpoint: None,
+            session_id: None,
         }
     }
 }
@@ -64,6 +67,14 @@ pub trait Tool: Send + Sync + 'static {
         arguments: Value,
         context: &ToolContext,
     ) -> Result<ToolOutput, ToolError>;
+
+    /// A time limit that replaces the context's default for this tool.
+    ///
+    /// Long-running orchestration tools (sub-agents, watchers) return a larger
+    /// bound here; ordinary tools keep the default of `None`.
+    fn timeout(&self) -> Option<Duration> {
+        None
+    }
 }
 
 pub type SharedTool = Arc<dyn Tool>;
