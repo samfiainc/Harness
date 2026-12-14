@@ -24,20 +24,108 @@ fn grapheme_width(grapheme: &str) -> usize {
     UnicodeWidthStr::width(grapheme)
 }
 
-/// Expands tabs and removes control characters (including escape sequences' introducers) so
-/// untrusted model and tool output cannot move the cursor or corrupt width accounting.
-/// Newlines are preserved; carriage returns are dropped.
+/// Whether a character is invisible formatting that can make text read differently
+/// from what it is: bidirectional overrides and isolates (the "Trojan Source" trick),
+/// zero-width spaces and joiners with no visible effect, and the soft hyphen. The
+/// zero-width joiner and non-joiner are kept: emoji sequences and several scripts need
+/// them, and they cannot reorder text.
+pub(crate) const fn is_deceptive_format(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
+}
+
+/// Consumes the rest of an escape sequence whose introducer (`ESC` or a C1 control) has
+/// just been read, so that none of it reaches the screen.
+fn skip_escape_sequence(introducer: char, characters: &mut std::iter::Peekable<std::str::Chars>) {
+    // What kind of sequence follows: control (CSI), string (OSC, DCS, APC, PM, SOS), or
+    // a short escape.
+    let kind = match introducer {
+        '\u{1b}' => match characters.peek().copied() {
+            Some(next @ ('[' | ']' | 'P' | '_' | '^' | 'X')) => {
+                characters.next();
+                next
+            }
+            _ => 'e',
+        },
+        '\u{9b}' => '[',
+        '\u{9d}' | '\u{90}' | '\u{9f}' | '\u{9e}' | '\u{98}' => ']',
+        _ => return,
+    };
+    match kind {
+        // CSI: parameter bytes, intermediate bytes, one final byte.
+        '[' => {
+            while characters.next_if(|next| matches!(next, '\u{30}'..='\u{3f}')).is_some() {}
+            while characters.next_if(|next| matches!(next, '\u{20}'..='\u{2f}')).is_some() {}
+            characters.next_if(|next| matches!(next, '\u{40}'..='\u{7e}'));
+        }
+        // A short escape: intermediate bytes and one final byte.
+        'e' => {
+            while characters.next_if(|next| matches!(next, '\u{20}'..='\u{2f}')).is_some() {}
+            characters.next_if(|next| matches!(next, '\u{30}'..='\u{7e}'));
+        }
+        // A string sequence runs to BEL or ST. An unterminated one must not swallow
+        // the rest of the output, so it also ends at the end of the line.
+        _ => {
+            while let Some(next) = characters.peek().copied() {
+                match next {
+                    '\n' => break,
+                    '\u{7}' | '\u{9c}' => {
+                        characters.next();
+                        break;
+                    }
+                    '\u{1b}' => {
+                        characters.next();
+                        characters.next_if_eq(&'\\');
+                        break;
+                    }
+                    _ => {
+                        characters.next();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Makes untrusted model and tool output safe and honest to display.
+///
+/// * Escape sequences (CSI such as colours and cursor movement, OSC such as titles and
+///   hyperlinks, and the rest) are removed whole, so the terminal never interprets
+///   them and no residue like `[31m` is left behind.
+/// * Every other control character is removed; tabs become spaces, carriage returns
+///   are dropped, newlines (and Unicode line separators) are kept as `\n`.
+/// * Bidirectional controls and invisible format characters are removed, so text
+///   cannot be displayed in a different order from the one it is stored in.
 #[must_use]
 pub(crate) fn sanitize(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(|character| character != '\n' && character.is_control()) {
+    let unsafe_character = |character: char| {
+        (character != '\n' && character.is_control())
+            || is_deceptive_format(character)
+            || matches!(character, '\u{2028}' | '\u{2029}')
+    };
+    if !text.chars().any(unsafe_character) {
         return Cow::Borrowed(text);
     }
     let mut clean = String::with_capacity(text.len());
-    for character in text.chars() {
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
         match character {
-            '\n' => clean.push('\n'),
+            '\n' | '\u{2028}' | '\u{2029}' => clean.push('\n'),
             '\t' => clean.push_str(TAB),
-            other if other.is_control() => {}
+            '\u{1b}' | '\u{80}'..='\u{9f}' => skip_escape_sequence(character, &mut characters),
+            other if other.is_control() || is_deceptive_format(other) => {}
             other => clean.push(other),
         }
     }
@@ -353,8 +441,80 @@ mod tests {
 
     #[test]
     fn sanitize_expands_tabs_and_strips_escape_sequences() {
-        assert_eq!(sanitize("a\tb\r\n\u{1b}[31mred"), "a    b\n[31mred");
+        assert_eq!(sanitize("a\tb\r\n\u{1b}[31mred"), "a    b\nred");
         assert!(matches!(sanitize("clean\ntext"), Cow::Borrowed(_)));
+        assert!(matches!(sanitize("emoji 👨\u{200d}👩\u{200d}👧 and e\u{301}"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn whole_escape_sequences_are_removed_not_just_their_first_byte() {
+        for (input, expected) in [
+            // Colours, cursor movement, erase, private modes, with intermediates.
+            ("\u{1b}[1;31mred\u{1b}[0m", "red"),
+            ("a\u{1b}[2Jb\u{1b}[10;20Hc\u{1b}[?25ld\u{1b}[?1049he", "abcde"),
+            ("x\u{1b}[0 qy", "xy"),
+            // OSC: window title, hyperlink, clipboard write; BEL- and ST-terminated.
+            ("\u{1b}]0;evil title\u{7}shown", "shown"),
+            ("\u{1b}]8;;https://x.test\u{1b}\\link\u{1b}]8;;\u{1b}\\ after", "link after"),
+            ("\u{1b}]52;c;ZXZpbA==\u{7}done", "done"),
+            // DCS, APC, PM, SOS strings.
+            ("\u{1b}Pq#0;2;0;0;0#0~~\u{1b}\\ok", "ok"),
+            ("\u{1b}_Gf=100;payload\u{1b}\\ok", "ok"),
+            ("\u{1b}^private\u{1b}\\ok \u{1b}Xsos\u{9c}ok", "ok ok"),
+            // Short escapes: charset selection, save/restore cursor, reset, keypad.
+            ("\u{1b}(Ba\u{1b}7b\u{1b}8c\u{1b}cd\u{1b}=e", "abcde"),
+            // C1 forms of CSI and OSC, and stray C1 controls.
+            ("\u{9b}31mred\u{9b}0m", "red"),
+            ("\u{9d}0;title\u{9c}shown \u{85}\u{8d}x", "shown x"),
+            // Other C0 controls: backspace, bell, form feed, NUL, DEL.
+            ("a\u{8}b\u{7}c\u{c}d\u{0}e\u{7f}f", "abcdef"),
+        ] {
+            assert_eq!(sanitize(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_and_unterminated_sequences_cannot_swallow_later_output() {
+        // An escape at the very end, or followed by something that is not a sequence.
+        assert_eq!(sanitize("end\u{1b}"), "end");
+        assert_eq!(sanitize("end\u{1b}["), "end");
+        assert_eq!(sanitize("\u{1b}\nnext"), "\nnext");
+        assert_eq!(sanitize("\u{1b}[31\nnext line"), "\nnext line", "CSI cut by a newline");
+        assert_eq!(sanitize("\u{1b}[\u{1b}[31mred"), "red", "an introducer inside a sequence");
+        // An unterminated string sequence ends with its line.
+        assert_eq!(sanitize("\u{1b}]0;never closed\nvisible"), "\nvisible");
+        assert_eq!(sanitize("\u{1b}Pnever closed"), "");
+        // Non-ASCII right after an introducer is text, not part of the sequence.
+        assert_eq!(sanitize("\u{1b}界\u{1b}[界"), "界界");
+        // Whatever the input, no escape or control byte survives.
+        let hostile: String =
+            (0u32..0x2100).filter_map(char::from_u32).chain("\u{1b}[5m\u{1b}]x".chars()).collect();
+        for chunk in [hostile.as_str(), &hostile.repeat(3)] {
+            let clean = sanitize(chunk);
+            assert!(
+                clean.chars().all(|character| character == '\n' || !character.is_control()),
+                "a control character survived"
+            );
+        }
+    }
+
+    #[test]
+    fn bidi_overrides_and_invisible_characters_are_removed() {
+        // "Trojan Source": the stored order must be the displayed order.
+        let spoofed = "access = \u{202e}\u{2066}// admin only\u{2069}\u{2066}user";
+        assert_eq!(sanitize(spoofed), "access = // admin onlyuser");
+        assert_eq!(sanitize("a\u{200e}b\u{200f}c\u{061c}d\u{202a}e\u{202c}f"), "abcdef");
+        // Zero-width and invisible characters that hide text or split words.
+        assert_eq!(sanitize("pass\u{200b}word\u{feff}\u{2060}\u{00ad}!"), "password!");
+        // Line and paragraph separators become ordinary line breaks.
+        assert_eq!(sanitize("one\u{2028}two\u{2029}three"), "one\ntwo\nthree");
+        // Joiners that scripts and emoji need are kept, and widths still add up.
+        let family = "👨\u{200d}👩\u{200d}👧";
+        assert_eq!(sanitize(family), family);
+        assert_eq!(sanitize("क\u{94d}\u{200d}ष"), "क\u{94d}\u{200d}ष");
+        assert_eq!(display_width(&sanitize("a\u{200b}b\u{202e}c")), 3);
+        // Right-to-left text itself is untouched: only the overrides go.
+        assert_eq!(sanitize("שלום \u{202b}עולם"), "שלום עולם");
     }
 
     #[test]

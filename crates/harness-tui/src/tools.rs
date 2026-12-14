@@ -151,13 +151,13 @@ fn generic(arguments: &Value) -> String {
 
 fn single_line(text: &str) -> String {
     let mut line = String::new();
-    // Line breaks and tabs become spaces; other control characters (escape sequences in
-    // untrusted arguments) are dropped.
-    let mut characters = text
-        .chars()
-        .filter(|character| matches!(character, '\n' | '\t') || !character.is_control());
+    // Escape sequences and other control characters in untrusted arguments are
+    // removed; line breaks and tabs become single spaces.
+    let text = text.replace('\t', "\n");
+    let clean = crate::text::sanitize(&text);
+    let mut characters = clean.chars();
     for character in characters.by_ref().take(MAX_SUMMARY_CHARS) {
-        line.push(if character == '\n' || character == '\t' { ' ' } else { character });
+        line.push(if character == '\n' { ' ' } else { character });
     }
     if characters.next().is_some() {
         line.push('…');
@@ -271,7 +271,11 @@ mod tests {
     fn summaries_drop_control_characters() {
         let summary =
             summarize("run_command", &json!({"command": "echo", "args": ["\u{1b}[2Jx\r\ny"]}));
-        assert_eq!(summary, "echo '[2Jx y'");
+        assert_eq!(summary, "echo 'x y'");
+        assert_eq!(
+            summarize("read_file", &json!({"path": "a\tb\u{202e}c\u{1b}]0;t\u{7}.rs"})),
+            "a bc.rs"
+        );
     }
 
     #[test]

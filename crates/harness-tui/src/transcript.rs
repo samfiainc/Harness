@@ -244,6 +244,11 @@ fn render_thinking(
     lines
 }
 
+/// Untrusted text made safe to show on one line.
+fn clean_line(text: &str) -> String {
+    text::sanitize(text).replace('\n', " ")
+}
+
 fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
@@ -572,7 +577,10 @@ fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'stat
         for file in &files {
             if multiple && budget > 0 {
                 lines.push(Line::styled(
-                    format!("    {}", text::truncate(&file.path, context.width.saturating_sub(4))),
+                    format!(
+                        "    {}",
+                        text::truncate(&clean_line(&file.path), context.width.saturating_sub(4))
+                    ),
                     theme.diff_meta,
                 ));
             }
@@ -626,7 +634,10 @@ fn render_diff_entry(
     let (added, removed) = diff::counts(&parsed);
     let mut lines = vec![Line::from(vec![
         Span::styled("± ", theme.info),
-        Span::styled(text::truncate(title, context.width.saturating_sub(16)), theme.tool_name),
+        Span::styled(
+            text::truncate(&clean_line(title), context.width.saturating_sub(16)),
+            theme.tool_name,
+        ),
         Span::raw("  "),
         Span::styled(format!("+{added}"), theme.diff_added),
         Span::raw(" "),
@@ -1144,7 +1155,7 @@ mod tests {
         let failed = task(ToolState::Failed, "the sub-agent failed: **boom** \u{1b}[2J", None);
         let lines = render_entry(&TranscriptEntry::Tool(failed), &context);
         assert_eq!(line_text(&lines[0]), "◈ explore Find the parser bug  ✗ failed · 17ms");
-        assert_eq!(line_text(&lines[1]), "  │ the sub-agent failed: **boom** [2J");
+        assert_eq!(line_text(&lines[1]), "  │ the sub-agent failed: **boom**");
         assert_eq!(lines[1].spans[1].style, theme.tool_error);
     }
 
@@ -1318,7 +1329,7 @@ mod tests {
         assert_eq!(rendered(&user, &context), ["❯ please fix the", "  parser bug"]);
         let notice =
             TranscriptEntry::Notice { level: NoticeLevel::Error, text: "boom \u{1b}[31m".into() };
-        assert_eq!(rendered(&notice, &context), ["✗ boom [31m"]);
+        assert_eq!(rendered(&notice, &context), ["✗ boom"]);
         let diff = TranscriptEntry::Diff {
             title: "uncommitted changes".into(),
             diff: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new".into(),
@@ -1373,7 +1384,7 @@ mod tests {
         let theme = Theme::default();
         let note = |text: &str, expanded| TranscriptEntry::HookNote { text: text.into(), expanded };
         let lines = render_entry(&note("Run cargo fmt \u{1b}[31mnow", false), &context(&theme, 40));
-        assert_eq!(line_text(&lines[0]), "⚑ hook Run cargo fmt [31mnow");
+        assert_eq!(line_text(&lines[0]), "⚑ hook Run cargo fmt now");
         assert_eq!(lines[0].spans[1].style, theme.dim, "not styled as a user prompt");
 
         let long: String = (1..=10).map(|n| format!("rule {n}\n")).collect();

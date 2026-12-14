@@ -264,7 +264,8 @@ fn draw_queue(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 String::new()
             };
             let room = usize::from(area.width).saturating_sub(10 + display_width(&more));
-            let first_line = prompt.lines().next().unwrap_or("");
+            let clean = text::sanitize(prompt);
+            let first_line = clean.lines().next().unwrap_or("");
             Line::from(vec![
                 Span::styled("  queued ", theme.dim),
                 Span::styled(text::truncate(first_line, room), theme.text),
@@ -478,7 +479,8 @@ fn draw_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
         location.push_str(&format!(" ({branch})"));
     }
     left.push(location);
-    let left = left.join(" · ");
+    // The model name, path, and branch come from configuration and the repository.
+    let left = text::sanitize(&left.join(" · ")).replace('\n', " ");
 
     let right_width = display_width(&right);
     // The mode always leads: it decides what the agent may do unasked.
@@ -568,16 +570,18 @@ fn draw_completion(
         .take(height)
         .map(|(index, item)| {
             let style = if index == popup.selected { theme.popup_selected } else { theme.popup };
+            // File names and custom command names are not ours to trust.
+            let clean = clean_line(&item.label);
             // Paths are most recognisable by their tail; commands by their head.
             let label = match popup.kind {
-                CompletionKind::File => text::truncate_start(&item.label, width - 2),
-                CompletionKind::Command => text::truncate(&item.label, width - 2),
+                CompletionKind::File => text::truncate_start(&clean, width - 2),
+                CompletionKind::Command => text::truncate(&clean, width - 2),
             };
             let mut spans = vec![Span::styled(format!(" {label}"), style)];
             let used = display_width(&label) + 1;
             let pad = (label_width + 3).saturating_sub(used).max(2);
             if !item.detail.is_empty() && used + pad < width {
-                let detail = text::truncate(&item.detail, width - used - pad);
+                let detail = text::truncate(&clean_line(&item.detail), width - used - pad);
                 spans.push(Span::styled(" ".repeat(pad), style));
                 spans.push(Span::styled(
                     detail,
@@ -590,6 +594,11 @@ fn draw_completion(
         .collect();
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines), rect);
+}
+
+/// Untrusted text made safe to show on one line.
+fn clean_line(text: &str) -> String {
+    text::sanitize(text).replace('\n', " ")
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -640,7 +649,10 @@ fn approval_preview(
     if let Some(files) = diff::for_tool(name, &request.arguments) {
         for file in files {
             lines.push(Line::from(vec![
-                Span::styled(text::truncate(&file.path, width.saturating_sub(12)), theme.diff_meta),
+                Span::styled(
+                    text::truncate(&clean_line(&file.path), width.saturating_sub(12)),
+                    theme.diff_meta,
+                ),
                 Span::raw("  "),
                 Span::styled(format!("+{}", file.added), theme.diff_added),
                 Span::raw(" "),
@@ -683,9 +695,10 @@ fn draw_approval(
     let request = modal.request();
     let name = request.tool_name.as_deref().unwrap_or("tool call");
     let summary = tools::summarize(name, &request.arguments);
+    let shown_name = clean_line(name);
     let mut lines = wrap_spans(
         &[
-            Span::styled(format!("{} {name}", tools::icon(name)), theme.tool_name),
+            Span::styled(format!("{} {shown_name}", tools::icon(name)), theme.tool_name),
             Span::styled(format!(" {summary}"), theme.text),
         ],
         inner_width,
@@ -828,7 +841,7 @@ fn draw_sessions(
     let inner_width = usize::from(width.saturating_sub(4)).max(1);
     let visible = picker.visible();
     let rows = usize::from(area.height).saturating_sub(7).clamp(1, 12);
-    let filter = text::truncate_start(picker.filter(), inner_width.saturating_sub(10));
+    let filter = text::truncate_start(&clean_line(picker.filter()), inner_width.saturating_sub(10));
     let mut lines = vec![
         Line::from(vec![
             Span::styled(" filter ❯ ", theme.dim),
@@ -843,9 +856,10 @@ fn draw_sessions(
     for (index, choice) in visible.iter().enumerate().skip(first).take(rows) {
         let selected = index == picker.selected();
         let style = if selected { theme.popup_selected } else { theme.text };
-        let detail = text::truncate(&choice.detail, inner_width / 2);
+        let detail = text::truncate(&clean_line(&choice.detail), inner_width / 2);
         let title_room = inner_width.saturating_sub(display_width(&detail) + 3);
-        let title = text::truncate(&choice.title, title_room);
+        // Titles are taken from prompts, which may have been pasted from anywhere.
+        let title = text::truncate(&text::sanitize(&choice.title).replace('\n', " "), title_room);
         let gap = inner_width.saturating_sub(display_width(&title) + display_width(&detail) + 1);
         lines.push(Line::from(vec![
             Span::styled(format!(" {title}"), style),

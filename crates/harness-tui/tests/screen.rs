@@ -199,3 +199,153 @@ fn the_same_events_render_identically_live_and_resumed_at_any_size() {
         );
     }
 }
+
+/// Text that tries to drive the terminal or mislead the reader: colour and cursor
+/// escapes, a title change, a clipboard write, a hyperlink, C1 controls, a bidi
+/// override, and zero-width characters.
+const HOSTILE: &str = "safe\u{1b}[2J\u{1b}[31m\u{1b}]0;owned\u{7}\u{1b}]52;c;ZXZpbA==\u{7}\u{1b}]8;;https://evil.test\u{1b}\\\u{9b}5m\u{8}\u{7f} \u{202e}desrever\u{202c} zero\u{200b}width\u{feff} end";
+
+fn assert_cells_are_inert(screen: &Screen, context: &str) {
+    let buffer = screen.terminal.backend().buffer();
+    for cell in buffer.content() {
+        for character in cell.symbol().chars() {
+            assert!(!character.is_control(), "{context}: control {character:?} reached a cell");
+            assert!(
+                !matches!(character, '\u{200b}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'),
+                "{context}: invisible or bidi {character:?} reached a cell"
+            );
+        }
+    }
+}
+
+#[test]
+fn hostile_text_is_neutralised_everywhere_it_can_appear() {
+    let mut session = Session::new(format!("/home/dev/{HOSTILE}").into(), HOSTILE);
+    session.title = HOSTILE.into();
+    let message = MessageId::new();
+    let shell = ToolCall::new("run_command", json!({"command": HOSTILE, "args": [HOSTILE]}));
+    let edit = ToolCall::new(
+        "edit_file",
+        json!({"path": HOSTILE, "old_string": HOSTILE, "new_string": format!("{HOSTILE}!")}),
+    );
+    let unknown = ToolCall::new(HOSTILE, json!({ HOSTILE: HOSTILE }));
+    let task =
+        ToolCall::new("task", json!({"agent": HOSTILE, "description": HOSTILE, "prompt": HOSTILE}));
+    let todo = ToolCall::new("todo_write", json!({"todos": []}));
+    let mut task_result =
+        ToolResult::success(task.id.clone(), format!("# {HOSTILE}\n\n`{HOSTILE}`"));
+    task_result.structured =
+        json!({"agent": HOSTILE, "steps": 2, "usage": {"input_tokens": 1, "output_tokens": 2}});
+    let mut todo_result = ToolResult::success(todo.id.clone(), HOSTILE);
+    todo_result.structured = json!({"todos": [
+        {"id": HOSTILE, "content": HOSTILE, "status": "in_progress"},
+        {"id": "b", "content": HOSTILE, "status": "pending"},
+    ]});
+    let mut hook = Message::user(HOSTILE);
+    hook.metadata = json!({"source": "hook"});
+    let mut summary = Message::user(HOSTILE);
+    summary.metadata = json!({"compaction": {"kept_from": null}});
+    let kinds = vec![
+        EventKind::Message(Message::user(HOSTILE)),
+        EventKind::ReasoningDelta { message_id: message, delta: HOSTILE.into() },
+        EventKind::TextDelta {
+            message_id: message,
+            delta: format!(
+                "# {HOSTILE}\n\n**{HOSTILE}** `{HOSTILE}` [{HOSTILE}](https://x.test/{HOSTILE})\n\n```{HOSTILE}\n{HOSTILE}\n```\n\n| {HOSTILE} |\n|---|\n| {HOSTILE} |\n\n> {HOSTILE}\n\n- {HOSTILE}"
+            ),
+        },
+        EventKind::ToolCallStarted(shell.clone()),
+        EventKind::ToolCallFinished(ToolResult::success(shell.id.clone(), HOSTILE.repeat(20))),
+        EventKind::ToolCallStarted(edit.clone()),
+        EventKind::ToolCallFinished(ToolResult::failure(edit.id.clone(), HOSTILE)),
+        EventKind::ToolCallStarted(unknown.clone()),
+        EventKind::ToolCallStarted(task.clone()),
+        EventKind::ToolCallFinished(task_result),
+        EventKind::ToolCallStarted(todo.clone()),
+        EventKind::ToolCallFinished(todo_result),
+        EventKind::Message(hook),
+        EventKind::Message(summary),
+        EventKind::Warning { message: format!("context compacted: {HOSTILE}") },
+        EventKind::Warning { message: HOSTILE.into() },
+        EventKind::Error { message: HOSTILE.into(), recoverable: true },
+        EventKind::Checkpoint { label: HOSTILE.into() },
+        EventKind::ApprovalRequested { call_id: unknown.id.clone(), reason: HOSTILE.into() },
+    ];
+    let events: Vec<Event> = kinds
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| Event::new(session.id, index as u64 + 1, kind))
+        .collect();
+
+    let mut state = AppState::resume(&session, Vec::new());
+    state.set_git_branch(Some(HOSTILE.into()));
+    state
+        .set_custom_commands(vec![(HOSTILE.into(), HOSTILE.into()), ("ok".into(), HOSTILE.into())]);
+    state.push_diff(
+        HOSTILE,
+        format!("--- a/{HOSTILE}\n+++ b/{HOSTILE}\n@@ -1 +1 @@\n-{HOSTILE}\n+{HOSTILE}"),
+    );
+    state.toggle_thinking();
+    let mut screen = Screen::new(100, 50);
+    for (index, event) in events.into_iter().enumerate() {
+        state.apply(event);
+        for expand in [false, true] {
+            if expand {
+                state.toggle_tool_expansion();
+            }
+            for (width, height) in [(100, 50), (37, 19)] {
+                screen = Screen::new(width, height);
+                state.scroll_mut().top();
+                screen.draw(&mut state);
+                assert_cells_are_inert(&screen, &format!("event {index}, {width}x{height}"));
+                state.scroll_mut().bottom();
+                screen.draw(&mut state);
+                assert_cells_are_inert(&screen, &format!("event {index}, {width}x{height}, end"));
+            }
+            if expand {
+                state.toggle_tool_expansion();
+            }
+        }
+    }
+    let text = screen.draw(&mut state).join("\n");
+    assert!(text.contains("Permission required"), "the approval modal was exercised: {text}");
+    // The modal shows the arguments as JSON, which spells an escape out as \\u001b:
+    // inert and honest. Everything else must be free of residue such as "[31m".
+    assert!(text.contains("\\u001b"), "{text}");
+    state.resolve_approval();
+    for expand in [false, true] {
+        for scroll_to_top in [false, true] {
+            if scroll_to_top {
+                state.scroll_mut().top();
+            }
+            let text = Screen::new(100, 50).draw(&mut state).join("\n");
+            assert!(
+                !text.contains("[31m") && !text.contains("[2J") && !text.contains("owned"),
+                "escape residue (expanded: {expand}): {text}"
+            );
+            assert!(text.contains("safe") && text.contains("desrever"), "{text}");
+        }
+        state.toggle_tool_expansion();
+    }
+
+    // The overlays and the prompt show the same strings.
+    state.set_overlay(harness_tui::Overlay::Help);
+    screen.draw(&mut state);
+    assert_cells_are_inert(&screen, "help");
+    state.set_overlay(harness_tui::Overlay::Sessions(harness_tui::SessionPicker::new(vec![
+        harness_tui::SessionChoice {
+            id: session.id,
+            title: HOSTILE.into(),
+            detail: HOSTILE.into(),
+        },
+    ])));
+    screen.draw(&mut state);
+    assert_cells_are_inert(&screen, "session picker");
+    state.set_overlay(harness_tui::Overlay::None);
+    state.input_mut().insert_str(&format!("/{HOSTILE}"));
+    state.refresh_completion();
+    screen = Screen::new(100, 30);
+    let rows = screen.draw(&mut state);
+    assert_cells_are_inert(&screen, "prompt");
+    assert!(rows.join("\n").contains("safe"), "the readable part is still shown");
+}
