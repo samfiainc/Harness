@@ -1,9 +1,4 @@
-//! Asynchronous Model Context Protocol client over newline-delimited JSON-RPC.
-//!
-//! The client owns its transport tasks, routes concurrent responses by request ID,
-//! and applies a timeout and cancellation policy to every request. Tool names are
-//! namespaced before they are exposed as Harness tool specifications.
-
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
 mod adapter;
