@@ -12,6 +12,7 @@ mod isolation;
 mod journal;
 mod memory_store;
 mod migration;
+mod permission;
 mod policy;
 mod recovery;
 mod replay;
@@ -41,6 +42,10 @@ pub use memory_store::MemoryStore;
 pub use migration::{
     CURRENT_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION, MigrationError, MigrationReport, VersionError,
     detect_schema_version, migrate_events_file, migrate_session_file,
+};
+pub use permission::{
+    ApprovalHandler, ApprovalRequest, ApprovalResponse, PermissionError, PermissionMode,
+    PermissionOutcome, PermissionRule, Permissions, RuleAction, call_subject,
 };
 pub use policy::{
     ArgvMatcher, CommandEffect, EffectMatcher, EffectRequest, NetworkEffect, NetworkMatcher,
