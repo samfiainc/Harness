@@ -23,6 +23,7 @@ use crate::{
     JournalIssue, JournalRead, LockHolder, LockTiming, SessionGuard, SessionStore, SessionSummary,
     StoreError,
     journal::{LastRecord, inspect_tail, read_journal, read_journal_records},
+    session_index::{self, SnapshotStamp},
     session_lock::{self, ProcessProbe, SystemProbe},
 };
 
@@ -187,9 +188,19 @@ impl SessionStore for FileSessionStore {
         let directory = self.session_dir(session.id);
         let mut bytes = serde_json::to_vec_pretty(session)?;
         bytes.push(b'\n');
+        let summary = SessionSummary::from(session);
         blocking(move || {
             fs::create_dir_all(&directory).map_err(|error| StoreError::io(&directory, error))?;
-            write_atomic(&directory, SNAPSHOT_FILE, &bytes, Durability::Synced)
+            let snapshot = write_atomic(&directory, SNAPSHOT_FILE, &bytes, Durability::Synced)?;
+            // The snapshot is what was asked for and it is durable. The
+            // summary only speeds up listing and is rebuilt when it does not
+            // match the snapshot, so failing to write it fails nothing.
+            if let Err(error) =
+                session_index::write_summary(&directory, &summary, SnapshotStamp::of(&snapshot))
+            {
+                tracing::warn!(session = %summary.id, %error, "could not write the session summary");
+            }
+            Ok(())
         })
         .await
     }
@@ -269,38 +280,13 @@ impl SessionStore for FileSessionStore {
         blocking(move || shared.delete(id, &root, &directory)).await
     }
 
+    /// Lists sessions from their `summary.json` files. A snapshot is only
+    /// read when its summary is missing or does not match it, and the summary
+    /// is rewritten then. A session whose snapshot cannot be read is left out
+    /// (and logged) instead of failing the listing.
     async fn list(&self) -> Result<Vec<SessionSummary>, StoreError> {
         let root = self.root.clone();
-        blocking(move || {
-            let directories = match fs::read_dir(&root) {
-                Ok(directories) => directories,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(error) => return Err(StoreError::io(&root, error)),
-            };
-            let mut sessions = Vec::new();
-            for entry in directories {
-                let entry = entry.map_err(|error| StoreError::io(&root, error))?;
-                if !is_session_directory_name(&entry.file_name()) {
-                    continue;
-                }
-                let path = entry.path().join(SNAPSHOT_FILE);
-                match fs::read(&path) {
-                    Ok(bytes) => {
-                        let session: Session = serde_json::from_slice(&bytes)?;
-                        sessions.push(SessionSummary::from(&session));
-                    }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                        ) => {}
-                    Err(error) => return Err(StoreError::io(path, error)),
-                }
-            }
-            sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-            Ok(sessions)
-        })
-        .await
+        blocking(move || session_index::list_sessions(&root).map(|(sessions, _)| sessions)).await
     }
 }
 
@@ -329,18 +315,18 @@ pub(crate) enum Durability {
     /// The bytes are on stable storage before the file takes its final name.
     Synced,
     /// The file can be rebuilt from other files, so it is not synced.
-    #[expect(dead_code, reason = "used by the listing index")]
     Rebuildable,
 }
 
 /// Replaces `directory/name` with `bytes` so that readers see either the old
-/// or the new content in full, never a mixture.
+/// or the new content in full, never a mixture. Returns the metadata of the
+/// file that now has that name.
 pub(crate) fn write_atomic(
     directory: &Path,
     name: &str,
     bytes: &[u8],
     durability: Durability,
-) -> Result<(), StoreError> {
+) -> Result<fs::Metadata, StoreError> {
     let path = directory.join(name);
     // Unique per writer, so two writers never share a temporary file.
     let temporary = directory.join(format!(
@@ -355,8 +341,12 @@ pub(crate) fn write_atomic(
         if durability == Durability::Synced {
             file.sync_all().map_err(|error| StoreError::io(&temporary, error))?;
         }
+        // Taken from the handle, so it describes these bytes even if another
+        // writer replaces the file right after the rename.
+        let metadata = file.metadata().map_err(|error| StoreError::io(&temporary, error))?;
         drop(file);
-        fs::rename(&temporary, &path).map_err(|error| StoreError::io(&path, error))
+        fs::rename(&temporary, &path).map_err(|error| StoreError::io(&path, error))?;
+        Ok(metadata)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -387,7 +377,7 @@ fn remove_stale_temporaries(directory: &Path) {
 /// Whether a name in the store's root is a session directory: a UUID in its
 /// 32-digit form. Everything else, such as a directory moved aside for
 /// deletion, is not a session.
-fn is_session_directory_name(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn is_session_directory_name(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .is_some_and(|name| name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }

@@ -20,6 +20,7 @@ mod prompt;
 mod recovery;
 mod replay;
 mod scheduler;
+mod session_index;
 mod session_lock;
 mod steering;
 mod store;
