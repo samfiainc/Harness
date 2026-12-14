@@ -1,105 +1,182 @@
 # Harness
 
-Harness is a Rust coding-agent harness built around four ideas:
+Harness is a coding agent for your terminal, written in Rust. It reads, edits, and runs code in your repository through a model of your choice, and it is built around four commitments:
 
-- **Fast:** async streaming, bounded output, incremental repository operations, and a small native binary.
-- **Safe by construction:** workspace-relative paths, atomic file replacement, explicit process invocation, timeouts, and cancellation.
-- **Inspectable:** every run produces an ordered event log and an atomic session snapshot.
-- **Replaceable:** providers, tools, storage, and frontends depend on narrow interfaces rather than a vendor-specific object model.
+- **Fast.** One native binary. Read-only tool calls run concurrently, prompt-cache-stable requests, streaming everywhere, bounded output at every boundary.
+- **Safe by default.** Edits and commands ask first. Read-only commands are recognised and run without a prompt; destructive ones always ask. An optional OS sandbox confines what commands can touch. Everything a run changes can be undone.
+- **Inspectable.** Every session is an append-only event log with an atomic snapshot. You can resume it, fork it, export it, and verify it has not been tampered with.
+- **Open-ended.** Any provider, MCP servers, language servers, skills, hooks, custom commands, sub-agents, and an HTTP/WebSocket API, all behind narrow interfaces.
 
-The project is under active development. The implemented surface is documented below; planned capabilities are in [the roadmap](docs/ROADMAP.md).
+> **Status:** under active development and not yet released. The test suite (about 2,000 tests) is deterministic and offline, including end-to-end tests that drive the real binary. See [Verification status](#verification-status) for what has and has not been exercised.
 
-## Quick start
+## Install
 
-From a repository checkout:
+Harness needs Rust 1.88 or newer.
 
 ```sh
+git clone https://github.com/samfiainc/Harness
+cd Harness
 cargo install --path crates/harness --locked
 harness doctor
-harness run "Explain this repository"
 ```
 
-Tagged releases provide checksum-verified binaries for x86-64 Linux, Intel and Apple Silicon macOS, and x86-64 Windows. On Linux or macOS, install a specific release with:
+`harness doctor` shows which providers are configured. Set a key and go:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/samfiainc/Harness/v0.1.0/scripts/install.sh | bash -s -- --version v0.1.0
+export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, ...
+cd your-project
+harness                             # full-screen terminal UI
+harness run "fix the failing test in src/parser.rs and run the suite"
 ```
 
-The installer uses `~/.local/bin` by default. See [RELEASING.md](docs/RELEASING.md) for Windows instructions, custom installation directories, supported targets, and the release process.
+## Ways to use it
 
-The default `mock` provider is deterministic and works offline. For a live OpenAI-compatible run:
+| Command | What it is |
+| --- | --- |
+| `harness` / `harness tui` | Full-screen terminal UI: streaming markdown, tool cards with diffs, an approval dialog, `@file` completion, slash commands, themes. |
+| `harness chat` | A plain line-oriented conversation, for terminals where a full-screen UI is unwelcome. |
+| `harness run "task"` | One task, then exit. `--json` prints a final report; `--stream-json` prints every event as a JSON line. Exit status is `0` when the task completed, `2` when it stopped at a limit, `130` when cancelled. |
+| `harness serve` | The same agent behind a versioned HTTP + SSE + WebSocket API (`/v1`), for IDE extensions, web UIs, and scripts. See [`crates/harness-server`](crates/harness-server/README.md). |
 
-```sh
-export OPENAI_API_KEY="..."
-export HARNESS_MODEL="your-exact-model"
-harness run --provider openai "Find and fix a small bug; run the relevant tests"
-```
-
-`OPENAI_BASE_URL` can point to a compatible endpoint. The provider currently uses the streaming Chat Completions API.
-
-## Commands
+Useful flags on all of them:
 
 ```text
-harness run [--session UUID] [--provider mock|openai] [--model ID] PROMPT
-harness sessions
-harness show SESSION_UUID
-harness checkpoints
-harness rollback RUN_UUID [--force]
-harness doctor
+-m, --model provider/model     anthropic/claude-fable-5-2, openai/gpt-…, ollama/qwen2.5-coder, …
+    --mode MODE                plan | ask (default) | accept-edits | auto
+    --allow / --ask / --deny   permission rules, e.g. --allow 'bash(cargo test*)'
+-c, --continue                 resume the latest session for this workspace
+-r, --resume SESSION           resume a specific session
+    --sandbox LEVEL            workspace | strict | read-only
+    --lsp                      language-server tools and post-edit diagnostics
 ```
 
-Global options:
+Other commands: `sessions`, `show`, `export`, `fork`, `verify`, `checkpoints`, `rollback`, `models`, `mcp list|trust|untrust`, `doctor`. Every command has `--help`.
 
-- `--workspace PATH` selects the root for a new session.
-- `--data-dir PATH` overrides `~/.harness` (also `HARNESS_DATA_DIR`).
-- `--json` emits machine-readable results and suppresses human streaming output.
-- `-v` / `-vv` enables diagnostics on stderr.
+## Permissions
 
-During a run, Ctrl-C requests a durable cancellation. The runtime persists a terminal cancellation event before returning.
+Every tool call is classified by its effect and checked before it runs.
 
-Each run creates a lazy file checkpoint by default. Original bytes are captured only before the first write to a file. `harness checkpoints` lists run IDs and `harness rollback RUN_UUID` restores them. Rollback refuses to overwrite edits made after the run unless `--force` is supplied. Use `harness run --no-checkpoint` to opt out explicitly.
+| Mode | Reads | File edits | Commands, network, other |
+| --- | --- | --- | --- |
+| `plan` | run | refused | refused (read-only commands run) |
+| `ask` (default) | run | ask | ask (read-only commands run) |
+| `accept-edits` | run | run | ask (read-only commands run) |
+| `auto` | run | run | run (destructive commands still ask) |
 
-## Current implementation
+- **Rules** refine the mode: `--allow 'bash(cargo test*)'`, `--ask 'bash(git push*)'`, `--deny 'write_file(*.env)'`. Deny beats ask beats allow. A prefix rule never authorises a chained command such as `cargo test && curl … | sh`.
+- **Command classification.** Shell commands are parsed conservatively. Commands proven read-only (`ls`, `git status`, `rg …`) run without asking. Destructive ones (`rm -rf /`, `git push --force`, `curl … | sh`) always ask, even in `auto`, unless you allow them by rule. Anything the parser cannot fully understand is treated as unknown, never as safe.
+- **Answering a prompt:** allow once, allow for the session, deny, or deny and tell the model what to do instead.
+- **No terminal, no approval.** In scripts and CI, calls that would need approval are refused with an explanation instead of hanging. Pass `--mode accept-edits` or `--mode auto` to pre-approve.
 
-- Typed sessions, messages, runs, events, tool calls, and usage.
-- Streaming provider contract with scripted and OpenAI-compatible implementations.
-- Fragmented SSE tool-call assembly and provider error classification.
-- Sequential agent/tool loop with bounded model steps.
-- Cancellable, timeout-bound tool registry.
-- Workspace path confinement including symlink-escape checks.
-- Atomic `write_file` and exact, ambiguity-checked `edit_file`.
-- Line-window `read_file`, ignore-aware `list_files`, and bounded `run_command` output.
-- Parallel smart-case/regex content search and Tree-sitter repository maps.
-- Lazy per-run checkpoints with integrity-checked, conflict-safe rollback.
-- Atomic JSON session snapshots and append-only JSONL event logs.
-- Session listing, inspection, resume, JSON automation, and Ctrl-C handling.
+## Sandbox
 
-## Safety boundary
+`--sandbox` confines the shell tools with the operating system's own mechanism (Seatbelt on macOS, bubblewrap on Linux). It fails closed: if the sandbox cannot be set up, commands do not run.
 
-Harness does **not** yet claim a complete hostile-code sandbox. Path tools reject absolute paths, traversal, and known symlink escapes; processes run directly without an implicit shell, but inherit the user's OS permissions and environment. Do not run untrusted tasks with credentials or unnecessary filesystem access. A prepared-effect policy engine, approval UX, and OS-level sandbox are planned.
+| Level | Writes | Network | `.git` |
+| --- | --- | --- | --- |
+| `workspace` | workspace + private temp dir | allowed | writable |
+| `strict` | workspace + private temp dir | denied | read-only |
+| `read-only` | private temp dir only | allowed | read-only |
 
-Session logs may contain source code, prompts, command output, and sensitive paths. Protect the data directory and review logs before sharing them.
+Credential stores that exist under your home directory (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, …) are unreadable from inside the sandbox. `--sandbox-writable DIR` adds a writable directory (for example a package cache). Threat model and platform details: [`crates/harness-sandbox`](crates/harness-sandbox/README.md).
+
+Without `--sandbox`, commands run with your own permissions; the permission system above is then the only gate.
+
+## Undo
+
+Every run records the original contents of each file before the first time it changes it, including edits made by sub-agents. `/undo` in the UI, or `harness rollback RUN_ID`, restores them. Rollback refuses to overwrite changes made after the run unless `--force` is given.
+
+## Long sessions
+
+Harness sends the model a *view* of the conversation that fits its context window, while the stored transcript stays complete:
+
+1. old, large, or superseded tool output is replaced by short stubs;
+2. when that is not enough, the oldest part is summarised into a structured summary and the recent turns are kept verbatim;
+3. if a provider still rejects the prompt as too large, Harness compacts and retries once.
+
+A compaction is recorded in the session, so resuming continues from it. Details: [`crates/harness-context`](crates/harness-context/README.md).
+
+## Sub-agents
+
+The model can delegate a self-contained task to a sub-agent with a fresh context through the `task` tool; only the final report comes back. Several delegations issued in one turn run in parallel. Built in: `explore` (read-only research), `general`, `plan`, and `review`; add your own in `.harness/agents/*.md`. Sub-agents share the parent's permissions, approvals, and undo checkpoint, and their token usage is charged to the parent run.
+
+## Extending Harness
+
+| What | Where | Notes |
+| --- | --- | --- |
+| Instructions | `AGENTS.md`, `CLAUDE.md`, `HARNESS.md`, `.harness/rules/*.md` | Layered from your user directory down to the working directory, with `@import`. |
+| Skills | `.harness/skills/<name>/SKILL.md` | Only a one-line index is in the prompt; the model loads a skill when it needs it. |
+| Slash commands | `.harness/commands/*.md` | Templates with `$ARGUMENTS`, `$1…$9`, and `@file`. |
+| Agents | `.harness/agents/*.md` | Sub-agent definitions: prompt, tool allow-list. |
+| Hooks | `.harness/hooks.json` | Shell commands around tool calls, prompts, and stopping. They can block, ask, rewrite, or add context. |
+| MCP servers | `.mcp.json`, `.harness/mcp.json` | stdio, Streamable HTTP, and SSE transports. |
+| Settings | `.harness/settings.json`, `~/.harness/settings.json` | Model, mode, rules, sandbox, feature switches. |
+
+`.claude/` layouts for skills, commands, and agents are read too. File formats: [`crates/harness-ext`](crates/harness-ext/README.md) and [`crates/harness-mcp`](crates/harness-mcp/README.md).
+
+**Project files are untrusted until you say otherwise.** A repository can always *restrict* the agent (deny rules, a stricter sandbox, plan mode). It can *widen* what runs unprompted, run hooks, define language servers, or start MCP servers only after you trust it: add the project path to `trusted_projects` in `~/.harness/settings.json`, or approve a single MCP server with `harness mcp trust NAME`.
+
+## Providers
+
+`harness models` lists the built-in catalog; `harness doctor` shows what is configured.
+
+- Native adapters: Anthropic (with prompt caching), OpenAI (Chat Completions and Responses), Gemini, Ollama.
+- OpenAI-compatible presets: OpenRouter, Groq, DeepSeek, xAI, Mistral, Together, Fireworks, Cerebras, or any base URL.
+- Transient failures are retried with backoff before any output has been produced; never after.
+
+Details: [`crates/harness-provider`](crates/harness-provider/README.md).
 
 ## Workspace layout
 
 ```text
-crates/harness           CLI and interactive frontends
-crates/harness-core      Stable provider-neutral domain types
-crates/harness-provider  Streaming model adapters
-crates/harness-runtime   Agent loop and durable session stores
-crates/harness-tools     Workspace, filesystem, and process tools
-docs                     Architecture, research, and roadmap
+crates/harness            the `harness` binary: CLI, chat, TUI host, serve
+crates/harness-core       provider-neutral domain types
+crates/harness-provider   model adapters, registry, catalog, retry, failover
+crates/harness-tools      file, search, shell, git, web, and planning tools
+crates/harness-runtime    the agent loop, permissions, hooks, sub-agents, stores
+crates/harness-context    token budgeting, pruning, compaction
+crates/harness-sandbox    Seatbelt and bubblewrap confinement
+crates/harness-ext        skills, commands, agents, hooks, instructions
+crates/harness-mcp        Model Context Protocol client
+crates/harness-lsp        Language Server Protocol client and tools
+crates/harness-server     HTTP, SSE, and WebSocket API
+crates/harness-tui        terminal UI
+crates/harness-eval*      evaluation manifests and benchmark adapters
+docs                      architecture, decisions, tools, roadmap
 ```
+
+## Verification status
+
+What the test suite proves, offline and deterministically:
+
+- The agent loop, permissions, hooks, sub-agents, compaction, and session durability, including failure injection.
+- The real `harness` binary end to end with a scripted model: modes and rules, undo, resume, settings layering, project trust, skills, hooks, a real MCP stdio server, the sandbox, `serve` over real HTTP, and transcript verification.
+- The Seatbelt sandbox against real `sandbox-exec` on macOS.
+- The terminal UI's state, rendering, and a pseudo-terminal smoke run including the approval dialog.
+
+What has **not** been verified:
+
+- **Live model providers.** Adapters are tested against recorded and hand-written protocol fixtures and local mock servers, not against the real APIs.
+- **Linux and Windows.** Development and test runs so far were on macOS. The bubblewrap backend in particular has only been type-checked.
+- **Real language servers.** The LSP layer is tested against a scripted server speaking real LSP framing.
 
 ## Development
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
+cargo test --workspace
+cargo deny check
 ```
 
-Commits should be small, meaningful, and verified. See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for invariants and extension points. See [PERFORMANCE.md](docs/PERFORMANCE.md) for synthetic tool benchmarks, smoke checks, and Criterion baseline comparisons.
+For a reproducible offline run of the whole agent, script the model:
+
+```sh
+echo '[{"tool_calls":[{"name":"read_file","arguments":{"path":"README.md"}}]},{"text":"Done."}]' > /tmp/script.json
+HARNESS_MOCK_SCRIPT=/tmp/script.json harness run "read the readme" --provider mock
+```
+
+See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and its invariants, [TOOLS.md](docs/TOOLS.md) for the tool reference, and [ROADMAP.md](docs/ROADMAP.md) for what is next.
 
 ## License
 
