@@ -1,8 +1,16 @@
 //! OpenAI Responses API streaming support.
 //!
-//! Assistant messages can replay encrypted reasoning by setting
-//! `metadata.openai_responses.reasoning_items` to the reasoning output items returned by OpenAI.
-//! The items are sent before the assistant message and its function calls.
+//! Reasoning models return opaque `reasoning` output items that must be sent
+//! back, with the other output items of the turn and in their original order,
+//! for the model to continue its reasoning after a tool call. The adapter
+//! records a turn's output items in the request's
+//! [`ProviderStateSink`](crate::ProviderStateSink) and replays them from the
+//! assistant message's provider state.
+//! <https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context>
+//!
+//! The older `metadata.openai_responses.reasoning_items` on an assistant
+//! message is still honoured: those items are sent before the message and its
+//! function calls.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,9 +28,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     CompletionRequest, ModelCatalog, ModelOption, ModelProvider, ProviderError, ProviderErrorKind,
-    ProviderId, ProviderStream, RateLimitTracker, ReasoningControl, StopReason, StreamEvent,
-    TopEffort, http,
+    ProviderId, ProviderStateSink, ProviderStream, RateLimitTracker, ReasoningControl, StopReason,
+    StreamEvent, TopEffort, http, provider_state,
 };
+
+/// Key of this adapter's entry in a message's provider state.
+const STATE_API: &str = "openai_responses";
 
 pub struct OpenAiResponsesProvider {
     client: Client,
@@ -122,7 +133,8 @@ impl ModelProvider for OpenAiResponsesProvider {
             };
             return Err(api_error(status, &message, retry_after));
         }
-        Ok(Box::pin(responses_stream(response, cancellation)))
+        let capture = request.provider_state.map(|sink| (sink, request.model));
+        Ok(Box::pin(responses_stream(response, cancellation, capture)))
     }
 }
 
@@ -224,6 +236,10 @@ fn append_message(input: &mut Vec<Value>, message: &Message) -> Result<(), Provi
             }));
         }
         Role::Assistant => {
+            if let Some(items) = replayed_output_items(message) {
+                input.extend(items);
+                return Ok(());
+            }
             input.extend(reasoning_replay_items(message)?);
             let content = message
                 .content
@@ -264,6 +280,49 @@ fn append_message(input: &mut Vec<Value>, message: &Message) -> Result<(), Provi
         }
     }
     Ok(())
+}
+
+/// The turn's output items as OpenAI returned them, from the provider state.
+///
+/// They are replayed verbatim, which keeps each reasoning item next to the
+/// function call it led to and preserves fields such as a message's `phase`.
+/// If the message no longer matches the items (its text was edited, a call
+/// was removed), `None` falls back to rebuilding the turn from the message,
+/// without reasoning.
+fn replayed_output_items(message: &Message) -> Option<Vec<Value>> {
+    let items = provider_state::for_api(message, STATE_API)?.get("output")?.as_array()?;
+    let mut calls = message.tool_calls.iter();
+    let mut text = String::new();
+    let mut consistent = true;
+    for item in items {
+        match item_type(item) {
+            Some("reasoning") => {}
+            Some("message") => {
+                for part in item.get("content").and_then(Value::as_array).into_iter().flatten() {
+                    if part.get("type").and_then(Value::as_str) == Some("output_text") {
+                        text.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
+                    }
+                }
+            }
+            Some("function_call") => {
+                let field = |name: &str| item.get(name).and_then(Value::as_str);
+                consistent &= calls.next().is_some_and(|call| {
+                    field("call_id") == Some(call.id.0.as_str())
+                        && field("name") == Some(call.name.as_str())
+                });
+            }
+            _ => consistent = false,
+        }
+    }
+    if !consistent || calls.next().is_some() || text != message.text() {
+        tracing::debug!(
+            message = %message.id,
+            "assistant message no longer matches its recorded output items; \
+             sending it without reasoning items"
+        );
+        return None;
+    }
+    Some(items.clone())
 }
 
 fn reasoning_replay_items(message: &Message) -> Result<Vec<Value>, ProviderError> {
@@ -354,6 +413,9 @@ struct ResponseState {
     text_delta_items: BTreeSet<String>,
     reasoning_delta_items: BTreeSet<String>,
     emitted_tool_call: bool,
+    /// Completed output items by position, kept for the provider state.
+    output_items: BTreeMap<u64, Value>,
+    has_reasoning_item: bool,
 }
 
 struct EventBatch {
@@ -456,8 +518,29 @@ impl ResponseState {
         }
     }
 
+    /// Keeps a completed output item for the provider state.
+    fn record_output_item(&mut self, value: &Value, item: &Value) {
+        if !matches!(item_type(item), Some("reasoning" | "message" | "function_call")) {
+            return;
+        }
+        self.has_reasoning_item |= item_type(item) == Some("reasoning");
+        let next = self.output_items.keys().next_back().map_or(0, |last| last + 1);
+        let index = value.get("output_index").and_then(Value::as_u64).unwrap_or(next);
+        self.output_items.insert(index, item.clone());
+    }
+
+    /// The provider state of a finished turn, when it contains reasoning.
+    fn provider_state(&mut self, model: &str) -> Option<Value> {
+        if !self.has_reasoning_item {
+            return None;
+        }
+        let output = std::mem::take(&mut self.output_items).into_values().collect::<Vec<_>>();
+        Some(provider_state::wrap(STATE_API, json!({"model": model, "output": output})))
+    }
+
     fn output_item_done(&mut self, value: &Value) -> Result<EventBatch, ProviderError> {
         let item = required_item(value)?;
+        self.record_output_item(value, item);
         match item_type(item) {
             Some("function_call") => {
                 let item_id = required_string(item, "id", "function call output item")?;
@@ -597,6 +680,7 @@ impl PendingFunctionCall {
 fn responses_stream(
     response: reqwest::Response,
     cancellation: CancellationToken,
+    capture: Option<(ProviderStateSink, String)>,
 ) -> impl futures::Stream<Item = Result<StreamEvent, ProviderError>> + Send {
     async_stream::stream! {
         let mut events = response.bytes_stream().eventsource();
@@ -648,6 +732,11 @@ fn responses_stream(
         };
         if let Some(usage) = terminal.usage {
             yield Ok(StreamEvent::Usage(usage));
+        }
+        if let Some((sink, model)) = capture
+            && let Some(provider_state) = state.provider_state(&model)
+        {
+            sink.set(provider_state);
         }
         yield Ok(StreamEvent::Done(terminal.stop_reason));
     }
@@ -702,6 +791,202 @@ fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> P
     );
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    fn reasoning_item() -> Value {
+        json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "Need the file."}],
+            "encrypted_content": "gAAAA-opaque",
+        })
+    }
+
+    fn message_item() -> Value {
+        json!({
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": "Reading.", "annotations": []}],
+        })
+    }
+
+    fn call_item() -> Value {
+        json!({
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": "read_file",
+            "arguments": "{\"path\":\"a.rs\"}",
+            "status": "completed",
+        })
+    }
+
+    fn done(index: u64, item: Value) -> Value {
+        json!({"type": "response.output_item.done", "output_index": index, "item": item})
+    }
+
+    fn assistant(state: Value) -> Message {
+        Message::assistant("Reading.")
+            .with_tool_calls(vec![ToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "a.rs"}),
+            }])
+            .with_provider_state(state)
+    }
+
+    fn turn_state() -> Value {
+        json!({"openai_responses": {
+            "model": "gpt-6.2-sol",
+            "output": [reasoning_item(), message_item(), call_item()],
+        }})
+    }
+
+    #[test]
+    fn completed_output_items_become_the_turn_state_in_output_order() {
+        let mut state = ResponseState::default();
+        // Items may complete out of order; `output_index` decides.
+        for event in [done(1, message_item()), done(0, reasoning_item()), done(2, call_item())] {
+            state.handle(&event).unwrap();
+        }
+        // Items this adapter never sends back are left out.
+        state.handle(&done(3, json!({"type": "web_search_call", "id": "ws_1"}))).unwrap();
+        assert_eq!(state.provider_state("gpt-6.2-sol"), Some(turn_state()));
+    }
+
+    #[test]
+    fn a_turn_without_reasoning_items_has_no_state() {
+        let mut state = ResponseState::default();
+        state.handle(&done(0, message_item())).unwrap();
+        state.handle(&done(1, call_item())).unwrap();
+        assert_eq!(state.provider_state("gpt-4.1"), None);
+    }
+
+    #[test]
+    fn the_recorded_items_are_replayed_verbatim_before_the_tool_output() {
+        let request = CompletionRequest::new(
+            "gpt-6.2-sol",
+            vec![
+                Message::user("Fix it"),
+                assistant(turn_state()),
+                Message::tool("call_1".into(), "read_file", "fn main() {}"),
+            ],
+        );
+        let body = request_body(&request, &ModelCatalog::built_in()).unwrap();
+        assert_eq!(
+            body["input"],
+            json!([
+                {"role": "user", "content": [{"type": "input_text", "text": "Fix it"}]},
+                reasoning_item(),
+                message_item(),
+                call_item(),
+                {"type": "function_call_output", "call_id": "call_1", "output": "fn main() {}"},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_message_that_no_longer_matches_is_rebuilt_without_reasoning() {
+        let rebuilt = |message: Message| {
+            let mut input = Vec::new();
+            append_message(&mut input, &message).unwrap();
+            json!(input)
+        };
+        let plain = json!([
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Reading."}]},
+            {"type": "function_call", "call_id": "call_1", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"},
+        ]);
+
+        let mut renamed = assistant(turn_state());
+        renamed.tool_calls[0].name = "other".into();
+        assert_eq!(rebuilt(renamed)[1]["name"], "other");
+
+        let mut edited = assistant(turn_state());
+        edited.content = vec![ContentPart::text("Reading. [pruned]")];
+        assert_eq!(rebuilt(edited)[0]["content"][0]["text"], "Reading. [pruned]");
+
+        let mut extra = assistant(turn_state());
+        extra.tool_calls.push(ToolCall::new("list", json!({})));
+        assert_eq!(rebuilt(extra).as_array().unwrap().len(), 3);
+
+        for broken in [
+            json!({"openai_responses": {"output": [{"type": "web_search_call"}]}}),
+            json!({"openai_responses": {"output": "nope"}}),
+            json!({"anthropic": {"content": []}}),
+        ] {
+            assert_eq!(rebuilt(assistant(broken.clone())), plain, "{broken}");
+        }
+    }
+
+    #[test]
+    fn legacy_reasoning_metadata_still_precedes_the_rebuilt_turn() {
+        let mut message = Message::assistant("Reading.");
+        message.metadata = json!({"openai_responses": {"reasoning_items": [reasoning_item()]}});
+        let mut input = Vec::new();
+        append_message(&mut input, &message).unwrap();
+        assert_eq!(input[0], reasoning_item());
+        assert_eq!(input[1]["type"], "message");
+    }
+
+    #[tokio::test]
+    async fn state_reaches_the_sink_before_done() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 8192];
+            let _ = socket.read(&mut request).await.unwrap();
+            let events = [
+                done(0, reasoning_item()),
+                json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Reading."}),
+                done(1, message_item()),
+                done(2, call_item()),
+                json!({"type": "response.completed", "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                }}),
+            ];
+            let mut response = String::from(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            );
+            for event in events {
+                response.push_str(&format!("data: {event}\n\n"));
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let provider =
+            OpenAiResponsesProvider::new(SecretString::from("secret"), format!("http://{address}"))
+                .unwrap();
+        let sink = ProviderStateSink::new();
+        let request = CompletionRequest::new("gpt-6.2-sol", vec![Message::user("Fix it")])
+            .with_provider_state(sink.clone());
+        let events = provider
+            .complete(request, CancellationToken::new())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(events.last(), Some(&StreamEvent::Done(StopReason::ToolUse)));
+        // The summary of a reasoning item that streamed no deltas is still shown.
+        assert!(events.contains(&StreamEvent::ReasoningDelta("Need the file.".into())));
+        assert_eq!(sink.take(), Some(turn_state()));
+    }
 }
 
 #[cfg(test)]
