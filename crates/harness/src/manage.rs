@@ -385,7 +385,10 @@ pub async fn mcp(
             println!("{}", integrations::set_mcp_trust(workspace, data_dir, &name, false)?);
         }
         McpCommand::List => {
-            let setup = integrations::load_mcp(workspace, data_dir, false);
+            // Honour whole-project trust the same way a run does.
+            let trusted = crate::config::apply(Default::default(), workspace, data_dir)
+                .is_ok_and(|resolved| resolved.project_trusted);
+            let setup = integrations::load_mcp(workspace, data_dir, trusted);
             let issues: Vec<String> =
                 setup.servers.issues.iter().map(ToString::to_string).collect();
             let Some(manager) = integrations::start_mcp(setup).await else {
