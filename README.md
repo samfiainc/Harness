@@ -99,7 +99,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
 ```
 
-Commits should be small, meaningful, and verified. See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for invariants and extension points.
+Commits should be small, meaningful, and verified. See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for invariants and extension points. See [PERFORMANCE.md](docs/PERFORMANCE.md) for synthetic tool benchmarks, smoke checks, and Criterion baseline comparisons.
 
 ## License
 
