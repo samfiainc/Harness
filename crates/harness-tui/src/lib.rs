@@ -3,8 +3,10 @@
 #![forbid(unsafe_code)]
 
 mod app;
-#[allow(dead_code)] // consumed by the markdown renderer
+#[allow(dead_code)] // consumed by the transcript renderer
 mod highlight;
+#[allow(dead_code)] // consumed by the transcript renderer
+mod markdown;
 mod state;
 #[allow(dead_code)] // consumed by the markdown and transcript renderers
 mod text;
