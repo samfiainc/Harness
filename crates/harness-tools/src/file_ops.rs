@@ -436,4 +436,38 @@ mod tests {
         assert!(output.structured["path"].as_str().unwrap().len() <= 64);
         assert!(output.output.len() <= 96);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_symlinks_cannot_escape_the_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let workspace = Workspace::new(temp.path()).unwrap();
+        fs::write(outside.path().join("outside.txt"), "outside").await.unwrap();
+        symlink(outside.path().join("outside.txt"), workspace.root().join("escape")).unwrap();
+
+        let delete_error =
+            DeleteFile.execute(json!({"path": "escape"}), &context(&workspace)).await.unwrap_err();
+        let move_error = MoveFile
+            .execute(json!({"source": "escape", "destination": "copy.txt"}), &context(&workspace))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(delete_error, ToolError::OutsideWorkspace(_)));
+        assert!(matches!(move_error, ToolError::OutsideWorkspace(_)));
+        assert_eq!(
+            fs::read_to_string(outside.path().join("outside.txt")).await.unwrap(),
+            "outside"
+        );
+        assert!(fs::symlink_metadata(workspace.root().join("escape")).await.is_ok());
+    }
+
+    #[test]
+    fn file_operations_are_in_the_standard_registry() {
+        let registry = crate::standard_registry();
+        assert!(registry.contains("delete_file"));
+        assert!(registry.contains("move_file"));
+    }
 }
