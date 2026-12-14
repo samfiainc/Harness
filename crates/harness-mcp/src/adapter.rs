@@ -1,6 +1,6 @@
 //! Exposing MCP server tools through the Harness [`Tool`] trait.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use harness_core::ToolSpec;
@@ -134,13 +134,9 @@ impl Tool for McpToolAdapter {
     }
 }
 
-/// Report a failure that has no dedicated [`ToolError`] variant.
-///
-/// `ToolError` has no general "the tool failed" case, so these surface as an I/O failure whose
-/// path is the tool name: `I/O failed for mcp__server__tool: <message>`. This is the single
-/// place to change if `harness-tools` gains a more specific variant.
+/// A failure reported by the server or the transport, as the model should read it.
 pub(crate) fn failure(tool: &str, message: &str) -> ToolError {
-    ToolError::Io { path: PathBuf::from(tool), source: std::io::Error::other(message.to_owned()) }
+    ToolError::Failed(format!("{tool} failed: {message}"))
 }
 
 /// Map a protocol failure onto the closest [`ToolError`], keeping the message bounded.
@@ -180,10 +176,7 @@ mod tests {
             "invalid arguments for mcp__s__t: missing `path`"
         );
         let closed = tool_error("mcp__s__t", &McpError::Closed("server exited".into()), 100);
-        assert_eq!(
-            closed.to_string(),
-            "I/O failed for mcp__s__t: MCP connection closed: server exited"
-        );
+        assert_eq!(closed.to_string(), "mcp__s__t failed: MCP connection closed: server exited");
         let long = McpError::Protocol("x".repeat(10_000));
         assert!(tool_error("t", &long, 256).to_string().len() < 300);
     }

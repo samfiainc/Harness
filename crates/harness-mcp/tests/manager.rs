@@ -203,7 +203,7 @@ async fn tools_route_to_their_own_server() {
     assert_eq!(from_beta.output, "beta:echo:two");
 
     let failed = find(&tools, "mcp__alpha__fail").execute(json!({}), &sandbox.context).await;
-    assert_eq!(failed.unwrap_err().to_string(), "I/O failed for mcp__alpha__fail: it broke");
+    assert_eq!(failed.unwrap_err().to_string(), "mcp__alpha__fail failed: it broke");
     assert!(manager.client("alpha").is_some());
     assert!(manager.client("nope").is_none());
     assert_eq!(manager.stderr("alpha"), None, "HTTP servers have no stderr");

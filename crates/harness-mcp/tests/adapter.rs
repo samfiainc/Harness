@@ -177,7 +177,7 @@ async fn tool_reported_errors_and_rpc_errors_become_tool_errors() {
         (reported, invalid, internal)
     };
     let ((reported, invalid, internal), ()) = tokio::join!(calls, serve);
-    assert_eq!(reported.to_string(), "I/O failed for mcp__files__read: no such file: a.txt");
+    assert_eq!(reported.to_string(), "mcp__files__read failed: no such file: a.txt");
     assert_eq!(
         invalid.to_string(),
         "invalid arguments for mcp__files__read: path must be a string"
