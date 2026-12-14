@@ -301,7 +301,7 @@ fn gemini_stream(
                         .and_then(Value::as_str)
                         .filter(|signature| !signature.is_empty());
                     if let Some(call) = part.get("functionCall") {
-                        pending.push(PendingFunctionCall::new(call, signature));
+                        PendingFunctionCall::push_or_merge(&mut pending, call, signature);
                     } else if let Some(signature) = signature {
                         deferred_thought_signature = Some(signature.to_owned());
                     }
@@ -372,6 +372,52 @@ impl PendingFunctionCall {
             name: call.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
             arguments: call.get("args").cloned().unwrap_or_else(|| json!({})),
             thought_signature: thought_signature.map(str::to_owned),
+        }
+    }
+
+    fn push_or_merge(pending: &mut Vec<Self>, call: &Value, signature: Option<&str>) {
+        let id = call.get("id").and_then(Value::as_str);
+        if let Some(id) = id {
+            if let Some(existing) =
+                pending.iter_mut().find(|existing| existing.id.as_deref() == Some(id))
+            {
+                existing.merge(call, signature);
+                return;
+            }
+        } else if let Some(existing) = pending.last_mut() {
+            let is_continuation =
+                existing.id.is_some() || call.get("name").and_then(Value::as_str).is_none();
+            if is_continuation {
+                existing.merge(call, signature);
+                return;
+            }
+        }
+        pending.push(Self::new(call, signature));
+    }
+
+    fn merge(&mut self, call: &Value, signature: Option<&str>) {
+        if self.id.is_none() {
+            self.id = call.get("id").and_then(Value::as_str).map(str::to_owned);
+        }
+        if self.name.is_empty() {
+            self.name = call.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+        }
+        if let Some(arguments) = call.get("args") {
+            match (&mut self.arguments, arguments) {
+                (Value::String(current), Value::String(fragment)) => current.push_str(fragment),
+                (Value::Object(current), Value::Object(fragment)) => {
+                    current.extend(fragment.clone());
+                }
+                (current @ Value::Object(_), arguments)
+                    if current.as_object().is_some_and(|object| object.is_empty()) =>
+                {
+                    *current = arguments.clone();
+                }
+                (current, arguments) => *current = arguments.clone(),
+            }
+        }
+        if let Some(signature) = signature {
+            self.thought_signature = Some(signature.to_owned());
         }
     }
 
@@ -569,6 +615,30 @@ mod tests {
         let missing_name =
             PendingFunctionCall::new(&json!({ "args": {} }), None).finish().unwrap_err();
         assert_eq!(missing_name.kind, ProviderErrorKind::Protocol);
+    }
+
+    #[test]
+    fn assembles_fragmented_function_calls_once() {
+        let mut pending = Vec::new();
+        PendingFunctionCall::push_or_merge(
+            &mut pending,
+            &json!({
+                "id": "call-1",
+                "name": "read_file",
+                "args": "{\"path\":"
+            }),
+            None,
+        );
+        PendingFunctionCall::push_or_merge(
+            &mut pending,
+            &json!({ "args": "\"a.rs\"}" }),
+            Some("signed-thought"),
+        );
+        assert_eq!(pending.len(), 1);
+        let (call, signature) = pending.pop().unwrap().finish().unwrap();
+        assert_eq!(call.id.0, "call-1");
+        assert_eq!(call.arguments, json!({ "path": "a.rs" }));
+        assert_eq!(signature.as_deref(), Some("signed-thought"));
     }
 
     #[tokio::test]
