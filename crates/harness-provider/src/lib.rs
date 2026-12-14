@@ -12,6 +12,7 @@ mod openai;
 mod openai_responses;
 mod provider;
 mod rate_limit;
+mod retry;
 mod types;
 
 pub use anthropic::AnthropicProvider;
@@ -27,4 +28,5 @@ pub use openai::OpenAiProvider;
 pub use openai_responses::OpenAiResponsesProvider;
 pub use provider::ModelProvider;
 pub use rate_limit::{RateLimitCache, RateLimitSnapshot, RateLimitWindow};
+pub use retry::{RetryPolicy, RetrySafety};
 pub use types::{CompletionRequest, ProviderStream, StopReason, StreamEvent};
