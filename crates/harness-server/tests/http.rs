@@ -616,3 +616,57 @@ async fn version_and_method_errors_are_problem_documents() {
     assert_eq!(error["type"], "urn:harness:problem:method_not_allowed");
     assert_eq!(error["title"], "Method Not Allowed");
 }
+
+#[tokio::test]
+async fn standard_and_admission_routes_have_independent_time_limits() {
+    let provider = Arc::new(PendingProvider { started: Notify::new() });
+    let fixture = Fixture::with_config(
+        provider.clone(),
+        ServerConfig {
+            request_timeout: Duration::from_secs(30),
+            admission_timeout: Duration::from_millis(25),
+            ..ServerConfig::default()
+        },
+    );
+    let session = fixture.create_session().await;
+
+    // The asynchronous route answers immediately and is not bound by the run's duration.
+    let (status, run) = post_json(
+        &fixture.app,
+        &format!("/v1/sessions/{}/runs", session.id),
+        json!({"prompt": "x"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+    tokio::time::timeout(Duration::from_secs(1), provider.started.notified()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (_, still) = get_json(
+        &fixture.app,
+        &format!("/v1/sessions/{}/runs/{}", session.id, run["run_id"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(still["status"], "running", "an async run outlives every request timeout");
+
+    // The synchronous route on another session is cut off by its own, shorter limit.
+    let other = fixture.create_session().await;
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &format!("/v1/sessions/{}/admissions", other.id),
+            json!({"prompt": "wait"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.headers()[CONTENT_TYPE], "application/problem+json");
+    let (status, error) = response_json(response).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(error["code"], "request_timeout");
+    wait_for_cancellation(&*fixture.store, other.id).await;
+
+    let cancel =
+        format!("/v1/sessions/{}/runs/{}/cancel", session.id, run["run_id"].as_str().unwrap());
+    post_json(&fixture.app, &cancel, json!({})).await;
+    wait_for_cancellation(&*fixture.store, session.id).await;
+}
