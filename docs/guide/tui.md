@@ -22,7 +22,7 @@ harness tui --theme light --no-mouse
 
 It needs a terminal on both standard input and standard output; otherwise it exits with ``the terminal UI needs a terminal; use `harness run "task"` in scripts``.
 
-A bare `harness` cannot take agent flags and does not read `HARNESS_MODEL`, `HARNESS_PROVIDER`, or `HARNESS_MODE`; use `harness tui` when you need either. See [known issues](KNOWN_ISSUES.md#a-bare-harness-ignores-harness_provider-harness_model-and-harness_mode).
+A bare `harness` cannot take agent flags (`harness --mode plan` is an error; write `harness tui --mode plan`). It does read `HARNESS_MODEL`, `HARNESS_PROVIDER`, `HARNESS_MODE`, and your settings files, exactly as `harness tui` does.
 
 ## The screen
 

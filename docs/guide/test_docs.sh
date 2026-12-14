@@ -126,6 +126,60 @@ hs() {
     STATUS=$?
 }
 
+# tty KEYS ARGS...: run harness under a pseudo-terminal, as a person would, with
+# $TTY_ENV added to its environment. KEYS is typed after the screen is drawn:
+# groups separated by `|`, with Python escapes such as \r. What the program
+# wrote, escape sequences included, is left in $OUT; the screen is drawn cell
+# by cell, so only single words are reliable to look for. Needs python3.
+TTY_ENV=""
+cat > "$TMP/in_terminal.py" << 'EOF'
+import fcntl, os, pty, select, struct, sys, termios, time
+
+keys = sys.argv[1].encode().decode("unicode_escape").encode("latin-1")
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 110, 0, 0))
+    os.execvp(sys.argv[2], sys.argv[2:])
+out = b""
+
+
+def pump(seconds):
+    global out
+    end = time.time() + seconds
+    while time.time() < end:
+        if select.select([fd], [], [], 0.05)[0]:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                return
+            if not data:
+                return
+            out += data
+
+
+try:
+    pump(0.5)
+    # The UI asks the terminal what it supports; answer like a VT220.
+    os.write(fd, b"\x1b[?62c")
+    pump(1.5)
+    for group in keys.split(b"|") if keys else []:
+        os.write(fd, group)
+        pump(0.8)
+except OSError:
+    pass
+try:
+    os.kill(pid, 15)
+except OSError:
+    pass
+sys.stdout.write(out.decode("utf-8", "replace"))
+EOF
+tty() {
+    tty_keys=$1
+    shift
+    # shellcheck disable=SC2086
+    OUT=$(env $TTY_ENV python3 "$TMP/in_terminal.py" "$tty_keys" "$HARNESS" -C "$W" --data-dir "$D" "$@" 2>&1)
+}
+
 # json_string TEXT: TEXT as the inside of a JSON string.
 json_string() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 
@@ -230,6 +284,21 @@ h show "$short"
 check "short ids are rejected (known issue)" "invalid length: found 8"
 h show "$(first_session_id)"
 check "show prints the conversation" "[User] summarise the readme"
+
+# A bare `harness` takes no agent flags but reads the environment.
+fresh gs-bare
+if have python3; then
+    TTY_ENV="HARNESS_PROVIDER=mock HARNESS_MODE=plan"
+    tty ""
+    check "bare harness opens the UI" "Harness"
+    check_absent "bare harness honours HARNESS_PROVIDER" "no model provider is configured"
+    check "bare harness honours HARNESS_MODE" ";2Hplan"
+    TTY_ENV=""
+    tty ""
+    check "bare harness with nothing configured" "no model provider is configured"
+else
+    skip "terminal UI checks (python3 not found)"
+fi
 
 # ---------------------------------------------------------------------------
 section "permissions.md: modes and classification"

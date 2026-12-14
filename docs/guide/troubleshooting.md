@@ -19,7 +19,7 @@ To reproduce a problem without a model or network, script the model's turns; see
 
 No API key is set and no model was named. Export a key, or name a model that needs none (`-m ollama/<model>`), or use `--provider mock` to try things offline. `harness doctor` shows what Harness can see.
 
-If you did set `HARNESS_PROVIDER` or `HARNESS_MODEL` and ran a bare `harness`: those variables are read by `harness tui`, `chat`, `run`, and `serve`, but not when there is no subcommand. Run `harness tui`. ([Known issue](KNOWN_ISSUES.md#a-bare-harness-ignores-harness_provider-harness_model-and-harness_mode).)
+`harness config` shows the model, mode, rules, and sandbox that would be used in this directory and which settings files were read, without starting anything.
 
 ### ``error: provider `anthropic` is not configured: set ANTHROPIC_API_KEY to your API key``
 

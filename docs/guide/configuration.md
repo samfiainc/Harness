@@ -126,7 +126,7 @@ Because "off wins", a `"subagents": false` in your user file cannot be undone fo
 | `RUST_LOG` | `-v`, `-vv` | A `tracing` filter such as `harness_runtime=debug`. When set, it replaces the level `-v` would choose. Logs go to standard error. |
 | `HOME` (`USERPROFILE` on Windows) | | Locates the default data directory and the [credential paths](sandbox.md#denied-credential-paths) the sandbox denies. |
 
-`HARNESS_MODEL`, `HARNESS_PROVIDER`, and `HARNESS_MODE` are fallbacks for flags that belong to a subcommand. A bare `harness` with no subcommand does not read them; `harness tui` does. See [known issues](KNOWN_ISSUES.md#a-bare-harness-ignores-harness_provider-harness_model-and-harness_mode).
+`HARNESS_MODEL`, `HARNESS_PROVIDER`, `HARNESS_MODE`, and `HARNESS_REASONING` are fallbacks for flags that belong to a subcommand. A bare `harness` with no subcommand cannot take the flags, but it reads the variables like `harness tui` does.
 
 ### Model providers
 

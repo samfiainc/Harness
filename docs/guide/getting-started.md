@@ -234,7 +234,7 @@ error: interactive chat needs a terminal; use `harness run "task"` in scripts
 harness tui --provider mock
 ```
 
-Agent options such as `--provider`, `--model`, and `--mode` belong to a subcommand: `harness --provider mock` is rejected with `unexpected argument '--provider' found`. A bare `harness` therefore takes its model from `settings.json` or from whichever API key is set. It does not read `HARNESS_PROVIDER`, `HARNESS_MODEL`, or `HARNESS_MODE` either, although `harness tui` does; see [known issues](KNOWN_ISSUES.md#a-bare-harness-ignores-harness_provider-harness_model-and-harness_mode).
+Agent options such as `--provider`, `--model`, and `--mode` belong to a subcommand: `harness --provider mock` is rejected with `unexpected argument '--provider' found`. A bare `harness` takes its model and mode from the environment (`HARNESS_PROVIDER`, `HARNESS_MODEL`, `HARNESS_MODE`), then from `settings.json`, then from whichever API key is set. `HARNESS_PROVIDER=mock harness` opens the same screen as `harness tui --provider mock`.
 
 This is the screen after typing `summarise the readme` and pressing `Enter`, captured from a real session in a 110-column pseudo-terminal:
 

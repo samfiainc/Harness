@@ -40,7 +40,6 @@ Each reproduction below was run against the binary as written. The first two gro
 
 | Issue | Consequence |
 | --- | --- |
-| [Bare `harness` ignores three variables](#a-bare-harness-ignores-harness_provider-harness_model-and-harness_mode) | Use `harness tui`. |
 | [`harness sessions` prints unusable ids](#harness-sessions-prints-ids-that-no-command-accepts) | Use `--json sessions`. |
 | [`mcp list` ignores `trusted_projects`](#harness-mcp-list-ignores-trusted_projects) | Reports `needs trust` for servers that do start. |
 | [MCP tool errors read "I/O failed"](#an-mcp-tools-own-error-is-reported-as-io-failed) | Misleading prefix. |
@@ -57,24 +56,6 @@ The reproductions assume the scratch setup from [getting started](getting-starte
 export DEMO=$(mktemp -d); mkdir -p "$DEMO/ws" "$DEMO/data"
 export HARNESS_DATA_DIR="$DEMO/data"; cd "$DEMO/ws"
 ```
-
-## A bare `harness` ignores `HARNESS_PROVIDER`, `HARNESS_MODEL`, and `HARNESS_MODE`
-
-`harness` with no subcommand is documented as the same thing as `harness tui`, and `harness tui --help` lists the three environment variables. With no subcommand they are not read.
-
-```sh
-# In a terminal, with no provider API key set:
-HARNESS_PROVIDER=mock harness tui    # opens the UI on mock/mock
-HARNESS_PROVIDER=mock harness        # fails
-```
-
-```text
-error: no model provider is configured. Set ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY, or choose one explicitly, …
-```
-
-Cause: `crates/harness/src/main.rs` substitutes `TuiArgs::default()` when there is no subcommand, so clap never applies the `env = …` fallbacks declared on `AgentArgs`.
-
-Workaround: run `harness tui`, or put `model`, `provider`, and `mode` in `settings.json`.
 
 ## Deny rules with a subject pattern do not apply to chained commands
 
