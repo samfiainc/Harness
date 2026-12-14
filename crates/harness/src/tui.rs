@@ -77,6 +77,12 @@ impl ApprovalHandler for ApprovalBridge {
         // A dropped sender means the UI went away: nobody can approve.
         choice.map_or(ApprovalResponse::Deny { feedback: None }, to_runtime)
     }
+
+    /// The dialog opens on the session's own events, which a sub-agent's
+    /// requests never appear in.
+    fn serves_subagents(&self) -> bool {
+        false
+    }
 }
 
 struct RemoveOnDrop<'a> {

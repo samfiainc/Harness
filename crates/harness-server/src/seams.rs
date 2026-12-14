@@ -337,6 +337,12 @@ impl harness_runtime::ApprovalHandler for GatewayApprovals {
             Err(_) => Runtime::Deny { feedback: None },
         }
     }
+
+    /// Clients list pending approvals per session and only know the sessions
+    /// they started, so a sub-agent's request would never be answered.
+    fn serves_subagents(&self) -> bool {
+        false
+    }
 }
 
 /// Removes sessions. `SessionStore` has no delete operation, so deletion is a seam.
