@@ -344,6 +344,9 @@ impl Agent {
         if !matches!(session.status, SessionStatus::Running | SessionStatus::WaitingForApproval) {
             return Ok(false);
         }
+        // If someone else holds the session it is not interrupted: it is
+        // still running, and this fails with `StoreError::Locked`.
+        let _session_lock = self.store.lock(session.id).await?;
         // Close the run that was interrupted, under its own id, so its start
         // and end pair up for anyone reading the event log.
         let events = self.store.events(session.id).await?;
@@ -389,6 +392,9 @@ impl Agent {
         options: RunOptions,
     ) -> Result<RunReport, RuntimeError> {
         let RunOptions { cancellation, steering, checkpoint: shared_checkpoint } = options;
+        // Held for the whole run, so a second process cannot interleave
+        // events into the same session.
+        let _session_lock = self.store.lock(session.id).await?;
         let run_id = RunId::new();
         if session.status == SessionStatus::Running
             || session.status == SessionStatus::WaitingForApproval

@@ -585,3 +585,31 @@ async fn tokens_reported_before_a_reply_was_interrupted_are_still_counted() {
     assert_eq!(finished_usage(&store.events(session.id).await.unwrap()), spent);
     assert_eq!(session.usage, spent);
 }
+
+#[tokio::test]
+async fn a_session_locked_by_someone_else_cannot_be_run_or_recovered() {
+    let temp = tempdir().unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let provider = Arc::new(ScriptedProvider::new([text_response("ok", Usage::default())]));
+    let agent = Agent::new(provider, store.clone(), ToolRegistry::new(), RuntimeConfig::default());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    let held = store.lock(session.id).await.unwrap();
+    let error = agent.run(&mut session, "go", CancellationToken::new()).await.unwrap_err();
+    assert!(
+        matches!(error, RuntimeError::Store(harness_runtime::StoreError::Locked { .. })),
+        "{error}"
+    );
+    assert!(session.messages.is_empty(), "a refused run writes nothing");
+
+    // A session that looks interrupted but is held is still running elsewhere.
+    session.status = SessionStatus::Running;
+    assert!(agent.recover_interrupted(&mut session).await.is_err());
+    assert_eq!(session.status, SessionStatus::Running);
+
+    drop(held);
+    session.status = SessionStatus::Idle;
+    agent.run(&mut session, "go", CancellationToken::new()).await.unwrap();
+    // The run released its own lock when it finished.
+    assert!(store.lock(session.id).await.is_ok());
+}
