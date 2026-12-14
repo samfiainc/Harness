@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream, StopReason,
-    StreamEvent,
+    StreamEvent, http,
 };
 
 const DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
@@ -79,12 +79,13 @@ impl ModelProvider for OllamaProvider {
         };
         let status = response.status();
         if !status.is_success() {
+            let retry_after = http::retry_after(response.headers());
             let message = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
-                message = response.text() => message.unwrap_or_else(|_| "unknown API error".into()),
+                message = http::read_error_body(response) => message,
             };
-            return Err(api_error(status, &message));
+            return Err(api_error(status, &message, retry_after));
         }
         Ok(Box::pin(ollama_stream(response, cancellation)))
     }
@@ -404,18 +405,13 @@ fn map_done_reason(reason: Option<&str>) -> StopReason {
     }
 }
 
-fn api_error(status: StatusCode, body: &str) -> ProviderError {
-    let kind = match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ProviderErrorKind::Authentication,
-        StatusCode::TOO_MANY_REQUESTS => ProviderErrorKind::RateLimited,
-        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
-            ProviderErrorKind::InvalidRequest
-        }
-        _ if status.is_server_error() => ProviderErrorKind::Server,
-        _ => ProviderErrorKind::Network,
-    };
-    let excerpt = body.chars().take(4096).collect::<String>();
-    ProviderError::new(kind, format!("Ollama HTTP {status}: {excerpt}"))
+fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> ProviderError {
+    let mut error = ProviderError::new(
+        http::kind_for_status(status),
+        format!("Ollama HTTP {}: {}", status.as_u16(), http::excerpt(body.trim())),
+    );
+    error.retry_after = retry_after;
+    error
 }
 
 #[cfg(test)]

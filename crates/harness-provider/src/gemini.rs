@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream, StopReason,
-    StreamEvent,
+    StreamEvent, http,
 };
 
 const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -104,8 +104,13 @@ impl ModelProvider for GeminiProvider {
         };
         let status = response.status();
         if !status.is_success() {
-            let message = response.text().await.unwrap_or_else(|_| "unknown API error".into());
-            return Err(api_error(status, &message));
+            let retry_after = http::retry_after(response.headers());
+            let message = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
+                message = http::read_error_body(response) => message,
+            };
+            return Err(api_error(status, &message, retry_after));
         }
         Ok(Box::pin(gemini_stream(response, cancellation, Arc::clone(&self.thought_signatures))))
     }
@@ -456,16 +461,21 @@ impl PendingFunctionCall {
     }
 }
 
+/// Converts provider usage into Harness usage, whose categories are disjoint:
+/// `input_tokens` excludes the tokens also counted as cache reads.
 fn parse_usage(value: &Value) -> Usage {
     let output_tokens = value.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0);
     let thought_tokens = value.get("thoughtsTokenCount").and_then(Value::as_u64).unwrap_or(0);
+    let prompt_tokens = value.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read_tokens = value
+        .get("cachedContentTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(prompt_tokens);
     Usage {
-        input_tokens: value.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0),
+        input_tokens: prompt_tokens - cache_read_tokens,
         output_tokens: output_tokens.saturating_add(thought_tokens),
-        cache_read_tokens: value
-            .get("cachedContentTokenCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        cache_read_tokens,
         cache_write_tokens: 0,
     }
 }
@@ -479,20 +489,13 @@ fn map_finish_reason(reason: Option<&str>, has_tool_calls: bool) -> StopReason {
     }
 }
 
-fn api_error(status: StatusCode, body: &str) -> ProviderError {
-    let kind = match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ProviderErrorKind::Authentication,
-        StatusCode::TOO_MANY_REQUESTS => ProviderErrorKind::RateLimited,
-        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
-            ProviderErrorKind::InvalidRequest
-        }
-        _ if status.is_server_error() => ProviderErrorKind::Server,
-        _ => ProviderErrorKind::Network,
-    };
-    ProviderError::new(
-        kind,
-        format!("Gemini HTTP {status}: {}", body.chars().take(4096).collect::<String>()),
-    )
+fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> ProviderError {
+    let mut error = ProviderError::new(
+        http::kind_for_status(status),
+        format!("Gemini HTTP {}: {}", status.as_u16(), http::excerpt(body.trim())),
+    );
+    error.retry_after = retry_after;
+    error
 }
 
 #[cfg(test)]
@@ -681,7 +684,7 @@ mod tests {
         assert_eq!(
             events[3],
             StreamEvent::Usage(Usage {
-                input_tokens: 11,
+                input_tokens: 9,
                 output_tokens: 7,
                 cache_read_tokens: 2,
                 cache_write_tokens: 0,
@@ -755,15 +758,15 @@ mod tests {
     #[test]
     fn maps_http_errors_and_stop_reasons() {
         assert_eq!(
-            api_error(StatusCode::UNAUTHORIZED, "bad key").kind,
+            api_error(StatusCode::UNAUTHORIZED, "bad key", None).kind,
             ProviderErrorKind::Authentication
         );
         assert_eq!(
-            api_error(StatusCode::TOO_MANY_REQUESTS, "slow down").kind,
+            api_error(StatusCode::TOO_MANY_REQUESTS, "slow down", None).kind,
             ProviderErrorKind::RateLimited
         );
         assert_eq!(
-            api_error(StatusCode::INTERNAL_SERVER_ERROR, "broken").kind,
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "broken", None).kind,
             ProviderErrorKind::Server
         );
         assert_eq!(map_finish_reason(Some("MAX_TOKENS"), false), StopReason::MaxTokens);

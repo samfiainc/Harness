@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream, StopReason,
-    StreamEvent,
+    StreamEvent, http,
 };
 
 pub struct OpenAiResponsesProvider {
@@ -82,12 +82,13 @@ impl ModelProvider for OpenAiResponsesProvider {
         };
         let status = response.status();
         if !status.is_success() {
+            let retry_after = http::retry_after(response.headers());
             let message = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
-                message = response.text() => message.unwrap_or_else(|_| "unknown API error".into()),
+                message = http::read_error_body(response) => message,
             };
-            return Err(api_error(status, &message));
+            return Err(api_error(status, &message, retry_after));
         }
         Ok(Box::pin(responses_stream(response, cancellation)))
     }
@@ -579,14 +580,19 @@ fn responses_stream(
     }
 }
 
+/// Converts provider usage into Harness usage, whose categories are disjoint:
+/// `input_tokens` excludes the tokens also counted as cache reads.
 fn parse_usage(value: &Value) -> Usage {
+    let prompt_tokens = value.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read_tokens = value
+        .pointer("/input_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(prompt_tokens);
     Usage {
-        input_tokens: value.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+        input_tokens: prompt_tokens - cache_read_tokens,
         output_tokens: value.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
-        cache_read_tokens: value
-            .pointer("/input_tokens_details/cached_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        cache_read_tokens,
         cache_write_tokens: 0,
     }
 }
@@ -607,18 +613,13 @@ fn stream_api_error(value: &Value) -> ProviderError {
     ProviderError::new(kind, format!("OpenAI Responses {code}: {message}"))
 }
 
-fn api_error(status: StatusCode, body: &str) -> ProviderError {
-    let kind = match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ProviderErrorKind::Authentication,
-        StatusCode::TOO_MANY_REQUESTS => ProviderErrorKind::RateLimited,
-        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
-            ProviderErrorKind::InvalidRequest
-        }
-        _ if status.is_server_error() => ProviderErrorKind::Server,
-        _ => ProviderErrorKind::Network,
-    };
-    let excerpt = body.chars().take(4096).collect::<String>();
-    ProviderError::new(kind, format!("OpenAI Responses HTTP {status}: {excerpt}"))
+fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> ProviderError {
+    let mut error = ProviderError::new(
+        http::kind_for_status(status),
+        format!("OpenAI Responses HTTP {}: {}", status.as_u16(), http::excerpt(body.trim())),
+    );
+    error.retry_after = retry_after;
+    error
 }
 
 #[cfg(test)]
@@ -747,7 +748,7 @@ mod tests {
                     arguments: json!({"path": "a.rs"}),
                 }),
                 StreamEvent::Usage(Usage {
-                    input_tokens: 20,
+                    input_tokens: 15,
                     output_tokens: 8,
                     cache_read_tokens: 5,
                     cache_write_tokens: 0,
