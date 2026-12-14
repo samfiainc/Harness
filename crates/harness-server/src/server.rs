@@ -2,7 +2,6 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex, Weak},
-    time::Duration,
 };
 
 use axum::{
@@ -16,40 +15,11 @@ use axum::{
 use harness_core::{FinishReason, RunId, Session, SessionId, Usage};
 use harness_runtime::{Agent, RunReport, SessionStore};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tower::{BoxError, ServiceBuilder, timeout::TimeoutLayer};
 
-use crate::ApiError;
-
-const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-const DEFAULT_MAX_CONCURRENT_RUNS: usize = 4;
-
-/// Resource limits applied at the HTTP and admission boundaries.
-#[derive(Clone, Copy, Debug)]
-pub struct ServerConfig {
-    pub max_body_bytes: usize,
-    pub request_timeout: Duration,
-    pub max_concurrent_runs: usize,
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, Error, PartialEq)]
-#[error("{field} must be greater than zero")]
-pub struct ServerConfigError {
-    field: &'static str,
-}
+use crate::{ApiError, ServerConfig, ServerConfigError};
 
 /// A clonable handle used to construct an HTTP router over one runtime agent.
 #[derive(Clone)]
@@ -68,15 +38,7 @@ impl Server {
     }
 
     pub fn with_config(agent: Agent, config: ServerConfig) -> Result<Self, ServerConfigError> {
-        if config.max_body_bytes == 0 {
-            return Err(ServerConfigError { field: "max_body_bytes" });
-        }
-        if config.request_timeout.is_zero() {
-            return Err(ServerConfigError { field: "request_timeout" });
-        }
-        if config.max_concurrent_runs == 0 {
-            return Err(ServerConfigError { field: "max_concurrent_runs" });
-        }
+        let config = config.validated()?;
         let store = agent.store().clone();
         Ok(Self {
             agent,

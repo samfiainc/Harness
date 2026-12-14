@@ -9,9 +9,14 @@
 
 #![forbid(unsafe_code)]
 
+mod config;
 mod error;
 mod events;
 mod server;
 
-pub use error::ApiError;
-pub use server::{AdmissionRequest, AdmissionResponse, Server, ServerConfig, ServerConfigError};
+pub use config::{
+    AuthToken, DEFAULT_PORT, ENV_ALLOWED_HOSTS, ENV_ALLOWED_ORIGINS, ENV_BIND, ENV_TOKEN,
+    ServerConfig, ServerConfigError,
+};
+pub use error::{ApiError, PROBLEM_CONTENT_TYPE, ProblemDetails};
+pub use server::{AdmissionRequest, AdmissionResponse, Server};
