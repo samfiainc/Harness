@@ -67,6 +67,7 @@ A failure on one file (missing, binary, outside the workspace) is reported inlin
                 "required": ["files"],
                 "properties": {
                     "files": {
+                        "description": "Files to read, in the order they should be returned",
                         "type": "array",
                         "minItems": 1,
                         "maxItems": MAX_FILES,

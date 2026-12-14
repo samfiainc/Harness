@@ -170,6 +170,8 @@ struct SearchResults {
     /// Matches across `files` (files, in `files_with_matches` mode).
     units: usize,
     files_not_searched: usize,
+    /// A file had more matches than were recorded, so `units` is a lower bound.
+    undercounted: bool,
     too_large: usize,
     walk_capped: bool,
 }
@@ -205,7 +207,7 @@ Results are ordered by path and capped at head_limit; a footer says when more ex
                     "before": { "type": "integer", "minimum": 0, "maximum": MAX_CONTEXT_LINES, "description": "Lines of context to show before each match (content mode)" },
                     "after": { "type": "integer", "minimum": 0, "maximum": MAX_CONTEXT_LINES, "description": "Lines of context to show after each match (content mode)" },
                     "context": { "type": "integer", "minimum": 0, "maximum": MAX_CONTEXT_LINES, "description": "Lines of context before and after each match; before/after override it" },
-                    "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "default": "content" },
+                    "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "default": "content", "description": "content: matching lines; files_with_matches: paths only; count: matches per file" },
                     "head_limit": { "type": "integer", "minimum": 1, "maximum": MAX_HEAD_LIMIT, "default": DEFAULT_HEAD_LIMIT, "description": "Maximum matches (content), files (files_with_matches) or entries (count) to return" },
                     "multiline": { "type": "boolean", "default": false, "description": "Let the pattern span lines: `.` also matches newlines" },
                     "hidden": { "type": "boolean", "default": false, "description": "Also search dot-files and dot-directories (never .git)" }
@@ -356,7 +358,10 @@ fn search_files(
                 FileOutcome::Hits(file) => {
                     results.units += match plan.mode {
                         Mode::FilesWithMatches | Mode::Count => 1,
-                        Mode::Content => file.hits.matches,
+                        Mode::Content => {
+                            results.undercounted |= file.hits.matches > file.hits.recorded;
+                            file.hits.matches
+                        }
                     };
                     results.files.push(file);
                 }
@@ -601,7 +606,8 @@ fn render(results: &SearchResults, plan: &Plan, limit: usize, max_bytes: usize) 
         Mode::Content => "matches",
         Mode::FilesWithMatches | Mode::Count => "files",
     };
-    let more_possible = results.files_not_searched > 0 || results.walk_capped;
+    let more_possible =
+        results.files_not_searched > 0 || results.walk_capped || results.undercounted;
     let footer = |shown_lines: usize| {
         let shown_units = shown_lines.checked_sub(1).map_or(0, |last| units_at[last]);
         let mut notes = Vec::new();
