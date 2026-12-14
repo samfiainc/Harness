@@ -12,6 +12,7 @@ repository.workspace = true
 harness-core = { path = "../harness-core" }
 async-stream.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
 eventsource-stream.workspace = true
 futures.workspace = true
 reqwest.workspace = true
