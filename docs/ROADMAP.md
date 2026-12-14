@@ -63,7 +63,9 @@ A checkmark means the code exists, is wired into the `harness` binary, and has t
 9. **Fewer snapshot writes.** The session snapshot is rewritten after every durable event; coalescing back-to-back events (a tool result and its message) needs a change in the loop. Also: have the server delete sessions through the store, and write a schema version into snapshots.
 10. **Sandbox the remaining process spawns** (git tools, hooks, MCP stdio servers) and add Landlock as a second Linux backend.
 11. **ratatui 0.30**, removing the three advisory exceptions in `deny.toml`.
-12. **Images** in prompts and tool results.
+12. **Images** in prompts and tool results (the providers can send them; the tools and frontends cannot produce them yet).
+16. **The remaining hook events.** `SessionStart`, `SubagentStop`, `PreCompact`, and `Notification` hooks are accepted in `hooks.json` but nothing raises them yet.
+17. **Steering from the terminal UI**, which currently queues typed prompts until the run ends.
 13. **Permission subjects for multi-path tools.** `read_files`, `apply_patch`, and `git_commit` have no single subject, so path rules do not apply to them; "always allow" on a tool without a subject (typical for MCP tools) grants the whole tool.
 14. **Run accounting on abnormal endings.** Cancelled and failed runs do not report their step count, and a prompt blocked by a hook is recorded as a provider failure; both need small additions to the core event types.
 15. **A hook that both rewrites and asks.** One hook set cannot express both at once, so the shell-hook adapter keeps the request to ask and drops the rewrite.
