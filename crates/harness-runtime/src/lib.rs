@@ -20,6 +20,7 @@ mod prompt;
 mod recovery;
 mod replay;
 mod scheduler;
+mod session_lock;
 mod steering;
 mod store;
 mod subagent;
@@ -72,6 +73,7 @@ pub use scheduler::{
     AttemptId, FailurePolicy, GraphError, SchedulerLimits, SchedulerReport, TaskContext,
     TaskFailure, TaskId, TaskOutcome, TaskScheduler, TaskSpec,
 };
+pub use session_lock::{LockHolder, LockTiming, SessionGuard};
 pub use steering::Steering;
 pub use store::{SessionStore, SessionSummary, StoreError};
 pub use subagent::{SubagentType, TASK_TOOL, TaskTool, ToolAccess, builtin_subagents};

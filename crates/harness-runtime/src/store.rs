@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use harness_core::{Event, Session, SessionId, SessionStatus};
 use thiserror::Error;
 
-use crate::JournalIssue;
+use crate::{JournalIssue, LockHolder, SessionGuard};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -23,6 +23,9 @@ pub enum StoreError {
     /// Nothing is appended to such a log; `issue` locates the damaged record.
     #[error("event log {path} of session {session} is damaged: {issue}")]
     CorruptJournal { session: SessionId, path: PathBuf, issue: JournalIssue },
+    /// Another holder has the session locked; see [`SessionStore::lock`].
+    #[error("session {session} is in use by {holder}")]
+    Locked { session: SessionId, holder: LockHolder },
     #[error("storage serialization failed: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("storage task failed: {0}")]
@@ -66,4 +69,17 @@ pub trait SessionStore: Send + Sync + 'static {
     async fn load(&self, id: SessionId) -> Result<Session, StoreError>;
     async fn events(&self, id: SessionId) -> Result<Vec<Event>, StoreError>;
     async fn list(&self) -> Result<Vec<SessionSummary>, StoreError>;
+
+    /// Claims the session for one holder until the returned guard is dropped,
+    /// so that two agents, in this process or another, never run the same
+    /// session at once.
+    ///
+    /// Fails with [`StoreError::Locked`] while someone else holds the session.
+    /// The lock is advisory: `save` and `append` do not check it. Stores
+    /// without locking return a guard that excludes nobody, which
+    /// [`SessionGuard::is_exclusive`] reports.
+    async fn lock(&self, id: SessionId) -> Result<SessionGuard, StoreError> {
+        let _ = id;
+        Ok(SessionGuard::unlocked())
+    }
 }

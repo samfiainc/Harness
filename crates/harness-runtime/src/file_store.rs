@@ -20,8 +20,10 @@ use async_trait::async_trait;
 use harness_core::{Event, Session, SessionId};
 
 use crate::{
-    JournalIssue, JournalRead, SessionStore, SessionSummary, StoreError,
+    JournalIssue, JournalRead, LockHolder, LockTiming, SessionGuard, SessionStore, SessionSummary,
+    StoreError,
     journal::{LastRecord, inspect_tail, read_journal, read_journal_records},
+    session_lock::{self, ProcessProbe, SystemProbe},
 };
 
 pub(crate) const SNAPSHOT_FILE: &str = "session.json";
@@ -46,6 +48,9 @@ pub struct FileStoreOptions {
     /// Buffered delta bytes per session above which the buffer is written out
     /// before another delta is accepted.
     pub max_buffered_bytes: usize,
+    /// How holders of a session lock prove they are alive when their process
+    /// cannot be checked directly.
+    pub lock_timing: LockTiming,
 }
 
 impl Default for FileStoreOptions {
@@ -54,6 +59,7 @@ impl Default for FileStoreOptions {
             max_open_logs: 64,
             transient_flush_interval: Duration::from_millis(50),
             max_buffered_bytes: 256 * 1024,
+            lock_timing: LockTiming::default(),
         }
     }
 }
@@ -118,6 +124,18 @@ impl FileSessionStore {
         let snapshot_path = self.snapshot_path(id);
         blocking(move || Ok(read_journal(&shared.read_log(id, &events_path, &snapshot_path)?)))
             .await
+    }
+
+    /// Removes a session's lock no matter who holds it, and returns the holder
+    /// that was displaced.
+    ///
+    /// For locks that outlived their holder in a way the store cannot detect:
+    /// the holder crashed and its process ID now belongs to an unrelated
+    /// process. Breaking the lock of a holder that is still running lets two
+    /// agents write to one session.
+    pub async fn break_lock(&self, id: SessionId) -> Result<Option<LockHolder>, StoreError> {
+        let directory = self.session_dir(id);
+        blocking(move || session_lock::break_lock(&directory)).await
     }
 
     fn session_dir(&self, id: SessionId) -> PathBuf {
@@ -221,6 +239,20 @@ impl SessionStore for FileSessionStore {
         let events_path = self.events_path(id);
         let snapshot_path = self.snapshot_path(id);
         blocking(move || shared.events(id, &events_path, &snapshot_path)).await
+    }
+
+    /// Locks the session against every other store over the same directory,
+    /// in this process or another. See [`crate::LockTiming`] for how a lock
+    /// left behind by a crashed holder is recognised.
+    async fn lock(&self, id: SessionId) -> Result<SessionGuard, StoreError> {
+        let shared = Arc::clone(&self.shared);
+        let directory = self.session_dir(id);
+        let mut lock = blocking(move || {
+            session_lock::acquire(&directory, id, shared.options.lock_timing, shared.probe.as_ref())
+        })
+        .await?;
+        lock.start_heartbeat(self.shared.options.lock_timing.heartbeat_interval);
+        Ok(lock.into_guard())
     }
 
     async fn list(&self) -> Result<Vec<SessionSummary>, StoreError> {
@@ -703,11 +735,17 @@ struct Shared {
     options: FileStoreOptions,
     logs: Mutex<LogCache>,
     wrap: Option<WrapLogFile>,
+    probe: Arc<dyn ProcessProbe>,
 }
 
 impl Shared {
     fn new(options: FileStoreOptions) -> Self {
-        Self { options, logs: Mutex::new(LogCache::default()), wrap: None }
+        Self {
+            options,
+            logs: Mutex::new(LogCache::default()),
+            wrap: None,
+            probe: Arc::new(SystemProbe),
+        }
     }
 
     /// Buffers a stream delta without leaving the async thread. Returns `None`
