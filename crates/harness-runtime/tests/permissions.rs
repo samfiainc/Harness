@@ -389,3 +389,26 @@ async fn cancellation_mid_batch_still_records_a_result_for_every_call() {
     assert_eq!(session.status, SessionStatus::Idle);
     assert_eq!(store.load(session.id).await.unwrap(), session);
 }
+
+#[tokio::test]
+async fn unknown_tools_are_reported_as_unknown_rather_than_unapproved() {
+    let temp = tempdir().unwrap();
+    let provider = Arc::new(ScriptedProvider::new([
+        tool_turn([ToolCall::new("no_such_tool", json!({}))]),
+        text_response("ok", Usage::default()),
+    ]));
+    let approvals = ScriptedApprovals::new([]);
+    let agent = Agent::new(
+        provider,
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    )
+    .with_permissions(Permissions::new(PermissionMode::Ask))
+    .with_approval_handler(approvals.clone());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    agent.run(&mut session, "go", CancellationToken::new()).await.unwrap();
+    assert!(session.messages[2].text().contains("unknown tool: no_such_tool"));
+    assert!(approvals.requests().is_empty(), "nobody should be asked about a tool that cannot run");
+}

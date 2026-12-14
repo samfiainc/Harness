@@ -490,6 +490,11 @@ impl Agent {
         call: &ToolCall,
         environment: &ToolEnvironment<'_>,
     ) -> Result<Authorization, RuntimeError> {
+        // Nothing to approve: the registry reports the unknown tool itself,
+        // which tells the model what went wrong instead of blaming permissions.
+        if !self.tools.contains(&call.name) {
+            return Ok(Authorization::Granted);
+        }
         let kind = self.tools.kind(&call.name);
         let reason = match self.permissions.evaluate(call, kind) {
             PermissionOutcome::Allow => return Ok(Authorization::Granted),
