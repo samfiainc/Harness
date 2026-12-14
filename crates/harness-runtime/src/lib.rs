@@ -6,10 +6,15 @@ mod agent;
 mod error;
 mod file_store;
 mod memory_store;
+mod scheduler;
 mod store;
 
 pub use agent::{Agent, RunReport};
 pub use error::RuntimeError;
 pub use file_store::FileSessionStore;
 pub use memory_store::MemoryStore;
+pub use scheduler::{
+    AttemptId, FailurePolicy, GraphError, SchedulerLimits, SchedulerReport, TaskContext,
+    TaskFailure, TaskId, TaskOutcome, TaskScheduler, TaskSpec,
+};
 pub use store::{SessionStore, SessionSummary, StoreError};
