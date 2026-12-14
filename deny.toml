@@ -12,6 +12,17 @@ ignore = [
     # Chrono is only used for UTC timestamps. Replace it with a maintained
     # crate rather than allowing this time-bounded exception to become permanent.
     { id = "RUSTSEC-2026-0543", reason = "UTC timestamp use only; migration to a maintained crate is required", expiry = "2027-02-28" },
+    # The three advisories below arrive through ratatui 0.29, the newest
+    # release that supports this workspace's minimum Rust version (0.30 needs
+    # Rust 1.88). They go away when the MSRV is raised and ratatui upgraded.
+    # `paste` is a compile-time macro crate with no runtime surface.
+    { id = "RUSTSEC-2024-0436", reason = "build-time macro pulled in by ratatui 0.29; removed by the ratatui 0.30 upgrade", expiry = "2027-06-30" },
+    # ratatui only uses `LruCache::get`/`put` for its layout cache; it never
+    # calls the affected `iter_mut`, and it does not catch panics around `pop`.
+    { id = "RUSTSEC-2026-0002", reason = "ratatui 0.29 does not call the unsound LruCache::iter_mut", expiry = "2027-06-30" },
+    { id = "RUSTSEC-2026-0253", reason = "ratatui 0.29 does not rely on LruCache::pop panic safety", expiry = "2027-06-30" },
+    # serde_yaml parses trusted, local evaluation manifests only.
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml via serde_yaml, used only for local eval manifests; replace with a maintained YAML parser", expiry = "2027-06-30" },
 ]
 
 [bans]
@@ -34,6 +45,7 @@ allow = [
     "MIT",
     "Unicode-3.0",
     "Unlicense",
+    "Zlib",
 ]
 exceptions = []
 
