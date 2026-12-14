@@ -10,10 +10,23 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream,
-    RateLimitTracker, StopReason, StreamEvent, http,
+    CompletionRequest, ModelCatalog, ModelOption, ModelProvider, ModelSpec, ProviderError,
+    ProviderErrorKind, ProviderId, ProviderStream, RateLimitTracker, ReasoningControl, StopReason,
+    StreamEvent, TopEffort, http,
     tool_args::{MAX_TOOL_ARGUMENT_BYTES, parse_tool_arguments},
 };
+
+/// Lets a model on manual extended thinking reason between tool calls.
+/// Adaptive thinking interleaves without it.
+/// <https://platform.claude.com/docs/en/build-with-claude/extended-thinking#interleaved-thinking>
+const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+
+/// Smallest `thinking.budget_tokens` the API accepts.
+const MIN_THINKING_BUDGET: u32 = 1_024;
+
+/// Output tokens kept free for the visible answer when a thinking budget has
+/// to fit under `max_tokens`.
+const MIN_ANSWER_TOKENS: u32 = 1_024;
 
 /// How the adapter marks the request prefix for Anthropic prompt caching.
 ///
@@ -49,6 +62,7 @@ pub struct AnthropicProvider {
     base_url: String,
     caching: PromptCaching,
     rate_limits: Option<RateLimitTracker>,
+    catalog: ModelCatalog,
 }
 
 impl AnthropicProvider {
@@ -64,7 +78,17 @@ impl AnthropicProvider {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             caching: PromptCaching::default(),
             rate_limits: None,
+            catalog: ModelCatalog::built_in(),
         })
+    }
+
+    /// Replaces the catalog consulted for each model's thinking mode, sampling
+    /// restrictions and vision support. The default is the built-in catalog.
+    /// A model the catalog does not know is treated as a current one.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.catalog = catalog;
+        self
     }
 
     /// Selects the prompt-caching mode; the default is [`PromptCaching::FiveMinutes`].
@@ -109,15 +133,17 @@ impl ModelProvider for AnthropicProvider {
         if cancellation.is_cancelled() {
             return Err(ProviderError::cancelled());
         }
-        let body = request_body(&request, self.caching)?;
-        let send = self
+        let prepared = prepare(&request, self.caching, &self.catalog)?;
+        let mut builder = self
             .client
             .post(self.endpoint())
             .header("x-api-key", self.api_key.expose_secret())
             .header("anthropic-version", "2023-06-01")
-            .header(header::ACCEPT, "text/event-stream")
-            .json(&body)
-            .send();
+            .header(header::ACCEPT, "text/event-stream");
+        if !prepared.betas.is_empty() {
+            builder = builder.header("anthropic-beta", prepared.betas.join(","));
+        }
+        let send = builder.json(&prepared.body).send();
         let response = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
@@ -144,10 +170,90 @@ impl ModelProvider for AnthropicProvider {
     }
 }
 
+/// A request body and the `anthropic-beta` values it depends on.
+#[derive(Debug)]
+struct Prepared {
+    body: Value,
+    betas: Vec<&'static str>,
+}
+
+/// How the request asks the model to think.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Thinking {
+    /// Send no `thinking` field; the model's default applies.
+    Unchanged,
+    /// Adaptive thinking steered by `output_config.effort`.
+    Adaptive { effort: &'static str },
+    /// Manual extended thinking with a token budget.
+    Manual { budget_tokens: u32 },
+}
+
+/// Chooses the thinking mode the model accepts for the requested reasoning.
+///
+/// Per-model rules:
+/// <https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting>.
+/// Models from Claude Opus 4.6 on take `{type: "adaptive"}` with an effort;
+/// from 4.7 on they reject `budget_tokens` with a 400. Claude Haiku 4.5 takes
+/// only `{type: "enabled", budget_tokens}`, and rejects `adaptive`.
+fn thinking_for(request: &CompletionRequest, spec: Option<&ModelSpec>) -> Thinking {
+    let Some(reasoning) = request.reasoning else { return Thinking::Unchanged };
+    // A model newer than the catalog is assumed to work like the current ones.
+    let control = spec
+        .map_or(ReasoningControl::Effort { top: TopEffort::Max, on_by_default: true }, |spec| {
+            spec.reasoning_control
+        });
+    match control {
+        ReasoningControl::None => {
+            tracing::debug!(
+                model = %request.model,
+                "model does not support reasoning; the reasoning option is ignored"
+            );
+            Thinking::Unchanged
+        }
+        ReasoningControl::Effort { top, .. } => {
+            if reasoning.budget_tokens.is_some() {
+                tracing::debug!(
+                    model = %request.model,
+                    "model is steered by effort and rejects a thinking budget; the budget is ignored"
+                );
+            }
+            Thinking::Adaptive { effort: top.wire_name(reasoning.effort) }
+        }
+        ReasoningControl::Budget => {
+            // The budget counts toward `max_tokens` and must be smaller than
+            // it, so leave room for the answer.
+            let room = request.max_output_tokens.saturating_sub(MIN_ANSWER_TOKENS);
+            let budget_tokens = reasoning.budget().max(MIN_THINKING_BUDGET).min(room);
+            if budget_tokens < MIN_THINKING_BUDGET {
+                tracing::debug!(
+                    model = %request.model,
+                    max_output_tokens = request.max_output_tokens,
+                    "max_output_tokens leaves no room for the minimum thinking budget; \
+                     the reasoning option is ignored"
+                );
+                return Thinking::Unchanged;
+            }
+            Thinking::Manual { budget_tokens }
+        }
+    }
+}
+
+#[cfg(test)]
 fn request_body(
     request: &CompletionRequest,
     caching: PromptCaching,
 ) -> Result<Value, ProviderError> {
+    prepare(request, caching, &ModelCatalog::built_in()).map(|prepared| prepared.body)
+}
+
+fn prepare(
+    request: &CompletionRequest,
+    caching: PromptCaching,
+    catalog: &ModelCatalog,
+) -> Result<Prepared, ProviderError> {
+    let spec = catalog.find_for_provider(ProviderId::Anthropic, &request.model);
+    let thinking = thinking_for(request, spec);
+    let mut betas = Vec::new();
     let mut system = Vec::new();
     let mut messages: Vec<(&'static str, Vec<Value>)> = Vec::new();
     for message in &request.messages {
@@ -199,13 +305,40 @@ fn request_body(
     if !system.is_empty() {
         body["system"] = Value::Array(system);
     }
+    match thinking {
+        Thinking::Unchanged => {}
+        Thinking::Adaptive { effort } => {
+            // Current models omit thinking text unless a summary is asked for;
+            // without it no reasoning would be streamed at all.
+            body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+            body["output_config"] = json!({"effort": effort});
+        }
+        Thinking::Manual { budget_tokens } => {
+            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget_tokens});
+            if !tools.is_empty() {
+                betas.push(INTERLEAVED_THINKING_BETA);
+            }
+        }
+    }
     if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
+        // Models from Claude Opus 4.7 on reject a non-default temperature on
+        // every request, and older ones reject it while thinking is on.
+        // <https://platform.claude.com/docs/en/build-with-claude/thinking#sampling-parameters>
+        let fixed = spec.is_some_and(|spec| !spec.supports(ModelOption::Temperature));
+        if fixed || matches!(thinking, Thinking::Manual { .. }) {
+            tracing::debug!(
+                model = %request.model,
+                temperature,
+                "model does not accept a sampling temperature here; it is not sent"
+            );
+        } else {
+            body["temperature"] = json!(temperature);
+        }
     }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
-    Ok(body)
+    Ok(Prepared { body, betas })
 }
 
 /// Converts one non-system message into its wire role and content blocks.
@@ -637,6 +770,229 @@ fn stream_error(value: &Value) -> ProviderError {
         kind,
         format!("Anthropic stream error: {}", error_text(error_type, message, request_id)),
     )
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use crate::{ReasoningConfig, ReasoningEffort};
+
+    fn request(model: &str, effort: ReasoningEffort) -> CompletionRequest {
+        let mut request =
+            CompletionRequest::new(model, vec![Message::user("hi")]).with_reasoning(effort);
+        request.max_output_tokens = 20_000;
+        request
+    }
+
+    fn prepared(request: &CompletionRequest) -> Prepared {
+        prepare(request, PromptCaching::Disabled, &ModelCatalog::built_in()).unwrap()
+    }
+
+    fn tool() -> ToolSpec {
+        ToolSpec {
+            name: "read_file".into(),
+            description: "Reads a file".into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    #[test]
+    fn adaptive_models_get_adaptive_thinking_and_an_effort() {
+        let prepared = prepared(&request("claude-opus-5-5", ReasoningEffort::High));
+        assert_eq!(
+            prepared.body,
+            json!({
+                "model": "claude-opus-5-5",
+                "max_tokens": 20_000,
+                "stream": true,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                "thinking": {"type": "adaptive", "display": "summarized"},
+                "output_config": {"effort": "high"},
+            })
+        );
+        assert!(prepared.betas.is_empty());
+    }
+
+    #[test]
+    fn every_effort_maps_to_its_wire_name_and_max_is_max() {
+        for (effort, wire) in [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Max, "max"),
+        ] {
+            for model in ["claude-fable-5-2", "claude-sonnet-4-6", "claude-haiku-5-5"] {
+                let body = prepared(&request(model, effort)).body;
+                assert_eq!(body["output_config"], json!({"effort": wire}), "{model}");
+                assert_eq!(body["thinking"]["type"], "adaptive", "{model}");
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_models_ignore_an_explicit_budget() {
+        let mut request = request("claude-sonnet-5-5", ReasoningEffort::Medium);
+        request.reasoning =
+            Some(ReasoningConfig::new(ReasoningEffort::Medium).with_budget_tokens(9_000));
+        let body = prepared(&request).body;
+        assert_eq!(body["thinking"], json!({"type": "adaptive", "display": "summarized"}));
+        assert_eq!(body["output_config"], json!({"effort": "medium"}));
+    }
+
+    #[test]
+    fn budget_models_get_manual_thinking_below_max_tokens() {
+        let prepared = prepared(&request("claude-haiku-4-5", ReasoningEffort::Medium));
+        assert_eq!(
+            prepared.body,
+            json!({
+                "model": "claude-haiku-4-5",
+                "max_tokens": 20_000,
+                "stream": true,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                "thinking": {"type": "enabled", "budget_tokens": 8_192},
+            })
+        );
+        assert!(prepared.body.get("output_config").is_none());
+        // No tools, so nothing to interleave with.
+        assert!(prepared.betas.is_empty());
+    }
+
+    #[test]
+    fn manual_budget_is_explicit_clamped_or_dropped() {
+        let budget = |max_tokens: u32, config: ReasoningConfig| {
+            let mut request = request("claude-haiku-4-5-20251001", config.effort);
+            request.reasoning = Some(config);
+            request.max_output_tokens = max_tokens;
+            prepared(&request).body.get("thinking").cloned()
+        };
+        let high = ReasoningConfig::new(ReasoningEffort::High);
+        assert_eq!(
+            budget(64_000, high.with_budget_tokens(30_000)),
+            Some(json!({"type": "enabled", "budget_tokens": 30_000}))
+        );
+        // An explicit budget under the API minimum is raised to it.
+        assert_eq!(
+            budget(64_000, high.with_budget_tokens(10)),
+            Some(json!({"type": "enabled", "budget_tokens": 1_024}))
+        );
+        // The budget must stay below max_tokens with room for the answer.
+        assert_eq!(budget(4_096, high), Some(json!({"type": "enabled", "budget_tokens": 3_072})));
+        assert_eq!(budget(2_048, high), Some(json!({"type": "enabled", "budget_tokens": 1_024})));
+        // No room for the minimum budget: thinking is not requested.
+        assert_eq!(budget(2_047, high), None);
+        assert_eq!(budget(0, high), None);
+    }
+
+    #[test]
+    fn manual_thinking_with_tools_asks_for_interleaved_thinking() {
+        let mut request = request("claude-haiku-4-5", ReasoningEffort::Low);
+        request.tools = vec![tool()];
+        assert_eq!(prepared(&request).betas, vec![INTERLEAVED_THINKING_BETA]);
+
+        // Adaptive thinking interleaves by itself.
+        let mut request = self::request("claude-opus-5-5", ReasoningEffort::Low);
+        request.tools = vec![tool()];
+        assert!(prepared(&request).betas.is_empty());
+    }
+
+    #[test]
+    fn temperature_is_dropped_where_the_model_rejects_it() {
+        let temperature = |model: &str, reasoning: Option<ReasoningEffort>| {
+            let mut request = CompletionRequest::new(model, vec![Message::user("hi")]);
+            request.reasoning = reasoning.map(Into::into);
+            request.temperature = Some(0.5);
+            prepared(&request).body.get("temperature").cloned()
+        };
+        // Rejected on every request from Opus 4.7 on.
+        assert_eq!(temperature("claude-opus-5-5", None), None);
+        assert_eq!(temperature("claude-opus-4-7", Some(ReasoningEffort::Low)), None);
+        // Allowed on the 4.6 models, with or without adaptive thinking.
+        assert_eq!(temperature("claude-sonnet-4-6", None), Some(json!(0.5)));
+        assert_eq!(temperature("claude-sonnet-4-6", Some(ReasoningEffort::Low)), Some(json!(0.5)));
+        // Allowed on Haiku 4.5 until manual thinking is on.
+        assert_eq!(temperature("claude-haiku-4-5", None), Some(json!(0.5)));
+        assert_eq!(temperature("claude-haiku-4-5", Some(ReasoningEffort::Low)), None);
+        // A model the catalog does not know gets what the caller asked for.
+        assert_eq!(temperature("claude-next", None), Some(json!(0.5)));
+    }
+
+    #[test]
+    fn unknown_models_are_treated_as_adaptive_and_no_reasoning_sends_nothing() {
+        let body = prepared(&request("claude-next-9", ReasoningEffort::Max)).body;
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"], json!({"effort": "max"}));
+
+        let plain = CompletionRequest::new("claude-opus-5-5", vec![Message::user("hi")]);
+        let body = prepared(&plain).body;
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn a_model_without_reasoning_ignores_the_option() {
+        use crate::{ModelCapabilities, ModelLimits};
+        let plain = ModelSpec::new(
+            "claude-plain",
+            ProviderId::Anthropic,
+            "claude-plain",
+            ModelCapabilities {
+                tools: true,
+                vision: true,
+                reasoning: false,
+                streaming_usage: true,
+            },
+            ModelLimits { context_tokens: 200_000, max_output_tokens: 8_192 },
+        );
+        let catalog = ModelCatalog::built_in().with_models([plain]);
+        let request = request("claude-plain", ReasoningEffort::High);
+        let prepared = prepare(&request, PromptCaching::Disabled, &catalog).unwrap();
+        assert!(prepared.body.get("thinking").is_none());
+        assert!(prepared.body.get("output_config").is_none());
+        assert!(prepared.betas.is_empty());
+    }
+
+    #[tokio::test]
+    async fn beta_header_reaches_the_wire() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            // Read until the JSON body has arrived in full.
+            loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                received.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&received);
+                if read == 0 || text.contains("\"stream\":true") {
+                    break;
+                }
+            }
+            let body =
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"stop"}}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&received).to_ascii_lowercase()
+        });
+        let provider =
+            AnthropicProvider::new(SecretString::from("secret"), format!("http://{address}"))
+                .unwrap();
+        let mut request = request("claude-haiku-4-5", ReasoningEffort::Low);
+        request.tools = vec![tool()];
+        let error = provider.complete(request, CancellationToken::new()).await.err().unwrap();
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        let received = server.await.unwrap();
+        assert!(received.contains("anthropic-beta: interleaved-thinking-2025-05-14"), "{received}");
+        assert!(received.contains("\"budget_tokens\":2048"), "{received}");
+    }
 }
 
 #[cfg(test)]

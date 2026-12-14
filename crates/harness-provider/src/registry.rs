@@ -600,7 +600,8 @@ impl ProviderRegistry {
                 AnthropicProvider::new(key.ok_or_else(missing_key)?, base_url)
                     .map_err(failed)?
                     .with_prompt_caching(self.prompt_caching)
-                    .with_rate_limits(tracker),
+                    .with_rate_limits(tracker)
+                    .with_catalog(self.catalog.clone()),
             ),
             ProviderApi::OpenAiChat => Arc::new(
                 OpenAiProvider::compatible(definition.name.as_str(), key, base_url)
