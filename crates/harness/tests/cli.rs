@@ -1,0 +1,199 @@
+//! End-to-end tests of the `harness` binary with the offline scripted provider.
+
+use std::{
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Sandbox {
+    workspace: TempDir,
+    data: TempDir,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        Self { workspace: TempDir::new().unwrap(), data: TempDir::new().unwrap() }
+    }
+
+    fn path(&self, relative: &str) -> std::path::PathBuf {
+        self.workspace.path().join(relative)
+    }
+
+    /// Run `harness` with the given arguments and scripted model turns.
+    fn harness(&self, script: Option<&Value>, arguments: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_harness"));
+        command
+            .arg("--workspace")
+            .arg(self.workspace.path())
+            .arg("--data-dir")
+            .arg(self.data.path())
+            .args(arguments)
+            .stdin(Stdio::null())
+            .env_remove("HARNESS_MODEL")
+            .env_remove("HARNESS_PROVIDER")
+            .env_remove("HARNESS_MODE")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GEMINI_API_KEY")
+            .env("NO_COLOR", "1");
+        if let Some(script) = script {
+            let path = self.data.path().join("script.json");
+            std::fs::write(&path, script.to_string()).unwrap();
+            command.env("HARNESS_MOCK_SCRIPT", path);
+        }
+        command.output().unwrap()
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn write_turn(path: &str, content: &str) -> Value {
+    json!({"tool_calls": [{"name": "write_file", "arguments": {"path": path, "content": content}}]})
+}
+
+#[test]
+fn auto_mode_runs_tools_and_reports_json() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("input.txt"), "forty-two").unwrap();
+    let script = json!([
+        {"text": "Looking.", "tool_calls": [{"name": "read_file", "arguments": {"path": "input.txt"}}]},
+        write_turn("output.txt", "copied"),
+        {"text": "All done.", "usage": {"input_tokens": 10, "output_tokens": 3}}
+    ]);
+    let output = sandbox.harness(
+        Some(&script),
+        &["--json", "run", "copy it", "--provider", "mock", "--mode", "auto"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(report["finish_reason"], "completed");
+    assert_eq!(report["steps"], 3);
+    assert_eq!(report["response"], "All done.");
+    assert_eq!(report["usage"]["input_tokens"], 10);
+    assert_eq!(std::fs::read_to_string(sandbox.path("output.txt")).unwrap(), "copied");
+}
+
+#[test]
+fn default_mode_refuses_edits_when_nobody_can_approve() {
+    let sandbox = Sandbox::new();
+    let script = json!([write_turn("output.txt", "x"), {"text": "I was not allowed to write."}]);
+    let output = sandbox.harness(Some(&script), &["run", "write it", "--provider", "mock"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!sandbox.path("output.txt").exists(), "ask mode must fail closed without a terminal");
+    assert!(stdout(&output).contains("I was not allowed to write."));
+    let log = stderr(&output);
+    assert!(log.contains("edits and commands will be refused"), "{log}");
+    assert!(log.contains("write_file output.txt"), "{log}");
+    assert!(log.contains("failed"), "{log}");
+}
+
+#[test]
+fn deny_rules_hold_in_auto_mode_and_plan_mode_is_read_only() {
+    let sandbox = Sandbox::new();
+    let script = json!([write_turn("prod.env", "x"), write_turn("notes.txt", "y"), {"text": "ok"}]);
+    let output = sandbox.harness(
+        Some(&script),
+        &["run", "go", "--provider", "mock", "--mode", "auto", "--deny", "write_file(*.env)"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!sandbox.path("prod.env").exists());
+    assert!(sandbox.path("notes.txt").exists());
+
+    let script = json!([write_turn("plan.txt", "y"), {"text": "Here is the plan."}]);
+    let output =
+        sandbox.harness(Some(&script), &["run", "go", "--provider", "mock", "--mode", "plan"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!sandbox.path("plan.txt").exists());
+}
+
+#[test]
+fn rollback_restores_files_changed_by_a_run() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("file.txt"), "original").unwrap();
+    let script = json!([write_turn("file.txt", "changed"), {"text": "edited"}]);
+    let output = sandbox.harness(
+        Some(&script),
+        &["--json", "run", "edit", "--provider", "mock", "--mode", "accept-edits"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(sandbox.path("file.txt")).unwrap(), "changed");
+    let report: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let checkpoint = report["checkpoint_id"].as_str().unwrap();
+
+    let listed = sandbox.harness(None, &["--json", "checkpoints"]);
+    assert!(stdout(&listed).contains(checkpoint));
+    let rolled_back = sandbox.harness(None, &["rollback", checkpoint]);
+    assert!(rolled_back.status.success(), "{}", stderr(&rolled_back));
+    assert_eq!(std::fs::read_to_string(sandbox.path("file.txt")).unwrap(), "original");
+}
+
+#[test]
+fn continue_resumes_the_latest_session_for_the_workspace() {
+    let sandbox = Sandbox::new();
+    let first = sandbox.harness(None, &["--json", "run", "first task", "--provider", "mock"]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let first: Value = serde_json::from_str(&stdout(&first)).unwrap();
+
+    let second =
+        sandbox.harness(None, &["--json", "run", "second task", "--provider", "mock", "-c"]);
+    assert!(second.status.success(), "{}", stderr(&second));
+    let second: Value = serde_json::from_str(&stdout(&second)).unwrap();
+    assert_eq!(first["session_id"], second["session_id"]);
+
+    let sessions = sandbox.harness(None, &["--json", "sessions"]);
+    let sessions: Value = serde_json::from_str(&stdout(&sessions)).unwrap();
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    assert_eq!(sessions[0]["message_count"], 4);
+    assert_eq!(sessions[0]["title"], "first task");
+
+    let other = Sandbox { workspace: TempDir::new().unwrap(), data: sandbox.data };
+    let nothing = other.harness(None, &["run", "x", "--provider", "mock", "-c"]);
+    assert!(!nothing.status.success());
+    assert!(stderr(&nothing).contains("no earlier session"));
+}
+
+#[test]
+fn failures_exit_nonzero_with_actionable_messages() {
+    let sandbox = Sandbox::new();
+    let cases: [(&[&str], &str); 5] = [
+        (&["run", "hi"], "no model provider is configured"),
+        (&["run", "hi", "--provider", "openai"], "needs a model"),
+        (&["run", "  ", "--provider", "mock"], "the prompt is empty"),
+        (&["run", "hi", "--provider", "mock", "--allow", "bash("], "invalid permission rule"),
+        (&["chat"], "no model provider is configured"),
+    ];
+    for (arguments, expected) in cases {
+        let output = sandbox.harness(None, arguments);
+        assert!(!output.status.success(), "{arguments:?} should fail");
+        assert!(stderr(&output).contains(expected), "{arguments:?}: {}", stderr(&output));
+    }
+    let missing = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["--workspace", "/definitely/not/a/real/path", "doctor"])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+}
+
+#[test]
+fn doctor_reports_provider_configuration_as_json() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.harness(None, &["--json", "doctor"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let providers = report["providers"].as_array().unwrap();
+    let anthropic = providers.iter().find(|provider| provider["name"] == "anthropic").unwrap();
+    assert_eq!(anthropic["configured"], false);
+    assert_eq!(anthropic["key_variable"], "ANTHROPIC_API_KEY");
+    let mock = providers.iter().find(|provider| provider["name"] == "mock").unwrap();
+    assert_eq!(mock["configured"], true);
+    assert!(Path::new(report["workspace"].as_str().unwrap()).is_absolute());
+}
