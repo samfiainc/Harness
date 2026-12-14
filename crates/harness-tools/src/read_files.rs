@@ -1,16 +1,22 @@
+//! `read_files`: batched, line-numbered reads sharing one output budget.
+
 use async_trait::async_trait;
 use harness_core::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{fs, io::AsyncReadExt};
 
-use crate::{Tool, ToolContext, ToolError, ToolOutput, tool::arguments};
+use crate::{
+    Tool, ToolContext, ToolError, ToolOutput,
+    read_file::{
+        DEFAULT_LINE_LIMIT, FileRead, MAX_LINE_LIMIT, ReadOptions, binary_message, check_readable,
+        read_window_async,
+    },
+    tool::arguments,
+    truncate::truncate_head,
+};
 
 const MAX_FILES: usize = 32;
 const MAX_TOTAL_BYTES: usize = 256 * 1024;
-const DEFAULT_LINE_LIMIT: usize = 400;
-const MAX_LINE_LIMIT: usize = 2000;
-const OUTPUT_TRUNCATION_MARKER: &str = "\n… [output truncated]";
 
 pub struct ReadFiles;
 
@@ -34,6 +40,7 @@ struct FileResult {
     path: String,
     offset: usize,
     limit: usize,
+    /// Output bytes this file consumed from the shared budget.
     bytes_read: usize,
     truncated: bool,
     outcome: FileOutcome,
@@ -41,7 +48,7 @@ struct FileResult {
 
 #[derive(Debug)]
 enum FileOutcome {
-    Read { content: String, returned_lines: usize, total_lines_in_read_window: usize },
+    Read { content: String, returned_lines: usize, total_lines: usize, next_offset: Option<usize> },
     Error(String),
     Skipped(String),
 }
@@ -51,7 +58,9 @@ impl Tool for ReadFiles {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read_files".into(),
-            description: "Read bounded UTF-8 line windows from multiple workspace files. Per-file failures do not stop other reads.".into(),
+            description: "Read line-numbered windows from several text files in one call (same format and paging footer as read_file). \
+Files are returned in request order under `==> path <==` headers and share one output budget; files that do not fit are marked skipped. \
+A failure on one file (missing, binary, outside the workspace) is reported inline and does not stop the others.".into(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -67,8 +76,8 @@ impl Tool for ReadFiles {
                             "required": ["path"],
                             "properties": {
                                 "path": { "type": "string", "description": "Workspace-relative file path" },
-                                "offset": { "type": "integer", "minimum": 1, "default": 1 },
-                                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LINE_LIMIT, "default": DEFAULT_LINE_LIMIT }
+                                "offset": { "type": "integer", "minimum": 1, "default": 1, "description": "One-based line number to start from" },
+                                "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LINE_LIMIT, "default": DEFAULT_LINE_LIMIT, "description": "Maximum number of lines to return" }
                             }
                         }
                     },
@@ -76,7 +85,7 @@ impl Tool for ReadFiles {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": MAX_TOTAL_BYTES,
-                        "description": "Combined source-byte and text-output budget; also capped by the tool context"
+                        "description": "Combined output budget in bytes for all files; also capped by the tool context"
                     }
                 }
             }),
@@ -105,7 +114,7 @@ impl Tool for ReadFiles {
                     file.path,
                     offset,
                     limit,
-                    "total byte limit reached before this file could be read",
+                    "output budget reached before this file; read it in a separate call",
                 ));
                 continue;
             }
@@ -150,108 +159,76 @@ async fn read_file(
     args: &FileArgs,
     offset: usize,
     limit: usize,
-    read_limit: usize,
+    budget: usize,
     context: &ToolContext,
 ) -> Result<FileResult, ToolError> {
+    let failure = |path: String, error: String| FileResult {
+        path,
+        offset,
+        limit,
+        bytes_read: 0,
+        truncated: false,
+        outcome: FileOutcome::Error(error),
+    };
     let path = match context.workspace.resolve(&args.path) {
         Ok(path) => path,
-        Err(error) => {
-            return Ok(FileResult::error(
-                args.path.clone(),
-                offset,
-                limit,
-                0,
-                false,
-                error.to_string(),
-            ));
-        }
+        Err(error) => return Ok(failure(args.path.clone(), error.to_string())),
     };
     let display_path = context.workspace.display_path(&path);
     let display_path = if display_path.is_empty() { ".".into() } else { display_path };
-    let read = read_limited(&path, read_limit);
-    let mut bytes = tokio::select! {
-        biased;
-        () = context.cancellation.cancelled() => return Err(ToolError::Cancelled),
-        result = read => match result {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                return Ok(FileResult::error(
-                    display_path,
-                    offset,
-                    limit,
-                    0,
-                    false,
-                    format!("I/O failed: {error}"),
-                ));
-            }
-        },
-    };
+    if let Err(error) = check_readable(context, &path, &display_path).await {
+        return Ok(failure(display_path, io_message(error)));
+    }
 
-    let input_truncated = bytes.len() > read_limit;
-    bytes.truncate(read_limit);
-    let bytes_read = bytes.len();
-    let decoded = match std::str::from_utf8(&bytes) {
-        Ok(text) => text.to_owned(),
-        Err(error) if input_truncated && error.error_len().is_none() => {
-            String::from_utf8(bytes[..error.valid_up_to()].to_vec())
-                .expect("the prefix reported as valid UTF-8 must decode")
+    let options = ReadOptions { offset, limit, max_bytes: budget };
+    let window = match read_window_async(path, options, &context.cancellation).await? {
+        Ok(FileRead::Text(window)) => window,
+        Ok(FileRead::Binary { kind, bytes }) => {
+            return Ok(failure(display_path, binary_message(kind, bytes)));
         }
-        Err(error) => {
-            return Ok(FileResult::error(
-                display_path,
-                offset,
-                limit,
-                bytes_read,
-                input_truncated,
-                format!("file is not valid UTF-8 at byte {}", error.valid_up_to()),
-            ));
-        }
+        Err(error) => return Ok(failure(display_path, error.to_string())),
     };
+    if window.total_lines > 0 && offset > window.total_lines {
+        let error = format!(
+            "offset {offset} is past the end of the file, which has {} lines",
+            window.total_lines
+        );
+        return Ok(failure(display_path, error));
+    }
 
-    let lines = decoded.lines().collect::<Vec<_>>();
-    let total_lines = lines.len();
-    let selected = lines
-        .iter()
-        .skip(offset.saturating_sub(1))
-        .take(limit)
-        .enumerate()
-        .map(|(index, line)| format!("{:>6}\t{}", offset + index, line))
-        .collect::<Vec<_>>();
-    let returned_lines = selected.len();
-    let truncated = input_truncated || offset.saturating_add(limit) <= total_lines;
+    let mut content =
+        if window.total_lines == 0 { "[empty file]".to_owned() } else { window.body.clone() };
+    if let Some(footer) = window.footer().filter(|_| window.total_lines > 0) {
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(&footer);
+    }
     Ok(FileResult {
         path: display_path,
         offset,
         limit,
-        bytes_read,
-        truncated,
+        bytes_read: window.body.len(),
+        truncated: window.total_lines > 0 && window.truncated(),
         outcome: FileOutcome::Read {
-            content: selected.join("\n"),
-            returned_lines,
-            total_lines_in_read_window: total_lines,
+            content,
+            returned_lines: window.returned_lines,
+            total_lines: window.total_lines,
+            next_offset: (window.total_lines > 0 && window.has_more())
+                .then(|| window.last_line() + 1),
         },
     })
 }
 
-async fn read_limited(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<u8>> {
-    let file = fs::File::open(path).await?;
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes).await?;
-    Ok(bytes)
+/// Strip the `I/O failed for <path>: ` prefix; the path is already the section header.
+fn io_message(error: ToolError) -> String {
+    match error {
+        ToolError::Io { source, .. } => source.to_string(),
+        other => other.to_string(),
+    }
 }
 
 impl FileResult {
-    fn error(
-        path: String,
-        offset: usize,
-        limit: usize,
-        bytes_read: usize,
-        truncated: bool,
-        error: String,
-    ) -> Self {
-        Self { path, offset, limit, bytes_read, truncated, outcome: FileOutcome::Error(error) }
-    }
-
     fn skipped(path: String, offset: usize, limit: usize, reason: &str) -> Self {
         Self {
             path,
@@ -264,39 +241,30 @@ impl FileResult {
     }
 
     fn structured(&self) -> Value {
-        let common = json!({
+        let mut value = json!({
             "path": self.path,
             "offset": self.offset,
             "limit": self.limit,
             "bytes_read": self.bytes_read,
             "truncated": self.truncated,
         });
-        let mut object = common.as_object().expect("common file metadata is an object").clone();
-        object.insert(
-            "status".into(),
-            match &self.outcome {
-                FileOutcome::Read { .. } => "read",
-                FileOutcome::Error(_) => "error",
-                FileOutcome::Skipped(_) => "skipped",
-            }
-            .into(),
-        );
         match &self.outcome {
-            FileOutcome::Read { returned_lines, total_lines_in_read_window, .. } => {
-                object.insert("returned_lines".into(), (*returned_lines).into());
-                object.insert(
-                    "total_lines_in_read_window".into(),
-                    (*total_lines_in_read_window).into(),
-                );
+            FileOutcome::Read { returned_lines, total_lines, next_offset, .. } => {
+                value["status"] = "read".into();
+                value["returned_lines"] = (*returned_lines).into();
+                value["total_lines"] = (*total_lines).into();
+                value["next_offset"] = json!(next_offset);
             }
             FileOutcome::Error(error) => {
-                object.insert("error".into(), error.clone().into());
+                value["status"] = "error".into();
+                value["error"] = error.clone().into();
             }
             FileOutcome::Skipped(reason) => {
-                object.insert("reason".into(), reason.clone().into());
+                value["status"] = "skipped".into();
+                value["reason"] = reason.clone().into();
             }
         }
-        Value::Object(object)
+        value
     }
 
     fn text(&self) -> String {
@@ -310,20 +278,20 @@ impl FileResult {
 }
 
 fn format_results(results: Vec<FileResult>, byte_limit: usize) -> ToolOutput {
-    let files_read =
-        results.iter().filter(|file| matches!(&file.outcome, FileOutcome::Read { .. })).count();
-    let files_failed =
-        results.iter().filter(|file| matches!(&file.outcome, FileOutcome::Error(_))).count();
-    let files_skipped =
-        results.iter().filter(|file| matches!(&file.outcome, FileOutcome::Skipped(_))).count();
+    let count = |predicate: fn(&FileOutcome) -> bool| {
+        results.iter().filter(|file| predicate(&file.outcome)).count()
+    };
+    let files_read = count(|outcome| matches!(outcome, FileOutcome::Read { .. }));
+    let files_failed = count(|outcome| matches!(outcome, FileOutcome::Error(_)));
+    let files_skipped = count(|outcome| matches!(outcome, FileOutcome::Skipped(_)));
     let bytes_read =
         results.iter().fold(0_usize, |total, file| total.saturating_add(file.bytes_read));
     let files_truncated = results.iter().any(|file| file.truncated);
     let structured_files = results.iter().map(FileResult::structured).collect::<Vec<_>>();
     let text = results.iter().map(FileResult::text).collect::<Vec<_>>().join("\n\n");
-    let (output, output_truncated) = truncate_output(&text, byte_limit);
-    let truncated = files_truncated || output_truncated;
-    ToolOutput::text(output)
+    let clamped = truncate_head(&text, byte_limit);
+    let truncated = files_truncated || clamped.truncated;
+    ToolOutput::text(clamped.text)
         .with_structured(json!({
             "files": structured_files,
             "files_read": files_read,
@@ -335,25 +303,6 @@ fn format_results(results: Vec<FileResult>, byte_limit: usize) -> ToolOutput {
             "truncated": truncated,
         }))
         .truncated(truncated)
-}
-
-fn truncate_output(input: &str, max_bytes: usize) -> (String, bool) {
-    if input.len() <= max_bytes {
-        return (input.into(), false);
-    }
-    if max_bytes < OUTPUT_TRUNCATION_MARKER.len() {
-        let mut end = max_bytes;
-        while !input.is_char_boundary(end) {
-            end -= 1;
-        }
-        return (input[..end].into(), true);
-    }
-    let content_limit = max_bytes - OUTPUT_TRUNCATION_MARKER.len();
-    let mut end = content_limit.min(input.len());
-    while !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    (format!("{}{OUTPUT_TRUNCATION_MARKER}", &input[..end]), true)
 }
 
 #[cfg(test)]
@@ -385,8 +334,10 @@ mod tests {
 
         assert_eq!(
             output.output,
-            "==> b.txt <==\n     2\ttwo\n     3\tthree\n\n==> a.txt <==\n     2\tbeta"
+            "==> b.txt <==\n     2\ttwo\n     3\tthree\n[showing lines 2-3 of 4; continue with offset=4]\n\n==> a.txt <==\n     2\tbeta\n[showing lines 2-2 of 3; continue with offset=3]"
         );
+        assert_eq!(output.structured["files"][0]["next_offset"], 4);
+        assert_eq!(output.structured["files"][0]["total_lines"], 4);
         assert_eq!(output.structured["files"][0]["path"], "b.txt");
         assert_eq!(output.structured["files"][0]["returned_lines"], 2);
         assert_eq!(output.structured["files"][1]["path"], "a.txt");
@@ -399,6 +350,8 @@ mod tests {
         let temp = tempdir().unwrap();
         fs::write(temp.path().join("first.txt"), "first").await.unwrap();
         fs::write(temp.path().join("invalid.txt"), b"valid\n\xffinvalid").await.unwrap();
+        fs::write(temp.path().join("binary.bin"), b"\x7FELF\0\0").await.unwrap();
+        fs::write(temp.path().join("empty.txt"), b"").await.unwrap();
         fs::write(temp.path().join("last.txt"), "last").await.unwrap();
         let context = ToolContext::new(Workspace::new(temp.path()).unwrap());
         let output = ReadFiles
@@ -407,6 +360,9 @@ mod tests {
                     {"path": "first.txt"},
                     {"path": "missing.txt"},
                     {"path": "invalid.txt"},
+                    {"path": "binary.bin"},
+                    {"path": "empty.txt"},
+                    {"path": "first.txt", "offset": 9},
                     {"path": "../outside.txt"},
                     {"path": "last.txt"}
                 ]}),
@@ -415,12 +371,25 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(output.structured["files_read"], 2);
-        assert_eq!(output.structured["files_failed"], 3);
+        assert_eq!(output.structured["files_read"], 4);
+        assert_eq!(output.structured["files_failed"], 4);
         assert_eq!(output.structured["files"][0]["status"], "read");
-        assert_eq!(output.structured["files"][4]["status"], "read");
-        assert!(output.output.contains("==> missing.txt <==\n[error: I/O failed:"));
-        assert!(output.output.contains("file is not valid UTF-8 at byte 6"));
+        assert_eq!(output.structured["files"][7]["status"], "read");
+        assert!(
+            output.output.contains("==> missing.txt <==\n[error: file not found; use glob"),
+            "{}",
+            output.output
+        );
+        assert!(output.output.contains(
+            "==> invalid.txt <==\n     1\tvalid\n     2\t\u{fffd}invalid\n[invalid UTF-8 bytes"
+        ));
+        assert!(
+            output.output.contains("==> binary.bin <==\n[error: binary file (ELF executable, 6 B)")
+        );
+        assert!(output.output.contains("==> empty.txt <==\n[empty file]\n"));
+        assert!(output.output.contains(
+            "==> first.txt <==\n[error: offset 9 is past the end of the file, which has 1 lines]"
+        ));
         assert!(output.output.contains("path escapes workspace: ../outside.txt"));
         assert!(output.output.ends_with("==> last.txt <==\n     1\tlast"));
     }
@@ -496,18 +465,23 @@ mod tests {
         assert!(matches!(error, ToolError::Cancelled));
     }
 
-    #[test]
-    fn truncation_respects_utf8_and_tiny_output_budgets() {
-        for max_bytes in 0..="a界b".len() {
-            let (output, _) = truncate_output("a界b", max_bytes);
-            assert!(output.len() <= max_bytes);
+    #[tokio::test]
+    async fn every_tiny_budget_is_respected() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("unicode.txt"), "a界b\n🦀\n".repeat(20)).await.unwrap();
+        let mut context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        for max_bytes in 0..120 {
+            context.max_output_bytes = max_bytes;
+            let output = ReadFiles
+                .execute(
+                    json!({"files": [{"path": "unicode.txt"}, {"path": "unicode.txt"}]}),
+                    &context,
+                )
+                .await
+                .unwrap();
+            assert!(output.output.len() <= max_bytes, "{max_bytes}: {}", output.output.len());
+            assert!(output.truncated);
         }
-        let (output, truncated) = truncate_output(
-            "0123456789abcdefghijklmnopqrstuvwxyz",
-            OUTPUT_TRUNCATION_MARKER.len() + 3,
-        );
-        assert_eq!(output, format!("012{OUTPUT_TRUNCATION_MARKER}"));
-        assert!(truncated);
     }
 
     #[test]
