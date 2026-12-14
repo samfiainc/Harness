@@ -49,8 +49,10 @@ where
 mod tests {
     use harness_core::{Event, EventKind, Message, RunId, SessionStatus};
 
+    use tempfile::tempdir;
+
     use super::*;
-    use crate::MemoryStore;
+    use crate::{FileSessionStore, MemoryStore};
 
     #[tokio::test]
     async fn copies_snapshots_and_events_without_rewriting_history() {
@@ -111,6 +113,38 @@ mod tests {
         }
         assert_eq!(store.events(source.id).await.unwrap(), events);
         assert_eq!(store.list().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn file_backed_fork_survives_reopening() {
+        let temp = tempdir().unwrap();
+        let store = FileSessionStore::new(temp.path()).await.unwrap();
+        let mut source = Session::new("/workspace".into(), "mock");
+        store.save(&source).await.unwrap();
+        let event = Event::new(
+            source.id,
+            source.next_sequence,
+            EventKind::Checkpoint { label: "before fork".into() },
+        );
+        store.append(&event).await.unwrap();
+        source.next_sequence += 1;
+        store.save(&source).await.unwrap();
+
+        let forked = fork_session(&store, source.id).await.unwrap();
+        let fork_id = forked.session.id;
+        drop(store);
+
+        let reopened = FileSessionStore::new(temp.path()).await.unwrap();
+        assert_eq!(reopened.load(source.id).await.unwrap(), source);
+        assert_eq!(reopened.load(fork_id).await.unwrap(), forked.session);
+        assert_eq!(reopened.events(source.id).await.unwrap(), vec![event.clone()]);
+        let copied = reopened.events(fork_id).await.unwrap();
+        assert_eq!(copied.len(), 1);
+        assert_ne!(copied[0].id, event.id);
+        assert_eq!(copied[0].session_id, fork_id);
+        assert_eq!(copied[0].sequence, event.sequence);
+        assert_eq!(copied[0].timestamp, event.timestamp);
+        assert_eq!(copied[0].kind, event.kind);
     }
 
     #[tokio::test]
