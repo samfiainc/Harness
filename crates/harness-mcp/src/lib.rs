@@ -13,6 +13,7 @@ mod error;
 mod expand;
 mod protocol;
 mod tool;
+mod trust;
 
 pub use client::McpClient;
 pub use config::McpConfig;
@@ -29,3 +30,4 @@ pub use protocol::{
     ServerNotification, ToolCapabilities,
 };
 pub use tool::{McpTool, NamespacedTool, namespaced_tool_specs};
+pub use trust::TrustStore;
