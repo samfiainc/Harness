@@ -9,7 +9,10 @@ use std::{
 };
 
 use lsp_types::{Diagnostic, NumberOrString, Position, Url};
-use tokio::{task::JoinSet, time::timeout};
+use tokio::{
+    task::JoinSet,
+    time::{Instant, timeout_at},
+};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -31,6 +34,13 @@ pub struct FileReport {
     /// Why the report may be incomplete: no server for the file type, a
     /// server that is not installed, diagnostics that did not arrive in time.
     pub notes: Vec<String>,
+}
+
+/// How one server fared with a touched file.
+struct SyncOutcome {
+    /// Whether the server has the current version of the file.
+    synced: bool,
+    note: Option<String>,
 }
 
 /// A file as it is on disk right now.
@@ -73,11 +83,12 @@ impl LspManager {
         };
 
         let document = Arc::new(document);
+        let deadline = Instant::now() + wait;
         let mut tasks = JoinSet::new();
         for definition in definitions {
             let (manager, document) = (self.clone(), Arc::clone(&document));
             tasks.spawn(async move {
-                let outcome = manager.sync_and_wait(&definition, &document, wait).await;
+                let outcome = manager.sync_and_wait(&definition, &document, deadline, wait).await;
                 (definition.id, outcome)
             });
         }
@@ -91,9 +102,11 @@ impl LspManager {
         outcomes.sort_by(|a, b| a.0.cmp(&b.0));
         for (id, outcome) in outcomes {
             match outcome {
-                Ok(note) => {
-                    report.servers.push(id);
-                    report.notes.extend(note);
+                Ok(outcome) => {
+                    if outcome.synced {
+                        report.servers.push(id);
+                    }
+                    report.notes.extend(outcome.note);
                 }
                 Err(error) => report.notes.push(unavailable_note(&error)),
             }
@@ -177,39 +190,57 @@ impl LspManager {
     }
 
     /// Start (if needed) the server for `definition`, give it the document,
-    /// and wait for diagnostics. `Ok(Some(note))` reports a soft problem.
+    /// and wait until `deadline` for its diagnostics.
     async fn sync_and_wait(
         &self,
         definition: &ServerDefinition,
         document: &Document,
+        deadline: Instant,
         wait: Duration,
-    ) -> Result<Option<String>, LspError> {
-        let (running, sync) = self.sync(definition, document).await?;
+    ) -> Result<SyncOutcome, LspError> {
+        // Start-up continues in the background if it outlasts the deadline.
+        let Ok(synced) = timeout_at(deadline, self.sync(definition, document)).await else {
+            return Ok(SyncOutcome {
+                synced: false,
+                note: Some(format!("{} is still starting", definition.id)),
+            });
+        };
+        let (running, sync) = synced?;
         let client = &running.client;
+        let done = |note| Ok(SyncOutcome { synced: true, note });
         if sync.changed {
             // Several servers (rust-analyzer's cargo check among them) only
             // run their full analysis when a file is saved.
             client.did_save(&document.uri).await?;
-        } else if client.has_diagnostics(&document.uri) && !client.supports_pull_diagnostics() {
-            return Ok(None);
+        } else if client.has_diagnostics(&document.uri)
+            && !client.supports_pull_diagnostics()
+            && !client.is_busy()
+        {
+            return done(None);
         }
 
         let slow = || Some(format!("{}: diagnostics were not ready within {wait:?}", running.id));
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let debounce = self.inner.options.diagnostics_debounce;
         if client.supports_pull_diagnostics() {
             let pull = client.pull_diagnostics(&document.uri, CancellationToken::new());
-            match timeout(wait, pull).await {
-                Ok(Ok(_)) => return Ok(None),
+            match timeout_at(deadline, pull).await {
+                Ok(Ok(_)) => {
+                    // A background check may still push more for this save.
+                    client.wait_until_idle(debounce, remaining()).await;
+                    return done(None);
+                }
                 Ok(Err(error)) => {
                     // Fall back to whatever the server pushes.
                     debug!(server = %running.id, %error, "pull diagnostics failed");
                 }
-                Err(_) => return Ok(slow()),
+                Err(_) => return done(slow()),
             }
         }
-        let debounce = self.inner.options.diagnostics_debounce;
-        match client.wait_for_diagnostics(&document.uri, sync.version, debounce, wait).await {
-            Ok(_) => Ok(None),
-            Err(LspError::Timeout { .. }) => Ok(slow()),
+        match client.wait_for_diagnostics(&document.uri, sync.version, debounce, remaining()).await
+        {
+            Ok(_) => done(None),
+            Err(LspError::Timeout { .. }) => done(slow()),
             Err(error) => Err(error),
         }
     }

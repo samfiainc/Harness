@@ -422,6 +422,66 @@ async fn pull_diagnostics_are_used_when_the_server_supports_them() {
 }
 
 #[tokio::test]
+async fn pushed_results_of_a_background_check_are_awaited_after_a_pull() {
+    // rust-analyzer's shape: native diagnostics are pulled (and come back
+    // clean), while `cargo check` runs on save and pushes its findings later.
+    let f = fixture_with(ALL, fast(), |_, _| {
+        Ok(FakeServer::new()
+            .capability("diagnosticProvider", json!({ "interFileDependencies": true }))
+            .reply("textDocument/diagnostic", json!({ "kind": "full", "items": [] }))
+            .on("textDocument/didSave", |params, peer| {
+                let uri = params["textDocument"]["uri"].as_str().unwrap().to_owned();
+                let peer = peer.clone();
+                peer.notify("$/progress", json!({ "token": "flycheck", "value": { "kind": "begin" } }));
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    peer.publish(
+                        &uri,
+                        None,
+                        json!([{ "range": range((0, 0), (0, 1)), "severity": 1, "source": "rustc", "message": "mismatched types" }]),
+                    );
+                    peer.notify("$/progress", json!({ "token": "flycheck", "value": { "kind": "end" } }));
+                });
+                Reply::Deferred
+            }))
+    });
+    let path = f.write("a.rs", "let x: u32 = \"\";");
+    let report = f.manager.touch_file(&path).await.unwrap();
+    assert_eq!(messages(&report.diagnostics), ["mismatched types"]);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+#[tokio::test]
+async fn a_slow_start_outlives_the_caller_instead_of_restarting() {
+    let f =
+        fixture_with(ALL, fast(), |_, _| Ok(linting().on("initialize", |_, _| Reply::Deferred)));
+    let path = f.write("a.rs", "ERR_x");
+
+    // The caller's budget runs out while the server is still initializing.
+    let started = std::time::Instant::now();
+    let report =
+        f.manager.touch_file_with_timeout(&path, Duration::from_millis(100)).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert!(report.servers.is_empty());
+    assert_eq!(report.notes, ["rust-analyzer is still starting"]);
+    // The edit hook gives up just as quietly.
+    assert_eq!(f.manager.diagnostics_after_edit(&path, Duration::from_millis(100)).await, None);
+
+    // Start-up was not abandoned: once the server answers, it is simply there.
+    let peer = f.launcher.peer("rust-analyzer");
+    let initialize = peer.wait_for("initialize").await;
+    peer.respond(
+        &initialize["id"],
+        json!({ "capabilities": crate::test_support::full_capabilities() }),
+    );
+    peer.wait_for("initialized").await;
+    let report = f.manager.touch_file(&path).await.unwrap();
+    assert_eq!(report.servers, ["rust-analyzer"]);
+    assert_eq!(messages(&report.diagnostics), ["problem ERR_x"]);
+    assert_eq!(f.launcher.count("rust-analyzer"), 1, "the slow server must not be relaunched");
+}
+
+#[tokio::test]
 async fn all_diagnostics_cover_unopened_workspace_files_only() {
     let f = fixture();
     let path = f.write("src/lib.rs", "ERR_here");

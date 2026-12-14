@@ -315,6 +315,10 @@ impl LspManager {
 
     /// The running server for `definition` at `root`, starting or restarting
     /// it when necessary and allowed.
+    ///
+    /// Starting happens on its own task: a caller that gives up (a tool
+    /// timeout, a cancelled turn) does not abort a slow server's start-up, so
+    /// the next caller finds it running instead of starting it all over again.
     pub(crate) async fn server(
         &self,
         definition: &ServerDefinition,
@@ -333,13 +337,31 @@ impl LspManager {
         }));
         slot.last_used.store(self.inner.use_clock.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
 
+        if let SlotState::Running(running) = &*lock(&slot.state) {
+            if !running.client.is_closed() {
+                return Ok(Arc::clone(running));
+            }
+        }
+        let (manager, definition) = (self.clone(), definition.clone());
+        let starting = tokio::spawn(async move { manager.acquire(&definition, &key, &slot).await });
+        starting.await.unwrap_or_else(|error| {
+            Err(LspError::Unavailable(format!("language server start-up task failed: {error}")))
+        })
+    }
+
+    async fn acquire(
+        &self,
+        definition: &ServerDefinition,
+        key: &ServerKey,
+        slot: &Arc<Slot>,
+    ) -> Result<Arc<Running>, LspError> {
         let _starting = slot.starting.lock().await;
-        let failures = match self.admit(&slot)? {
+        let failures = match self.admit(slot)? {
             Admission::Running(running) => return Ok(running),
             Admission::Start { failures } => failures,
         };
 
-        match self.start(definition, root).await {
+        match self.start(definition, &key.root).await {
             Ok(client) if self.inner.shut_down.load(Ordering::SeqCst) => {
                 // The manager was shut down while this server was starting.
                 let _ = client.shutdown().await;
@@ -353,8 +375,8 @@ impl LspManager {
                     failures,
                 });
                 *lock(&slot.state) = SlotState::Running(Arc::clone(&running));
-                self.watch_for_crash(&slot, &running);
-                self.evict_over_capacity(&key);
+                self.watch_for_crash(slot, &running);
+                self.evict_over_capacity(key);
                 Ok(running)
             }
             Err(StartError::NotInstalled(error)) => {
@@ -363,7 +385,7 @@ impl LspManager {
             }
             Err(StartError::Failed(error)) => {
                 warn!(server = %definition.id, %error, "language server failed to start");
-                Err(self.record_failure(&definition.id, &slot, failures, error))
+                Err(self.record_failure(&definition.id, slot, failures, error))
             }
         }
     }
