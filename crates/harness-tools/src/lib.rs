@@ -55,7 +55,7 @@ pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
 pub use file_ops::{DeleteFile, MoveFile};
 pub use git::{GitDiff, GitStatus};
-pub use git_tools::{GitBlame, GitBranch, GitLog, GitShow};
+pub use git_tools::{GitBlame, GitBranch, GitCommit, GitLog, GitShow};
 pub use html_text::{HtmlText, html_to_text, html_to_text_with};
 pub use instructions::{
     InstructionFile, MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_FILES,
@@ -114,6 +114,7 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(GitShow).expect("git_show registration");
     registry.register(GitBlame).expect("git_blame registration");
     registry.register(GitBranch).expect("git_branch registration");
+    registry.register(GitCommit).expect("git_commit registration");
     registry.register(WebFetch::new()).expect("web_fetch registration");
     for tool in session_tools(SessionToolState::default()) {
         registry.register_shared(tool).expect("session tool registration");

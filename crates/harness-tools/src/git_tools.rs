@@ -580,6 +580,127 @@ impl Tool for GitBranch {
     }
 }
 
+// ---------------------------------------------------------------------------
+// git_commit
+// ---------------------------------------------------------------------------
+
+/// Most paths one `git_commit` call may name.
+const MAX_COMMIT_PATHS: usize = 200;
+/// Longest accepted commit message, in bytes.
+const MAX_COMMIT_MESSAGE_BYTES: usize = 16 * 1024;
+
+/// Commits exactly the named paths.
+///
+/// The tool has no way to express `--all`, `--amend` or `--no-verify`: the message travels
+/// in a single `--message=` argument and paths follow `--`, so hooks always run and
+/// history is only ever appended to. Changes staged for other paths are left staged and
+/// are not part of the commit.
+pub struct GitCommit;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommitArgs {
+    message: String,
+    paths: Vec<String>,
+}
+
+#[async_trait]
+impl Tool for GitCommit {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "git_commit".into(),
+            description: "Create a commit containing the current contents of exactly the listed files or directories (new, modified and deleted files alike). Nothing else is committed, even if staged. Hooks run and can reject the commit. Cannot amend, push, or commit everything at once.".into(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["message", "paths"],
+                "properties": {
+                    "message": { "type": "string", "minLength": 1, "description": "Commit message: a short subject line, optionally a blank line and a body" },
+                    "paths": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_COMMIT_PATHS,
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Workspace-relative files or directories to commit"
+                    }
+                }
+            }),
+        }
+    }
+
+    async fn execute(&self, value: Value, context: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let args: CommitArgs = arguments(value, "git_commit")?;
+        let invalid = |message: String| ToolError::invalid("git_commit", message);
+        if args.message.trim().is_empty() {
+            return Err(invalid("message must not be empty".into()));
+        }
+        if args.message.contains('\0') {
+            return Err(invalid("message must not contain NUL bytes".into()));
+        }
+        if args.message.len() > MAX_COMMIT_MESSAGE_BYTES {
+            return Err(invalid(format!(
+                "message is longer than {MAX_COMMIT_MESSAGE_BYTES} bytes"
+            )));
+        }
+        if args.paths.is_empty() {
+            return Err(invalid("paths must name at least one file or directory".into()));
+        }
+        if args.paths.len() > MAX_COMMIT_PATHS {
+            return Err(invalid(format!(
+                "at most {MAX_COMMIT_PATHS} paths can be committed per call"
+            )));
+        }
+        let mut paths: Vec<String> = Vec::with_capacity(args.paths.len());
+        for path in &args.paths {
+            let Some(path) = workspace_path(context, Some(path))? else {
+                return Err(invalid(
+                    "a path resolves to the workspace root; list the files or directories to commit".into(),
+                ));
+            };
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+
+        // Stage first so untracked files and deletions are known to the commit.
+        let mut add = vec!["add".to_owned(), "--".to_owned()];
+        add.extend(paths.iter().cloned());
+        git_checked(context, &add, context.max_output_bytes).await?;
+
+        let mut commit = vec![
+            "commit".to_owned(),
+            // Commit only the named paths, leaving anything else that is staged alone.
+            "--only".to_owned(),
+            format!("--message={}", args.message),
+            "--".to_owned(),
+        ];
+        commit.extend(paths.iter().cloned());
+        let capture = git_capture(context, &commit, context.max_output_bytes).await?;
+        if !capture.success {
+            let (detail, _) = truncate_utf8(&capture.failure_detail(), context.max_output_bytes);
+            return Err(ToolError::Denied(format!(
+                "git commit failed: {detail}\n(no commit was created; the listed paths remain staged)"
+            )));
+        }
+
+        let hash =
+            git_checked(context, &["rev-parse", "HEAD"], 256).await?.stdout.trim().to_owned();
+        let branch =
+            git_capture(context, &["symbolic-ref", "--quiet", "--short", "HEAD"], 4096).await?;
+        let branch = branch.success.then(|| branch.stdout.trim().to_owned());
+        let (text, clipped) = truncate_utf8(capture.stdout.trim_end(), context.max_output_bytes);
+        Ok(ToolOutput::text(text)
+            .with_structured(json!({
+                "commit": hash,
+                "short_commit": hash.get(..7).unwrap_or(&hash),
+                "branch": branch,
+                "paths": paths,
+                "message": args.message,
+            }))
+            .truncated(clipped || capture.truncated))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::{fs, path::Path, process::Command};
@@ -1078,5 +1199,228 @@ mod tests {
         let error = GitBranch.execute(json!({}), &context).await.unwrap_err();
         assert!(error.to_string().contains("not a git repository"), "{error}");
         invalid(&GitBranch.execute(json!({"delete": "main"}), &context).await.unwrap_err());
+    }
+
+    fn commit_count(repository: &std::path::Path) -> usize {
+        git(repository, &["rev-list", "--count", "HEAD"]).parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn commit_includes_only_the_listed_paths() {
+        let repository = repository();
+        commit(repository.path(), "tracked.txt", "base\n", "base");
+        commit(repository.path(), "other.txt", "base\n", "other");
+        write(repository.path(), "tracked.txt", "changed\n");
+        write(repository.path(), "other.txt", "also changed\n");
+        write(repository.path(), "staged.txt", "staged elsewhere\n");
+        git(repository.path(), &["add", "--", "staged.txt"]);
+        write(repository.path(), "new/file.txt", "brand new\n");
+
+        let output = GitCommit
+            .execute(
+                json!({"message": "Update tracked and add new", "paths": ["tracked.txt", "new/file.txt", "./tracked.txt"]}),
+                &context(&repository),
+            )
+            .await
+            .unwrap();
+        let head = git(repository.path(), &["rev-parse", "HEAD"]);
+        assert_eq!(output.structured["commit"], head);
+        assert_eq!(output.structured["short_commit"], head[..7]);
+        assert_eq!(output.structured["branch"], "main");
+        assert_eq!(output.structured["paths"], json!(["tracked.txt", "new/file.txt"]));
+        assert!(output.output.contains("Update tracked and add new"));
+        assert!(output.output.contains("2 files changed"));
+
+        let committed = git(repository.path(), &["show", "--name-only", "--format=", "HEAD"]);
+        assert_eq!(committed.lines().collect::<Vec<_>>(), ["new/file.txt", "tracked.txt"]);
+        // Everything else is exactly as it was: one staged file, one unstaged change.
+        let status = git(repository.path(), &["status", "--porcelain"]);
+        assert_eq!(status.lines().collect::<Vec<_>>(), ["M other.txt", "A  staged.txt"]);
+        assert_eq!(commit_count(repository.path()), 3);
+    }
+
+    #[tokio::test]
+    async fn commit_records_deletions_and_whole_directories() {
+        let repository = repository();
+        commit(repository.path(), "gone.txt", "bye\n", "add gone");
+        commit(repository.path(), "dir/a.txt", "a\n", "add a");
+        std::fs::remove_file(repository.path().join("gone.txt")).unwrap();
+        write(repository.path(), "dir/a.txt", "a2\n");
+        write(repository.path(), "dir/sub/b.txt", "b\n");
+        let context = context(&repository);
+
+        GitCommit
+            .execute(json!({"message": "Remove gone", "paths": ["gone.txt"]}), &context)
+            .await
+            .unwrap();
+        assert_eq!(
+            git(repository.path(), &["show", "--name-status", "--format=", "HEAD"]),
+            "D\tgone.txt"
+        );
+
+        GitCommit
+            .execute(json!({"message": "Update dir", "paths": ["dir"]}), &context)
+            .await
+            .unwrap();
+        let committed = git(repository.path(), &["show", "--name-only", "--format=", "HEAD"]);
+        assert_eq!(committed.lines().collect::<Vec<_>>(), ["dir/a.txt", "dir/sub/b.txt"]);
+        assert_eq!(git(repository.path(), &["status", "--porcelain"]), "");
+    }
+
+    #[tokio::test]
+    async fn commit_message_is_stored_verbatim_and_cannot_inject_options() {
+        let repository = repository();
+        commit(repository.path(), "a.txt", "1\n", "base");
+        let context = context(&repository);
+        let message = "--amend \"quoted\" $HOME `id`\n\n-a --no-verify\n# not a comment";
+        write(repository.path(), "a.txt", "2\n");
+        GitCommit.execute(json!({"message": message, "paths": ["a.txt"]}), &context).await.unwrap();
+        assert_eq!(git(repository.path(), &["log", "-1", "--format=%B"]), message);
+        assert_eq!(commit_count(repository.path()), 2);
+        assert_eq!(git(repository.path(), &["log", "-1", "--format=%s", "HEAD~1"]), "base");
+
+        // Files whose names look like options are still just files.
+        for name in ["--amend", "-a", "--no-verify"] {
+            write(repository.path(), name, "content\n");
+        }
+        let output = GitCommit
+            .execute(
+                json!({"message": "odd names", "paths": ["--amend", "-a", "--no-verify"]}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(output.output.contains("3 files changed"));
+        assert_eq!(commit_count(repository.path()), 3);
+        assert_eq!(
+            git(repository.path(), &["log", "-1", "--format=%s", "HEAD~1"]),
+            message.lines().next().unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commit_runs_hooks_and_reports_their_rejection() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repository = repository();
+        commit(repository.path(), "a.txt", "1\n", "base");
+        let hook = repository.path().join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\necho 'lint failed: trailing whitespace' >&2\nexit 1\n")
+            .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write(repository.path(), "a.txt", "2\n");
+
+        let error = GitCommit
+            .execute(
+                json!({"message": "should be rejected", "paths": ["a.txt"]}),
+                &context(&repository),
+            )
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("git commit failed"), "{message}");
+        assert!(message.contains("lint failed: trailing whitespace"), "{message}");
+        assert!(message.contains("no commit was created"), "{message}");
+        assert_eq!(commit_count(repository.path()), 1);
+        assert_eq!(git(repository.path(), &["status", "--porcelain"]), "M  a.txt");
+    }
+
+    #[tokio::test]
+    async fn commit_fails_clearly_when_there_is_nothing_to_commit() {
+        let repository = repository();
+        commit(repository.path(), "a.txt", "1\n", "base");
+        let context = context(&repository);
+        let error = GitCommit
+            .execute(json!({"message": "no-op", "paths": ["a.txt"]}), &context)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("git commit failed"), "{error}");
+        assert_eq!(commit_count(repository.path()), 1);
+
+        let error = GitCommit
+            .execute(json!({"message": "missing", "paths": ["does-not-exist.txt"]}), &context)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("git add failed"), "{error}");
+        assert!(error.to_string().contains("did not match any files"), "{error}");
+
+        let plain = tempfile::tempdir().unwrap();
+        std::fs::write(plain.path().join("a.txt"), "x").unwrap();
+        let error = GitCommit
+            .execute(
+                json!({"message": "m", "paths": ["a.txt"]}),
+                &super::test_support::context(&plain),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not a git repository"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn commit_validates_its_arguments_before_touching_the_index() {
+        let repository = repository();
+        commit(repository.path(), "a.txt", "1\n", "base");
+        write(repository.path(), "a.txt", "2\n");
+        let context = context(&repository);
+        let many = (0..=MAX_COMMIT_PATHS).map(|index| format!("f{index}")).collect::<Vec<_>>();
+        for (arguments, expected) in [
+            (json!({"message": "  \n", "paths": ["a.txt"]}), "message must not be empty"),
+            (json!({"message": "a\u{0}b", "paths": ["a.txt"]}), "NUL"),
+            (
+                json!({"message": "x".repeat(MAX_COMMIT_MESSAGE_BYTES + 1), "paths": ["a.txt"]}),
+                "longer than",
+            ),
+            (json!({"message": "m", "paths": []}), "at least one"),
+            (json!({"message": "m", "paths": many}), "at most 200 paths"),
+            (json!({"message": "m", "paths": ["."]}), "workspace root"),
+            (json!({"message": "m", "paths": ["a.txt", ""]}), "workspace root"),
+            (json!({"message": "m"}), "missing field"),
+            (json!({"paths": ["a.txt"]}), "missing field"),
+            (json!({"message": "m", "paths": ["a.txt"], "amend": true}), "unknown field"),
+            (json!({"message": "m", "paths": ["a.txt"], "all": true}), "unknown field"),
+            (json!({"message": "m", "paths": ["a.txt"], "no_verify": true}), "unknown field"),
+        ] {
+            let message = invalid(&GitCommit.execute(arguments, &context).await.unwrap_err());
+            assert!(message.contains(expected), "{message}");
+        }
+        for path in ["../outside.txt", "/etc/passwd"] {
+            let error = GitCommit
+                .execute(json!({"message": "m", "paths": ["a.txt", path]}), &context)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ToolError::OutsideWorkspace(_)), "{error}");
+        }
+        // Nothing was staged or committed by any of the rejected calls.
+        assert_eq!(git(repository.path(), &["status", "--porcelain"]), "M a.txt");
+        assert_eq!(commit_count(repository.path()), 1);
+    }
+
+    #[tokio::test]
+    async fn commit_works_on_an_unborn_branch() {
+        let repository = repository();
+        write(repository.path(), "first.txt", "hello\n");
+        let output = GitCommit
+            .execute(
+                json!({"message": "Initial commit", "paths": ["first.txt"]}),
+                &context(&repository),
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.structured["branch"], "main");
+        assert_eq!(commit_count(repository.path()), 1);
+    }
+
+    #[test]
+    fn every_git_tool_has_a_strict_schema() {
+        let specs =
+            [GitLog.spec(), GitShow.spec(), GitBlame.spec(), GitBranch.spec(), GitCommit.spec()];
+        let names = specs.iter().map(|spec| spec.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, ["git_log", "git_show", "git_blame", "git_branch", "git_commit"]);
+        for spec in specs {
+            assert_eq!(spec.input_schema["type"], "object", "{}", spec.name);
+            assert_eq!(spec.input_schema["additionalProperties"], false, "{}", spec.name);
+        }
     }
 }
