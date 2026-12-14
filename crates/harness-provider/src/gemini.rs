@@ -15,8 +15,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     CompletionRequest, ModelCatalog, ModelProvider, ModelSpec, ProviderError, ProviderErrorKind,
-    ProviderId, ProviderStream, ReasoningControl, StopReason, StreamEvent, TopEffort, http,
+    ProviderId, ProviderStateSink, ProviderStream, ReasoningControl, StopReason, StreamEvent,
+    TopEffort, http, provider_state,
 };
+
+/// Key of this adapter's entry in a message's provider state.
+const STATE_API: &str = "gemini";
+
+/// Documented stand-in for the thought signature of a function call that the
+/// API did not produce, such as one from another provider's turn. Gemini 3 and
+/// 4 reject the first function call of a step without a signature.
+/// <https://aistudio.google.com/docs/thought-signatures?generate-content=true#faqs>
+const SKIP_SIGNATURE_VALIDATION: &str = "skip_thought_signature_validator";
 
 pub(crate) const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const MAX_RETAINED_THOUGHT_SIGNATURES: usize = 1024;
@@ -172,7 +182,13 @@ impl ModelProvider for GeminiProvider {
             };
             return Err(api_error(status, &message, retry_after));
         }
-        Ok(Box::pin(gemini_stream(response, cancellation, Arc::clone(&self.thought_signatures))))
+        let capture = request.provider_state.map(|sink| (sink, request.model));
+        Ok(Box::pin(gemini_stream(
+            response,
+            cancellation,
+            Arc::clone(&self.thought_signatures),
+            capture,
+        )))
     }
 }
 
@@ -188,7 +204,12 @@ fn request_body(
         if message.role == Role::System {
             system.push(message.text());
         } else {
-            contents.push(message_json(message, thought_signatures)?);
+            // Gemini 3 and 4 validate thought signatures on function calls.
+            let signatures_required = matches!(
+                spec.map(|spec| spec.reasoning_control),
+                Some(ReasoningControl::Effort { .. })
+            );
+            contents.push(message_json(message, thought_signatures, signatures_required)?);
         }
     }
     let mut generation_config = json!({ "maxOutputTokens": request.max_output_tokens });
@@ -213,9 +234,66 @@ fn request_body(
     Ok(body)
 }
 
+/// The model turn's parts as Gemini returned them, from the provider state.
+///
+/// Gemini attaches thought signatures to parts and wants every part back in
+/// place: signatures on function calls are validated, parts with a signature
+/// must not be merged with others.
+/// <https://aistudio.google.com/docs/thought-signatures?generate-content=true>
+///
+/// Text parts come from the state; function calls come from the message, in
+/// the recorded positions and with the recorded signatures. `None` when the
+/// message no longer matches the state.
+fn replayed_parts(message: &Message) -> Option<Vec<Value>> {
+    let recorded = provider_state::for_api(message, STATE_API)?.get("parts")?.as_array()?;
+    let mut calls = message.tool_calls.iter();
+    let mut text = String::new();
+    let mut parts = Vec::with_capacity(recorded.len());
+    let mut consistent = true;
+    for part in recorded {
+        if let Some(call) = part.get("functionCall") {
+            match calls.next() {
+                Some(actual)
+                    if call.get("name").and_then(Value::as_str) == Some(actual.name.as_str()) =>
+                {
+                    let mut replayed = json!({
+                        "functionCall": {
+                            "id": actual.id,
+                            "name": actual.name,
+                            "args": actual.arguments,
+                        }
+                    });
+                    if let Some(signature) = part.get("thoughtSignature") {
+                        replayed["thoughtSignature"] = signature.clone();
+                    }
+                    parts.push(replayed);
+                }
+                _ => consistent = false,
+            }
+        } else if let Some(part_text) = part.get("text").and_then(Value::as_str) {
+            if part.get("thought").and_then(Value::as_bool) != Some(true) {
+                text.push_str(part_text);
+            }
+            parts.push(part.clone());
+        } else {
+            consistent = false;
+        }
+    }
+    if !consistent || calls.next().is_some() || text != message.text() {
+        tracing::debug!(
+            message = %message.id,
+            "model message no longer matches its recorded parts; \
+             sending it without their thought signatures"
+        );
+        return None;
+    }
+    Some(parts)
+}
+
 fn message_json(
     message: &Message,
     thought_signatures: &BTreeMap<String, String>,
+    signatures_required: bool,
 ) -> Result<Value, ProviderError> {
     match message.role {
         Role::System => Err(ProviderError::new(
@@ -227,6 +305,9 @@ fn message_json(
             "parts": message.content.iter().map(content_json).collect::<Vec<_>>(),
         })),
         Role::Assistant => {
+            if let Some(parts) = replayed_parts(message) {
+                return Ok(json!({ "role": "model", "parts": parts }));
+            }
             let mut parts = Vec::new();
             let text = message.text();
             if !text.is_empty() {
@@ -259,6 +340,16 @@ fn message_json(
                 }
                 part
             }));
+            // A turn that did not come from this API has no signature to
+            // return. Mark its first function call so the request is not
+            // rejected for the missing one.
+            if signatures_required
+                && let Some(first_call) =
+                    parts.iter_mut().find(|part| part.get("functionCall").is_some())
+                && first_call.get("thoughtSignature").is_none()
+            {
+                first_call["thoughtSignature"] = json!(SKIP_SIGNATURE_VALIDATION);
+            }
             Ok(json!({ "role": "model", "parts": parts }))
         }
         Role::Tool => {
@@ -306,12 +397,112 @@ fn tool_json(tool: &ToolSpec) -> Value {
     })
 }
 
+/// The parts of a streamed model turn, kept for the provider state.
+#[derive(Default)]
+struct RecordedParts {
+    parts: Vec<Value>,
+    has_signature: bool,
+}
+
+impl RecordedParts {
+    fn push(&mut self, part: &Value) {
+        let signature = part
+            .get("thoughtSignature")
+            .and_then(Value::as_str)
+            .filter(|signature| !signature.is_empty());
+        self.has_signature |= signature.is_some();
+        if let Some(call) = part.get("functionCall") {
+            let id = call.get("id").and_then(Value::as_str);
+            let name = call.get("name").and_then(Value::as_str).filter(|name| !name.is_empty());
+            // A fragment that continues an earlier call adds no position of
+            // its own. The rule mirrors `PendingFunctionCall::push_or_merge`:
+            // a known id continues that call, and a fragment without an id
+            // continues the newest call if that call has an id or the
+            // fragment names no function.
+            let recorded_id = |recorded: &Value| {
+                recorded.pointer("/functionCall/id").and_then(Value::as_str).map(str::to_owned)
+            };
+            let is_call = |recorded: &&mut Value| recorded.get("functionCall").is_some();
+            let continued = match id {
+                Some(id) => self
+                    .parts
+                    .iter_mut()
+                    .filter(is_call)
+                    .find(|recorded| recorded_id(recorded).as_deref() == Some(id)),
+                None => self
+                    .parts
+                    .iter_mut()
+                    .rev()
+                    .find(is_call)
+                    .filter(|newest| recorded_id(newest).is_some() || name.is_none()),
+            };
+            match continued {
+                Some(recorded) => {
+                    if let Some(signature) = signature {
+                        recorded["thoughtSignature"] = json!(signature);
+                    }
+                    if recorded["functionCall"].get("name").is_none()
+                        && let Some(name) = name
+                    {
+                        recorded["functionCall"]["name"] = json!(name);
+                    }
+                }
+                None => {
+                    let mut recorded = json!({ "functionCall": {} });
+                    if let Some(id) = id {
+                        recorded["functionCall"]["id"] = json!(id);
+                    }
+                    if let Some(name) = name {
+                        recorded["functionCall"]["name"] = json!(name);
+                    }
+                    if let Some(signature) = signature {
+                        recorded["thoughtSignature"] = json!(signature);
+                    }
+                    self.parts.push(recorded);
+                }
+            }
+        } else if let Some(text) = part.get("text").and_then(Value::as_str) {
+            let thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
+            // Streaming splits one text into many parts. Joining them is
+            // allowed only where neither side carries a signature.
+            if signature.is_none()
+                && let Some(last) = self.parts.last_mut()
+                && last.get("thoughtSignature").is_none()
+                && last.get("thought").and_then(Value::as_bool).unwrap_or(false) == thought
+                && let Some(Value::String(last_text)) = last.get_mut("text")
+            {
+                last_text.push_str(text);
+                return;
+            }
+            if text.is_empty() && signature.is_none() {
+                return;
+            }
+            let mut recorded = json!({ "text": text });
+            if thought {
+                recorded["thought"] = json!(true);
+            }
+            if let Some(signature) = signature {
+                recorded["thoughtSignature"] = json!(signature);
+            }
+            self.parts.push(recorded);
+        }
+    }
+
+    /// The provider state, when a signature makes the parts worth keeping.
+    fn into_state(self, model: &str) -> Option<Value> {
+        self.has_signature
+            .then(|| provider_state::wrap(STATE_API, json!({"model": model, "parts": self.parts})))
+    }
+}
+
 fn gemini_stream(
     response: reqwest::Response,
     cancellation: CancellationToken,
     thought_signatures: ThoughtSignatures,
+    capture: Option<(ProviderStateSink, String)>,
 ) -> impl futures::Stream<Item = Result<StreamEvent, ProviderError>> + Send {
     async_stream::stream! {
+        let mut recorded = RecordedParts::default();
         let mut events = response.bytes_stream().eventsource();
         let mut pending = Vec::<PendingFunctionCall>::new();
         let mut deferred_thought_signature = None;
@@ -357,6 +548,7 @@ fn gemini_stream(
             };
             if let Some(parts) = candidate.pointer("/content/parts").and_then(Value::as_array) {
                 for part in parts {
+                    recorded.push(part);
                     if let Some(text) = part.get("text").and_then(Value::as_str)
                         && !text.is_empty() {
                             if part.get("thought").and_then(Value::as_bool).unwrap_or(false) {
@@ -416,6 +608,11 @@ fn gemini_stream(
         }
         if let Some(usage) = usage {
             yield Ok(StreamEvent::Usage(usage));
+        }
+        if let Some((sink, model)) = capture
+            && let Some(state) = recorded.into_state(&model)
+        {
+            sink.set(state);
         }
         yield Ok(StreamEvent::Done(map_finish_reason(
             finish_reason.as_deref(),
@@ -557,6 +754,192 @@ fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> P
     );
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    fn record(parts: &[Value]) -> Option<Value> {
+        let mut recorded = RecordedParts::default();
+        for part in parts {
+            recorded.push(part);
+        }
+        recorded.into_state("gemini-4-neon")
+    }
+
+    fn call(id: &str, name: &str) -> ToolCall {
+        ToolCall { id: id.into(), name: name.into(), arguments: json!({"path": "a.rs"}) }
+    }
+
+    fn model_parts(message: &Message, signatures_required: bool) -> Value {
+        message_json(message, &BTreeMap::new(), signatures_required).unwrap()["parts"].clone()
+    }
+
+    #[test]
+    fn streamed_parts_are_recorded_with_signatures_in_place() {
+        let state = record(&[
+            json!({"text": "Considering", "thought": true}),
+            json!({"text": " the files.", "thought": true}),
+            json!({"text": "I'll "}),
+            json!({"text": "look."}),
+            json!({"functionCall": {"id": "c1", "name": "read_file", "args": {"path": "a.rs"}}, "thoughtSignature": "sig-a"}),
+            json!({"functionCall": {"id": "c2", "name": "list", "args": {}}}),
+            // An empty text part may carry the turn's signature.
+            json!({"text": "", "thoughtSignature": "sig-end"}),
+            json!({"text": ""}),
+        ])
+        .unwrap();
+        assert_eq!(
+            state,
+            json!({"gemini": {"model": "gemini-4-neon", "parts": [
+                {"text": "Considering the files.", "thought": true},
+                {"text": "I'll look."},
+                {"functionCall": {"id": "c1", "name": "read_file"}, "thoughtSignature": "sig-a"},
+                {"functionCall": {"id": "c2", "name": "list"}},
+                {"text": "", "thoughtSignature": "sig-end"},
+            ]}})
+        );
+    }
+
+    #[test]
+    fn signed_text_is_never_joined_with_its_neighbours() {
+        let state = record(&[
+            json!({"text": "a"}),
+            json!({"text": "b", "thoughtSignature": "sig"}),
+            json!({"text": "c"}),
+        ])
+        .unwrap();
+        assert_eq!(
+            state["gemini"]["parts"],
+            json!([{"text": "a"}, {"text": "b", "thoughtSignature": "sig"}, {"text": "c"}])
+        );
+    }
+
+    #[test]
+    fn call_fragments_share_one_position() {
+        // Same rule as the stream's own call assembly: a known id continues
+        // that call, and a fragment without an id continues the newest call
+        // when that call has an id or the fragment names no function.
+        let state = record(&[
+            json!({"functionCall": {"id": "c1", "name": "read_file"}}),
+            json!({"functionCall": {"id": "c1", "args": {"path": "a.rs"}}, "thoughtSignature": "sig"}),
+            json!({"functionCall": {"args": {"more": 1}}}),
+        ])
+        .unwrap();
+        assert_eq!(
+            state["gemini"]["parts"],
+            json!([{"functionCall": {"id": "c1", "name": "read_file"}, "thoughtSignature": "sig"}])
+        );
+
+        let state = record(&[
+            json!({"functionCall": {"name": "first"}, "thoughtSignature": "sig"}),
+            json!({"functionCall": {"args": {"path": "a.rs"}}}),
+            // The newest call has no id and this fragment has a name: a new call.
+            json!({"functionCall": {"name": "second"}}),
+        ])
+        .unwrap();
+        assert_eq!(
+            state["gemini"]["parts"],
+            json!([
+                {"functionCall": {"name": "first"}, "thoughtSignature": "sig"},
+                {"functionCall": {"name": "second"}},
+            ])
+        );
+    }
+
+    #[test]
+    fn turns_without_a_signature_have_no_state() {
+        assert_eq!(record(&[json!({"text": "hello"})]), None);
+        assert_eq!(record(&[json!({"functionCall": {"name": "list"}})]), None);
+        assert_eq!(record(&[json!({"text": "x", "thoughtSignature": ""})]), None);
+    }
+
+    #[test]
+    fn recorded_parts_are_replayed_with_calls_from_the_message() {
+        let message = Message::assistant("I'll look.")
+            .with_tool_calls(vec![call("c1", "read_file"), call("c2", "list")])
+            .with_provider_state(json!({"gemini": {"parts": [
+                {"text": "Considering.", "thought": true},
+                {"text": "I'll look."},
+                {"functionCall": {"id": "c1", "name": "read_file"}, "thoughtSignature": "sig-a"},
+                {"functionCall": {"id": "c2", "name": "list"}},
+                {"text": "", "thoughtSignature": "sig-end"},
+            ]}}));
+        assert_eq!(
+            model_parts(&message, true),
+            json!([
+                {"text": "Considering.", "thought": true},
+                {"text": "I'll look."},
+                {"functionCall": {"id": "c1", "name": "read_file", "args": {"path": "a.rs"}}, "thoughtSignature": "sig-a"},
+                {"functionCall": {"id": "c2", "name": "list", "args": {"path": "a.rs"}}},
+                {"text": "", "thoughtSignature": "sig-end"},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_mismatched_message_falls_back_and_marks_its_first_call() {
+        let state = json!({"gemini": {"parts": [
+            {"text": "I'll look."},
+            {"functionCall": {"name": "read_file"}, "thoughtSignature": "sig-a"},
+        ]}});
+        let mut edited = Message::assistant("I'll look. [pruned]")
+            .with_tool_calls(vec![call("c1", "read_file"), call("c2", "list")])
+            .with_provider_state(state.clone());
+        // Gemini 3 and 4: the first call gets the documented stand-in.
+        assert_eq!(
+            model_parts(&edited, true),
+            json!([
+                {"text": "I'll look. [pruned]"},
+                {"functionCall": {"id": "c1", "name": "read_file", "args": {"path": "a.rs"}},
+                 "thoughtSignature": SKIP_SIGNATURE_VALIDATION},
+                {"functionCall": {"id": "c2", "name": "list", "args": {"path": "a.rs"}}},
+            ])
+        );
+        // Models that do not validate signatures get none invented.
+        let parts = model_parts(&edited, false);
+        assert!(parts[1].get("thoughtSignature").is_none());
+
+        // Renamed call, missing call, unknown part type: all fall back.
+        edited.content = vec![ContentPart::text("I'll look.")];
+        edited.tool_calls[0].name = "other".into();
+        assert_eq!(model_parts(&edited, false)[1]["functionCall"]["name"], "other");
+        let mut fewer = Message::assistant("I'll look.").with_provider_state(state);
+        assert_eq!(model_parts(&fewer, false), json!([{"text": "I'll look."}]));
+        fewer.set_provider_state(json!({"gemini": {"parts": [{"inlineData": {}}]}}));
+        assert_eq!(model_parts(&fewer, false), json!([{"text": "I'll look."}]));
+    }
+
+    #[test]
+    fn a_turn_from_another_provider_is_marked_only_for_validating_models() {
+        let foreign = Message::assistant("")
+            .with_tool_calls(vec![call("toolu_1", "read_file")])
+            .with_provider_state(json!({"anthropic": {"content": []}}));
+        let request = |model: &str| {
+            let request = CompletionRequest::new(
+                model,
+                vec![
+                    Message::user("go"),
+                    foreign.clone(),
+                    Message::tool("toolu_1".into(), "read_file", "x"),
+                ],
+            );
+            request_body(&request, &BTreeMap::new(), &ModelCatalog::built_in()).unwrap()
+        };
+        assert_eq!(
+            request("gemini-4-neon")["contents"][1]["parts"][0]["thoughtSignature"],
+            SKIP_SIGNATURE_VALIDATION
+        );
+        assert!(
+            request("gemini-2.5-flash")["contents"][1]["parts"][0]
+                .get("thoughtSignature")
+                .is_none()
+        );
+        assert!(
+            request("gemini-unknown")["contents"][1]["parts"][0].get("thoughtSignature").is_none()
+        );
+    }
 }
 
 #[cfg(test)]
