@@ -2,6 +2,55 @@
 
 Places where the binary, the code, and the existing documentation disagree, found while writing this guide. Each entry has a reproduction that runs offline. Nothing here has been fixed; the guide documents the behaviour as it is.
 
+## Summary
+
+Each reproduction below was run against the binary as written. The first two groups affect what the agent can do or what you can recover, so read those before relying on the features concerned.
+
+**Safety boundaries that are weaker than documented**
+
+| Issue | Consequence |
+| --- | --- |
+| [Deny rules skip chained commands](#deny-rules-with-a-subject-pattern-do-not-apply-to-chained-commands) | `--deny 'bash(touch*)'` does not stop `ls && touch x`. |
+| [Path rules match the path as written](#path-rules-match-the-path-as-written) | `--deny 'write_file(secrets/*)'` does not stop `./secrets/a.txt`. |
+| [`apply_patch` has no path to match](#apply_patch-cannot-be-restricted-by-path) | Path deny rules do not cover files changed by a patch. |
+| [Untrusted project loosens `plan` to `ask`](#an-untrusted-project-can-loosen-the-users-mode-from-plan-to-ask) | A repository can undo your read-only default. |
+| [Untrusted project loosens the sandbox](#an-untrusted-project-can-loosen-the-users-sandbox-level) | A repository can turn your `strict` into `workspace`. |
+| [`lsp` and `checkpoints` honoured without trust](#lsp-true-and-checkpoints-false-are-honoured-from-an-untrusted-project) | A repository can start language servers and switch off undo. |
+
+**Data you may expect to get back**
+
+| Issue | Consequence |
+| --- | --- |
+| [`delete_file` and `move_file` are not checkpointed](#delete_file-and-move_file-are-not-checkpointed) | Rollback and `/undo` do not restore them. |
+| [`verify` cannot detect a consistent rewrite](#harness-verify-cannot-detect-a-consistent-rewrite) | "Valid" means consistent, not original. |
+| [The API's session delete only hides](#delete-v1sessionsid-does-not-delete) | The session is still on disk. |
+
+**Features documented or listed that do nothing**
+
+| Issue | Consequence |
+| --- | --- |
+| [Four hook events never fire](#four-hook-events-are-accepted-but-never-fire) | `SessionStart`, `SubagentStop`, `PreCompact`, `Notification` hooks never run. |
+| [Custom slash commands in the terminal UI](#custom-slash-commands-do-not-work-in-the-terminal-ui) | They work in `harness chat` only. |
+| [No mode switch in the terminal UI](#the-terminal-ui-has-no-way-to-change-the-permission-mode) | Also `/model NAME` and `/compact`. |
+| [Typed input is queued, not steered](#the-terminal-ui-queues-typed-input-until-the-run-ends-it-does-not-steer) | The architecture document describes otherwise. |
+| [`serve` ignores `--resume` and `--continue`](#harness-serve-silently-ignores---resume-and---continue) | |
+| [`run_cancelled` and `checkpoint` events](#run_cancelled-and-checkpoint-events-are-documented-but-never-emitted) | Defined and documented, never emitted. |
+
+**Rough edges**
+
+| Issue | Consequence |
+| --- | --- |
+| [Bare `harness` ignores three variables](#a-bare-harness-ignores-harness_provider-harness_model-and-harness_mode) | Use `harness tui`. |
+| [`harness sessions` prints unusable ids](#harness-sessions-prints-ids-that-no-command-accepts) | Use `--json sessions`. |
+| [`mcp list` ignores `trusted_projects`](#harness-mcp-list-ignores-trusted_projects) | Reports `needs trust` for servers that do start. |
+| [MCP tool errors read "I/O failed"](#an-mcp-tools-own-error-is-reported-as-io-failed) | Misleading prefix. |
+| [The "no terminal" note](#the-no-terminal-note-is-printed-even-when-a-settings-file-pre-approves) | Printed even when settings pre-approve. |
+| [The sandbox-unavailable message](#the-sandbox-unavailable-error-names-a-level-and-an-option-that-do-not-exist) | Names a level and an option that do not exist. |
+| [`--json` with `--stream-json`](#--json-and---stream-json-are-documented-as-conflicting-but-both-are-accepted) | Accepted; the stream wins. |
+| [Exit status 2 has two meanings](#exit-status-2-is-shared-by-stopped-at-a-limit-and-command-line-errors) | Check for a report on standard output. |
+
+## Reproducing
+
 The reproductions assume the scratch setup from [getting started](getting-started.md#a-scratch-setup-for-the-examples):
 
 ```sh
