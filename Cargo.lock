@@ -831,6 +831,7 @@ dependencies = [
  "clap",
  "futures",
  "harness-core",
+ "harness-ext",
  "harness-provider",
  "harness-runtime",
  "harness-tools",

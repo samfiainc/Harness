@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use harness_core::{RuntimeConfig, Session};
+use harness_ext::CommandCatalog;
 use harness_provider::ProviderRegistry;
 use harness_runtime::{
     Agent, FileSessionStore, PermissionMode, Permissions, RuleAction, RunOptions, RunReport,
@@ -20,6 +21,7 @@ use crate::{
     approval::TerminalApprovals,
     cli::AgentArgs,
     config,
+    extensions::{self, ShellHooks},
     input::Input,
     provider::{self, ModelSelection},
     render::{Renderer, Style},
@@ -39,6 +41,8 @@ pub struct App {
     pub input: Arc<Input>,
     /// Whether approval prompts can be answered.
     pub interactive: bool,
+    /// Custom slash commands from the user and the project.
+    pub commands: CommandCatalog,
 }
 
 impl App {
@@ -91,8 +95,39 @@ impl App {
         let interactive = approvals.is_some();
         let permissions = permissions(args)?;
 
-        let mut agent = Agent::new(model_provider, store.clone(), standard_registry(), config)
-            .with_permissions(permissions);
+        // Extensions: instructions, skills, custom commands and agents, hooks.
+        let extensions = extensions::load(&workspace, &data_dir).await;
+        if !quiet {
+            for diagnostic in &extensions.diagnostics {
+                eprintln!("{} {diagnostic}", style.yellow("extensions:"));
+            }
+        }
+        let mut registry = standard_registry();
+        extensions::register_skill_tool(&extensions, &mut registry);
+        let subagents = extensions::subagent_types(&extensions.agents, &registry);
+        // Project hooks are commands shipped with the repository, so they run
+        // only for projects the user has explicitly trusted.
+        let trusted_hooks = resolved
+            .project_trusted
+            .then(|| extensions.hooks.project_fingerprint().map(str::to_owned))
+            .flatten();
+        let hook_runner = extensions.hook_runner(trusted_hooks.as_deref());
+        if hook_runner.requires_trust() && !quiet {
+            eprintln!(
+                "{} this project defines hooks in .harness/hooks.json; they are disabled until \
+                 you add the project to `trusted_projects` in {}",
+                style.yellow("note:"),
+                config::user_path(&data_dir).display()
+            );
+        }
+
+        let mut agent = Agent::new(model_provider, store.clone(), registry, config)
+            .with_permissions(permissions)
+            .with_repository_instructions(false)
+            .with_prompt_section("", extensions.system_prompt_sections());
+        if let Some(hooks) = ShellHooks::new(hook_runner) {
+            agent = agent.with_hooks(hooks);
+        }
         if let Some(approvals) = approvals {
             agent = agent.with_approval_handler(Arc::new(approvals));
         }
@@ -100,12 +135,26 @@ impl App {
             agent = agent.with_checkpoint_root(data_dir.join("checkpoints"));
         }
         if !args.no_subagents {
-            agent = agent.with_subagents(builtin_subagents());
+            agent = agent.with_subagents(if subagents.is_empty() {
+                builtin_subagents()
+            } else {
+                subagents
+            });
         }
         if let Some(extra) = &args.append_system_prompt {
             agent = agent.with_prompt_section("Additional instructions", extra.clone());
         }
-        Ok(Self { agent, store, selection, workspace, data_dir, style, input, interactive })
+        Ok(Self {
+            agent,
+            store,
+            selection,
+            workspace,
+            data_dir,
+            style,
+            input,
+            interactive,
+            commands: extensions.commands.clone(),
+        })
     }
 
     /// Open the session selected by `--resume` / `--continue`, or create one.

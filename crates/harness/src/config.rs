@@ -103,6 +103,8 @@ pub struct Resolved {
     pub args: AgentArgs,
     /// Things the user should know, such as ignored project settings.
     pub notes: Vec<String>,
+    /// Whether the user listed this workspace under `trusted_projects`.
+    pub project_trusted: bool,
 }
 
 /// Fill everything `args` leaves unset from the project file, then the user
@@ -164,7 +166,7 @@ pub fn resolve(
         args.ask.extend(layer.permissions.ask);
         args.deny.extend(layer.permissions.deny);
     }
-    Resolved { args, notes }
+    Resolved { args, notes, project_trusted: trusted }
 }
 
 /// Load both files for `workspace` and layer them under `args`.
@@ -222,6 +224,7 @@ mod tests {
         let resolved = resolve(AgentArgs::default(), None, Some(project), Path::new("/work"));
         assert_eq!(resolved.args.mode, None, "an untrusted project cannot enable auto mode");
         assert!(resolved.args.allow.is_empty());
+        assert!(!resolved.project_trusted);
         assert_eq!(resolved.args.ask, ["bash(git push*)"]);
         assert_eq!(resolved.args.deny, ["write_file(*.env)"]);
         assert_eq!(resolved.notes.len(), 3, "{:?}", resolved.notes);
@@ -242,6 +245,7 @@ mod tests {
         let flags = AgentArgs { deny: vec!["bash(rm*)".into()], ..AgentArgs::default() };
         let resolved = resolve(flags, Some(user), Some(project), Path::new("/work"));
         assert_eq!(resolved.args.mode, Some(PermissionMode::AcceptEdits));
+        assert!(resolved.project_trusted);
         assert_eq!(resolved.args.allow, ["bash(cargo test*)", "bash(ls*)"]);
         assert_eq!(resolved.args.deny, ["bash(rm*)", "bash(sudo*)"]);
         assert!(resolved.notes.is_empty());

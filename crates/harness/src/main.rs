@@ -5,6 +5,7 @@ mod approval;
 mod chat;
 mod cli;
 mod config;
+mod extensions;
 mod input;
 mod manage;
 mod provider;
