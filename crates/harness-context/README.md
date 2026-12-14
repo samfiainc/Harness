@@ -43,8 +43,9 @@ image.
 No heuristic matches every tokeniser, so `TokenLedger` learns the ratio
 between what the provider reported and what was estimated: clamped to
 `0.5..=2.5` so one odd report cannot poison it, exponentially smoothed, and
-ignoring requests too small to be meaningful. After a few requests estimates
-track the active model within a few percent. When a provider rejects a request
+ignoring requests too small to be meaningful. After a few requests the
+calibrated estimate converges on what the active model actually reports. When
+a provider rejects a request
 as too large, `ContextManager::record_overflow` raises the ratio so the same
 transcript is no longer believed to fit.
 
@@ -217,9 +218,10 @@ laptop:
 
 ## Limits
 
-* Estimates are heuristic. Before the ledger has seen a usage report they can
-  be 15–20% off for unusual content; the safety reserve and the overflow
-  recovery path exist for that.
+* Estimates are heuristic and were tuned against published tokeniser
+  densities, not measured against each provider's tokeniser. Before the ledger
+  has seen a usage report they can be noticeably off for unusual content; the
+  safety reserve and the overflow recovery path exist for that.
 * The fallback digest records facts, not reasoning. It keeps a run alive; it
   does not replace a model summary.
 * `ContextManager` state (calibration, compacted file history) lives in
