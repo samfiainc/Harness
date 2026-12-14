@@ -144,6 +144,14 @@ pub async fn export(
     Ok(())
 }
 
+pub async fn delete(data_dir: &Path, id: SessionId) -> Result<()> {
+    let store = open_store(data_dir).await?;
+    let session = store.load(id).await?;
+    store.delete(id).await?;
+    println!("deleted {} ({})", id.short(), session.title);
+    Ok(())
+}
+
 pub async fn fork(data_dir: &Path, id: SessionId, as_json: bool) -> Result<()> {
     let store = open_store(data_dir).await?;
     let forked = fork_session(&store, id).await?;

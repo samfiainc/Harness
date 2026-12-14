@@ -758,3 +758,20 @@ fn eval_replays_reference_solutions_resumes_and_compares() {
     let unknown = harness(&["eval", "run", suite, "--reference", "--out", run, "--task", "nope"]);
     assert!(!unknown.status.success());
 }
+
+#[test]
+fn delete_removes_a_session_for_good() {
+    let sandbox = Sandbox::new();
+    let run = sandbox.harness(None, &["--json", "run", "to be deleted", "--provider", "mock"]);
+    let report: Value = serde_json::from_str(&stdout(&run)).unwrap();
+    let id = report["session_id"].as_str().unwrap().to_owned();
+
+    let deleted = sandbox.harness(None, &["delete", &id]);
+    assert!(deleted.status.success(), "{}", stderr(&deleted));
+    assert!(stdout(&deleted).contains("to be deleted"), "{}", stdout(&deleted));
+    let sessions: Value =
+        serde_json::from_str(&stdout(&sandbox.harness(None, &["--json", "sessions"]))).unwrap();
+    assert_eq!(sessions, json!([]));
+    assert!(!sandbox.harness(None, &["show", &id]).status.success());
+    assert!(!sandbox.harness(None, &["delete", &id]).status.success(), "already gone");
+}

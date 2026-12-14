@@ -99,6 +99,7 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Export { session, format, events, output } => {
             manage::export(&data_dir, session, format, events, output.as_deref()).await
         }
+        Command::Delete { session } => manage::delete(&data_dir, session).await,
         Command::Fork { session } => manage::fork(&data_dir, session, cli.json).await,
         Command::Verify { session } => {
             return manage::verify(&data_dir, session, cli.json).await;

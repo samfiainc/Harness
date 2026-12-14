@@ -62,6 +62,8 @@ pub enum Command {
         #[arg(long, short = 'o', value_name = "FILE")]
         output: Option<PathBuf>,
     },
+    /// Permanently delete a saved session.
+    Delete { session: SessionId },
     /// Copy a session so the original and the copy can continue separately.
     Fork { session: SessionId },
     /// Check a session's event log for corruption and internal consistency.
