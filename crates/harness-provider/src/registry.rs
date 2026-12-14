@@ -9,7 +9,7 @@ use crate::{
     AnthropicProvider, FallbackProvider, FallbackTarget, GeminiProvider, ModelCatalog,
     ModelCatalogError, ModelProvider, ModelSpec, OllamaProvider, OpenAiProvider,
     OpenAiResponsesProvider, PromptCaching, ProviderError, ProviderErrorKind, ProviderId,
-    RateLimitTracker, RetryPolicy, RetryingProvider, WireModelId,
+    RateLimitTracker, RetryPolicy, RetryingProvider, ThinkingMismatch, WireModelId,
 };
 
 type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -308,6 +308,7 @@ pub struct ProviderRegistry {
     retry: Option<RetryPolicy>,
     rate_limits: RateLimitTracker,
     prompt_caching: PromptCaching,
+    thinking_mismatch: ThinkingMismatch,
 }
 
 impl ProviderRegistry {
@@ -322,6 +323,7 @@ impl ProviderRegistry {
             retry: Some(RetryPolicy::default()),
             rate_limits: RateLimitTracker::new(),
             prompt_caching: PromptCaching::default(),
+            thinking_mismatch: ThinkingMismatch::default(),
         }
     }
 
@@ -356,6 +358,14 @@ impl ProviderRegistry {
     #[must_use]
     pub fn with_prompt_caching(mut self, caching: PromptCaching) -> Self {
         self.prompt_caching = caching;
+        self
+    }
+
+    /// Sets how Anthropic providers treat replayed thinking blocks whose
+    /// conversation was edited; see [`ThinkingMismatch`].
+    #[must_use]
+    pub fn with_thinking_mismatch(mut self, behavior: ThinkingMismatch) -> Self {
+        self.thinking_mismatch = behavior;
         self
     }
 
@@ -601,7 +611,8 @@ impl ProviderRegistry {
                     .map_err(failed)?
                     .with_prompt_caching(self.prompt_caching)
                     .with_rate_limits(tracker)
-                    .with_catalog(self.catalog.clone()),
+                    .with_catalog(self.catalog.clone())
+                    .with_thinking_mismatch(self.thinking_mismatch),
             ),
             ProviderApi::OpenAiChat => Arc::new(
                 OpenAiProvider::compatible(definition.name.as_str(), key, base_url)

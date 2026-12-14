@@ -28,7 +28,7 @@ mod retrying;
 mod tool_args;
 mod types;
 
-pub use anthropic::{AnthropicProvider, PromptCaching};
+pub use anthropic::{AnthropicProvider, PromptCaching, ThinkingMismatch};
 pub use catalog::{
     CatalogModelId, ModelCapabilities, ModelCatalog, ModelCatalogError, ModelLimits, ModelOption,
     ModelSpec, ProviderId, ReasoningControl, TopEffort, WireModelId,

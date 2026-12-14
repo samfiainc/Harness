@@ -59,6 +59,42 @@ impl PromptCaching {
     }
 }
 
+/// What the API should do with a thinking block that fails the
+/// history-editing ("prefix") check.
+///
+/// Current Claude models sign each thinking block against the conversation
+/// that produced it: the system prompt, the tool set and every earlier
+/// message. Sending a block back after any of those changed (a pruned tool
+/// result, an edited system prompt, client-side compaction that keeps recent
+/// turns) fails the check.
+/// <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ThinkingMismatch {
+    /// Send no preference. Depending on the model and account, a failing
+    /// request is rejected with a 400 or the block is let through.
+    #[default]
+    Unset,
+    /// Always reject the request, so that a transcript edit is noticed.
+    Error,
+    /// Drop the failing block and every thinking block after it, and answer
+    /// the request without that reasoning. Choose this for a harness that
+    /// rewrites history.
+    DropBlock,
+}
+
+impl ThinkingMismatch {
+    const fn wire_name(self) -> Option<&'static str> {
+        match self {
+            Self::Unset => None,
+            Self::Error => Some("error"),
+            Self::DropBlock => Some("drop_block"),
+        }
+    }
+}
+
+/// Beta that allows `thinking.block_binding` in a request.
+const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
 pub struct AnthropicProvider {
     client: Client,
     api_key: SecretString,
@@ -66,6 +102,7 @@ pub struct AnthropicProvider {
     caching: PromptCaching,
     rate_limits: Option<RateLimitTracker>,
     catalog: ModelCatalog,
+    thinking_mismatch: ThinkingMismatch,
 }
 
 impl AnthropicProvider {
@@ -82,7 +119,20 @@ impl AnthropicProvider {
             caching: PromptCaching::default(),
             rate_limits: None,
             catalog: ModelCatalog::built_in(),
+            thinking_mismatch: ThinkingMismatch::default(),
         })
+    }
+
+    /// Chooses what happens to replayed thinking blocks whose conversation
+    /// was edited; the default is [`ThinkingMismatch::Unset`].
+    ///
+    /// Any other value sends the `thinking-binding-controls-2026-08-01` beta
+    /// header with requests to models that think adaptively. Endpoints that
+    /// do not know the beta reject it, so leave this unset for those.
+    #[must_use]
+    pub fn with_thinking_mismatch(mut self, behavior: ThinkingMismatch) -> Self {
+        self.thinking_mismatch = behavior;
+        self
     }
 
     /// Replaces the catalog consulted for each model's thinking mode, sampling
@@ -136,7 +186,7 @@ impl ModelProvider for AnthropicProvider {
         if cancellation.is_cancelled() {
             return Err(ProviderError::cancelled());
         }
-        let prepared = prepare(&request, self.caching, &self.catalog)?;
+        let prepared = prepare(&request, self.caching, &self.catalog, self.thinking_mismatch)?;
         let mut builder = self
             .client
             .post(self.endpoint())
@@ -247,13 +297,15 @@ fn request_body(
     request: &CompletionRequest,
     caching: PromptCaching,
 ) -> Result<Value, ProviderError> {
-    prepare(request, caching, &ModelCatalog::built_in()).map(|prepared| prepared.body)
+    prepare(request, caching, &ModelCatalog::built_in(), ThinkingMismatch::Unset)
+        .map(|prepared| prepared.body)
 }
 
 fn prepare(
     request: &CompletionRequest,
     caching: PromptCaching,
     catalog: &ModelCatalog,
+    mismatch: ThinkingMismatch,
 ) -> Result<Prepared, ProviderError> {
     let spec = catalog.find_for_provider(ProviderId::Anthropic, &request.model);
     let thinking = thinking_for(request, spec);
@@ -328,6 +380,28 @@ fn prepare(
             if !tools.is_empty() {
                 betas.push(INTERLEAVED_THINKING_BETA);
             }
+        }
+    }
+    if let Some(behavior) = mismatch.wire_name() {
+        // `block_binding` lives in the `thinking` object and is accepted only
+        // with adaptive thinking. Where the request does not ask for
+        // reasoning, the object may be added only if the model thinks
+        // adaptively by default, or it would switch thinking on.
+        let adaptive_by_default = matches!(
+            spec.map(|spec| spec.reasoning_control),
+            Some(ReasoningControl::Effort { on_by_default: true, .. })
+        );
+        let adaptive = match thinking {
+            Thinking::Adaptive { .. } => true,
+            Thinking::Unchanged => adaptive_by_default,
+            Thinking::Manual { .. } => false,
+        };
+        if adaptive {
+            if body.get("thinking").is_none() {
+                body["thinking"] = json!({"type": "adaptive"});
+            }
+            body["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": behavior});
+            betas.push(THINKING_BINDING_BETA);
         }
     }
     if let Some(temperature) = request.temperature {
@@ -1340,7 +1414,13 @@ mod reasoning_tests {
     }
 
     fn prepared(request: &CompletionRequest) -> Prepared {
-        prepare(request, PromptCaching::Disabled, &ModelCatalog::built_in()).unwrap()
+        prepare(
+            request,
+            PromptCaching::Disabled,
+            &ModelCatalog::built_in(),
+            ThinkingMismatch::Unset,
+        )
+        .unwrap()
     }
 
     fn tool() -> ToolSpec {
@@ -1500,10 +1580,58 @@ mod reasoning_tests {
         );
         let catalog = ModelCatalog::built_in().with_models([plain]);
         let request = request("claude-plain", ReasoningEffort::High);
-        let prepared = prepare(&request, PromptCaching::Disabled, &catalog).unwrap();
+        let prepared =
+            prepare(&request, PromptCaching::Disabled, &catalog, ThinkingMismatch::Unset).unwrap();
         assert!(prepared.body.get("thinking").is_none());
         assert!(prepared.body.get("output_config").is_none());
         assert!(prepared.betas.is_empty());
+    }
+
+    #[test]
+    fn mismatch_behavior_is_sent_only_where_thinking_is_adaptive() {
+        let prepared = |model: &str, effort: Option<ReasoningEffort>, mismatch| {
+            let mut request = CompletionRequest::new(model, vec![Message::user("hi")]);
+            request.reasoning = effort.map(Into::into);
+            prepare(&request, PromptCaching::Disabled, &ModelCatalog::built_in(), mismatch).unwrap()
+        };
+        let drop = ThinkingMismatch::DropBlock;
+
+        // Requested reasoning: the binding joins the adaptive thinking object.
+        let asked = prepared("claude-opus-5-5", Some(ReasoningEffort::Low), drop);
+        assert_eq!(
+            asked.body["thinking"],
+            json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            })
+        );
+        assert_eq!(asked.betas, vec![THINKING_BINDING_BETA]);
+
+        // No reasoning requested, model thinks by default: adaptive is what
+        // omitting the field means, so stating it changes nothing else.
+        let default_on = prepared("claude-fable-5-2", None, ThinkingMismatch::Error);
+        assert_eq!(
+            default_on.body["thinking"],
+            json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}})
+        );
+        assert!(default_on.body.get("output_config").is_none());
+        assert_eq!(default_on.betas, vec![THINKING_BINDING_BETA]);
+
+        // Thinking is off by default: adding the object would switch it on.
+        for model in ["claude-opus-4-8", "claude-sonnet-4-6", "claude-next-unknown"] {
+            let off = prepared(model, None, drop);
+            assert!(off.body.get("thinking").is_none(), "{model}");
+            assert!(off.betas.is_empty(), "{model}");
+        }
+        // Manual thinking does not take the object.
+        let manual = prepared("claude-haiku-4-5", Some(ReasoningEffort::Low), drop);
+        assert_eq!(manual.body["thinking"], json!({"type": "enabled", "budget_tokens": 2_048}));
+        assert!(manual.betas.is_empty());
+        // Unset sends nothing.
+        let unset = prepared("claude-opus-5-5", None, ThinkingMismatch::Unset);
+        assert!(unset.body.get("thinking").is_none());
+        assert!(unset.betas.is_empty());
     }
 
     #[tokio::test]
