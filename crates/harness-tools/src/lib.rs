@@ -14,6 +14,7 @@ mod file_index;
 mod file_ops;
 mod fs;
 mod git;
+mod git_tools;
 mod html_text;
 mod instructions;
 mod list_files;
@@ -54,6 +55,7 @@ pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
 pub use file_ops::{DeleteFile, MoveFile};
 pub use git::{GitDiff, GitStatus};
+pub use git_tools::{GitLog, GitShow};
 pub use html_text::{HtmlText, html_to_text, html_to_text_with};
 pub use instructions::{
     InstructionFile, MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_FILES,
@@ -108,6 +110,8 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(RepositoryMap).expect("repository_map registration");
     registry.register(GitStatus).expect("git_status registration");
     registry.register(GitDiff).expect("git_diff registration");
+    registry.register(GitLog).expect("git_log registration");
+    registry.register(GitShow).expect("git_show registration");
     registry.register(WebFetch::new()).expect("web_fetch registration");
     for tool in session_tools(SessionToolState::default()) {
         registry.register_shared(tool).expect("session tool registration");
