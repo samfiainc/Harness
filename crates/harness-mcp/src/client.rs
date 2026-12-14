@@ -19,9 +19,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CallToolResult, GetPromptResult, InitializeResult, LoggingLevel, McpConfig, McpError,
-    McpServerConfig, McpTool, McpTransportConfig, NamespacedTool, ProgressUpdate, Prompt,
-    ReadResourceResult, Resource, ResourceTemplate, ServerNotification,
+    CallToolResult, EnvLookup, GetPromptResult, InitializeResult, LoggingLevel, McpConfig,
+    McpError, McpServerConfig, McpTool, McpTransportConfig, NamespacedTool, ProcessEnv,
+    ProgressUpdate, Prompt, ReadResourceResult, Resource, ResourceTemplate, ServerNotification,
     config::SUPPORTED_PROTOCOL_VERSIONS,
     namespaced_tool_specs,
     protocol::RpcErrorObject,
@@ -32,6 +32,71 @@ use crate::{
         stdio::{self, StdioLimits},
     },
 };
+
+/// The variables a configured stdio server inherits from Harness's own environment.
+///
+/// Harness's environment usually holds model-provider API keys and other credentials, and an MCP
+/// server is third-party code, so servers started from configuration get only what a program
+/// needs to run at all: identity, paths, locale, temporary directories, proxy and certificate
+/// settings. Anything else a server needs must be passed explicitly through its `env` block,
+/// where `${VAR}` copies a value from Harness's environment.
+pub const INHERITED_ENV_VARS: &[&str] = &[
+    // POSIX basics
+    "HOME",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "TERM",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    // Windows basics
+    "APPDATA",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+    // Network reachability, without which package runners such as npx cannot work
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+];
+
+/// The subset of `env` a configured stdio server inherits; see [`INHERITED_ENV_VARS`].
+#[must_use]
+pub fn inherited_environment(env: &dyn EnvLookup) -> Vec<(String, String)> {
+    INHERITED_ENV_VARS
+        .iter()
+        .filter_map(|name| env.var(name).map(|value| ((*name).to_owned(), value)))
+        .collect()
+}
 
 /// How much captured stderr is attached to a startup failure.
 const STARTUP_STDERR_BYTES: usize = 2 * 1024;
@@ -378,6 +443,10 @@ impl McpClient {
     /// Connect to a configured server using whichever transport it declares. The server's
     /// `timeout_ms` becomes the connection's request timeout.
     ///
+    /// A stdio server does not inherit Harness's whole environment: it receives the variables
+    /// in [`INHERITED_ENV_VARS`] plus its configured `env`. Use [`spawn`](Self::spawn) with your
+    /// own [`Command`] for full control.
+    ///
     /// This does not check [`McpServerConfig::requires_trust`]; callers decide that first.
     pub async fn connect_server(
         server: &McpServerConfig,
@@ -387,7 +456,7 @@ impl McpClient {
         match &server.transport {
             McpTransportConfig::Stdio { command, args, env, cwd } => {
                 let mut process = Command::new(command);
-                process.args(args).envs(env);
+                process.args(args).env_clear().envs(inherited_environment(&ProcessEnv)).envs(env);
                 if let Some(cwd) = cwd {
                     process.current_dir(cwd);
                 }
@@ -856,5 +925,32 @@ fn handle_server_request(shared: &Shared, id: &Value, method: &str) {
     // instead of stalling the routing of responses to our own requests.
     if let Err(error) = shared.outbound.try_send(frame) {
         tracing::debug!(%error, method, "dropping response to MCP server request");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn only_allow_listed_variables_are_inherited() {
+        let secret = ["provider", "api", "key"].join("-");
+        let env = BTreeMap::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("HOME".to_owned(), "/home/dev".to_owned()),
+            ("HTTPS_PROXY".to_owned(), "http://proxy:3128".to_owned()),
+            ("ANTHROPIC_API_KEY".to_owned(), secret.clone()),
+            ("GITHUB_TOKEN".to_owned(), secret.clone()),
+            ("AWS_SECRET_ACCESS_KEY".to_owned(), secret.clone()),
+        ]);
+        let inherited: BTreeMap<String, String> = inherited_environment(&env).into_iter().collect();
+        assert_eq!(
+            inherited.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["HOME", "HTTPS_PROXY", "PATH"]
+        );
+        assert!(!inherited.values().any(|value| value == &secret));
+        assert!(inherited_environment(&BTreeMap::<String, String>::new()).is_empty());
     }
 }

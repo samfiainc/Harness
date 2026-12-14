@@ -199,7 +199,7 @@ while IFS= read -r line; do
       echo "fatal: crashing on request" >&2
       exit 3 ;;
     *'"method":"tools/call"'*)
-      reply "$id" "{\"content\":[{\"type\":\"text\",\"text\":\"greeting=$GREETING cwd=$(pwd)\"}]}" ;;
+      reply "$id" "{\"content\":[{\"type\":\"text\",\"text\":\"manifest=${CARGO_MANIFEST_DIR:-unset} greeting=$GREETING cwd=$(pwd)\"}]}" ;;
     *'"method":"ping"'*)
       reply "$id" '{}' ;;
   esac

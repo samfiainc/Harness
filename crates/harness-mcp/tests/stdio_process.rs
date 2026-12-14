@@ -61,6 +61,9 @@ async fn spawned_server_is_initialized_called_and_shut_down_cleanly() {
     assert_eq!(tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), ["echo", "crash"]);
     client.ping(token()).await.unwrap();
     assert!(client.stderr().unwrap().contains("sh-server starting"));
+    // A caller-built Command keeps the environment the caller gave it (here: inherited).
+    let echoed = client.call_tool("echo", json!({}), token()).await.unwrap().text();
+    assert!(!echoed.contains("manifest=unset"), "{echoed}");
 
     let pid = pid(scratch.path()).await;
     assert!(is_running(&pid).await);
@@ -200,6 +203,10 @@ async fn configured_servers_receive_their_arguments_environment_and_working_dire
     let result = client.call_tool("echo", json!({}), token()).await.unwrap();
     let text = result.text();
     assert!(text.contains("greeting=hello-world"), "{text}");
+    // Cargo sets CARGO_MANIFEST_DIR for this test process; a configured server must not see it,
+    // because Harness's environment is not passed on wholesale.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    assert!(text.contains("manifest=unset "), "{text}");
     let reported: PathBuf = text.split("cwd=").nth(1).unwrap().into();
     assert_eq!(reported.canonicalize().unwrap(), work.canonicalize().unwrap());
     client.shutdown().await;

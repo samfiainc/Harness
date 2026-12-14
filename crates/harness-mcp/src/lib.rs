@@ -21,7 +21,7 @@ mod transport;
 mod trust;
 
 pub use adapter::McpToolAdapter;
-pub use client::{McpClient, RequestOptions};
+pub use client::{INHERITED_ENV_VARS, McpClient, RequestOptions, inherited_environment};
 pub use config::{McpConfig, PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 pub use config_file::{
     ConfigIssue, ConfigScope, ConfigSource, DEFAULT_REQUEST_TIMEOUT, DEFAULT_STARTUP_TIMEOUT,
