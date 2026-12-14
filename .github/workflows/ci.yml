@@ -61,3 +61,18 @@ jobs:
           shared-key: release
       - name: Build release CLI
         run: cargo build --release --locked -p harness
+
+  dependencies:
+    name: Check dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --locked
+          command-arguments: advisories bans licenses sources
