@@ -5,6 +5,8 @@
 //! it to [`Agent::with_hooks`](crate::Agent::with_hooks). Every method has a
 //! default that does nothing, so implementations override only what they use.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use harness_core::{SessionId, ToolCall, ToolResult};
 use serde_json::Value;
@@ -92,5 +94,216 @@ pub trait RunHooks: Send + Sync + 'static {
         _cancellation: &CancellationToken,
     ) -> Option<String> {
         None
+    }
+}
+
+/// Several hook sets acting as one, consulted in the order they were added.
+pub(crate) struct ChainedHooks(pub Vec<Arc<dyn RunHooks>>);
+
+/// How strongly a gate constrains a call; the strongest opinion wins.
+fn strength(gate: &ToolGate) -> u8 {
+    match gate {
+        ToolGate::Proceed => 0,
+        ToolGate::Approve => 1,
+        ToolGate::Rewrite(_) => 2,
+        ToolGate::Ask(_) => 3,
+        ToolGate::Block(_) => 4,
+    }
+}
+
+#[async_trait]
+impl RunHooks for ChainedHooks {
+    fn observes_tool(&self, tool: &str) -> bool {
+        self.0.iter().any(|hooks| hooks.observes_tool(tool))
+    }
+
+    async fn before_tool(
+        &self,
+        session: SessionId,
+        call: &ToolCall,
+        cancellation: &CancellationToken,
+    ) -> ToolGate {
+        let mut decision = ToolGate::Proceed;
+        for hooks in self.0.iter().filter(|hooks| hooks.observes_tool(&call.name)) {
+            let gate = hooks.before_tool(session, call, cancellation).await;
+            if matches!(gate, ToolGate::Block(_)) {
+                return gate;
+            }
+            // Earlier hook sets win ties, so the order of registration is the
+            // order of precedence.
+            if strength(&gate) > strength(&decision) {
+                decision = gate;
+            }
+        }
+        decision
+    }
+
+    async fn after_tool(
+        &self,
+        session: SessionId,
+        call: &ToolCall,
+        result: &ToolResult,
+        cancellation: &CancellationToken,
+    ) -> Option<String> {
+        let mut notes = Vec::new();
+        for hooks in self.0.iter().filter(|hooks| hooks.observes_tool(&call.name)) {
+            if let Some(note) = hooks.after_tool(session, call, result, cancellation).await {
+                if !note.trim().is_empty() {
+                    notes.push(note.trim_end().to_owned());
+                }
+            }
+        }
+        (!notes.is_empty()).then(|| notes.join("\n\n"))
+    }
+
+    async fn on_prompt(
+        &self,
+        session: SessionId,
+        prompt: &str,
+        cancellation: &CancellationToken,
+    ) -> PromptGate {
+        let mut context = Vec::new();
+        for hooks in &self.0 {
+            match hooks.on_prompt(session, prompt, cancellation).await {
+                PromptGate::Proceed => {}
+                PromptGate::AddContext(text) => context.push(text),
+                blocked @ PromptGate::Block(_) => return blocked,
+            }
+        }
+        if context.is_empty() {
+            PromptGate::Proceed
+        } else {
+            PromptGate::AddContext(context.join("\n\n"))
+        }
+    }
+
+    async fn on_stop(
+        &self,
+        session: SessionId,
+        continuing: bool,
+        cancellation: &CancellationToken,
+    ) -> Option<String> {
+        for hooks in &self.0 {
+            if let Some(feedback) = hooks.on_stop(session, continuing, cancellation).await {
+                return Some(feedback);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    struct Fixed {
+        tool: &'static str,
+        gate: ToolGate,
+        note: Option<&'static str>,
+        prompt: PromptGate,
+        stop: Option<&'static str>,
+    }
+
+    impl Fixed {
+        fn gate(tool: &'static str, gate: ToolGate) -> Arc<dyn RunHooks> {
+            Arc::new(Self { tool, gate, note: None, prompt: PromptGate::Proceed, stop: None })
+        }
+    }
+
+    #[async_trait]
+    impl RunHooks for Fixed {
+        fn observes_tool(&self, tool: &str) -> bool {
+            tool == self.tool
+        }
+
+        async fn before_tool(&self, _: SessionId, _: &ToolCall, _: &CancellationToken) -> ToolGate {
+            self.gate.clone()
+        }
+
+        async fn after_tool(
+            &self,
+            _: SessionId,
+            _: &ToolCall,
+            _: &ToolResult,
+            _: &CancellationToken,
+        ) -> Option<String> {
+            self.note.map(str::to_owned)
+        }
+
+        async fn on_prompt(&self, _: SessionId, _: &str, _: &CancellationToken) -> PromptGate {
+            self.prompt.clone()
+        }
+
+        async fn on_stop(&self, _: SessionId, _: bool, _: &CancellationToken) -> Option<String> {
+            self.stop.map(str::to_owned)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_strongest_gate_wins_and_unobserving_hooks_are_skipped() {
+        let session = SessionId::new();
+        let cancellation = CancellationToken::new();
+        let call = ToolCall::new("edit", json!({}));
+        let chain = ChainedHooks(vec![
+            Fixed::gate("edit", ToolGate::Approve),
+            Fixed::gate("other", ToolGate::Block("never consulted".into())),
+            Fixed::gate("edit", ToolGate::Ask("check this".into())),
+            Fixed::gate("edit", ToolGate::Approve),
+        ]);
+        assert!(chain.observes_tool("edit"));
+        assert!(chain.observes_tool("other"));
+        assert!(!chain.observes_tool("read"));
+        assert_eq!(
+            chain.before_tool(session, &call, &cancellation).await,
+            ToolGate::Ask("check this".into())
+        );
+
+        let blocked = ChainedHooks(vec![
+            Fixed::gate("edit", ToolGate::Approve),
+            Fixed::gate("edit", ToolGate::Block("no".into())),
+        ]);
+        assert_eq!(
+            blocked.before_tool(session, &call, &cancellation).await,
+            ToolGate::Block("no".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn notes_and_prompt_context_accumulate_and_the_first_stop_feedback_wins() {
+        let session = SessionId::new();
+        let cancellation = CancellationToken::new();
+        let call = ToolCall::new("edit", json!({}));
+        let result = ToolResult::success(call.id.clone(), "ok");
+        let hook = |note, prompt, stop| -> Arc<dyn RunHooks> {
+            Arc::new(Fixed { tool: "edit", gate: ToolGate::Proceed, note, prompt, stop })
+        };
+        let chain = ChainedHooks(vec![
+            hook(Some("lint: clean\n"), PromptGate::AddContext("a".into()), None),
+            hook(None, PromptGate::Proceed, Some("tests fail")),
+            hook(Some("types: 1 error"), PromptGate::AddContext("b".into()), Some("ignored")),
+        ]);
+        assert_eq!(
+            chain.after_tool(session, &call, &result, &cancellation).await.as_deref(),
+            Some("lint: clean\n\ntypes: 1 error")
+        );
+        assert_eq!(
+            chain.on_prompt(session, "hi", &cancellation).await,
+            PromptGate::AddContext("a\n\nb".into())
+        );
+        assert_eq!(
+            chain.on_stop(session, false, &cancellation).await.as_deref(),
+            Some("tests fail")
+        );
+
+        let blocking = ChainedHooks(vec![
+            hook(None, PromptGate::AddContext("a".into()), None),
+            hook(None, PromptGate::Block("stop".into()), None),
+        ]);
+        assert_eq!(
+            blocking.on_prompt(session, "hi", &cancellation).await,
+            PromptGate::Block("stop".into())
+        );
     }
 }

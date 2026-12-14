@@ -25,6 +25,7 @@ use crate::{
     PermissionOutcome, Permissions, PromptContext, PromptGate, RunHooks, RuntimeError,
     SessionStore, Steering, ToolGate, build_system_prompt, call_subject,
     context::{Maintenance, ModelView},
+    hooks::ChainedHooks,
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -123,10 +124,14 @@ impl Agent {
         self
     }
 
-    /// Run `hooks` at the lifecycle points of every run.
+    /// Run `hooks` at the lifecycle points of every run. Calling this more
+    /// than once adds hook sets; earlier ones take precedence on ties.
     #[must_use]
     pub fn with_hooks(mut self, hooks: Arc<dyn RunHooks>) -> Self {
-        self.hooks = Some(hooks);
+        self.hooks = Some(match self.hooks.take() {
+            Some(existing) => Arc::new(ChainedHooks(vec![existing, hooks])),
+            None => hooks,
+        });
         self
     }
 
