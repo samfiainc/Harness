@@ -820,7 +820,7 @@ h fork "$SID"
 check "fork" "continue it with: harness chat --resume ses_"
 h verify "$SID"
 check "verify: valid" "result    valid"
-check "verify: event count" "events    21"
+check "verify: event count" "events    24"
 check_status "verify: exits 0" 0
 h --json verify "$SID"
 check "verify: json" '"valid": true'
@@ -945,9 +945,9 @@ OUT=$last
 check "stream: ends with a result line" '"type":"result"'
 check "stream: the result carries the report" '"finish_reason":"completed","response":"It says hello."'
 OUT=$lines
-check "stream: fifteen lines for this run" "15"
+check "stream: sixteen lines for this run" "16"
 OUT=$all
-for kind in text_delta message tool_call_started tool_call_finished run_finished; do
+for kind in checkpoint text_delta message tool_call_started tool_call_finished run_finished; do
     check "stream: has $kind" "\"kind\":{\"type\":\"$kind\""
 done
 check "stream: a refused call is an error result" '"is_error":true'

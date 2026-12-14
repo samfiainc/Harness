@@ -275,9 +275,19 @@ The first event of every session's log. It is in `events.jsonl` and exports, but
 {"id":"05f423ed-…","session_id":"b9b6c85a-…","sequence":1,"timestamp":"2026-12-14T05:15:03.638861Z","kind":{"type":"session_created","data":{"title":"New session","workspace":"/tmp/demo/ws","model":"mock"}}}
 ```
 
-#### `run_cancelled` and `checkpoint`
+#### `checkpoint`
 
-Both are defined in the event schema (`run_cancelled` with no data; `checkpoint` with `{"label": …}`) and listed by the server's documentation. Nothing in the `harness` binary emits either one: a cancelled run ends with `run_finished` and `"reason":"cancelled"`. A consumer should tolerate them and need not expect them.
+Follows `run_started` when the run records file changes for rollback (that is, unless `--no-checkpoint`). The label names the checkpoint id, which equals the run id:
+
+```json
+{"kind":{"type":"checkpoint","data":{"label":"rollback point 9fbcce3e-…: `harness rollback 9fbcce3e-…` undoes this run's file changes"}}}
+```
+
+Sub-agents record into their parent's checkpoint and do not emit their own.
+
+#### `run_cancelled`
+
+Reserved and never emitted: a cancelled run ends with `run_finished` and `"reason":"cancelled"`. Logs written by early versions may contain it, and `verify` accepts it as a run's terminal event.
 
 ### Reading the stream
 

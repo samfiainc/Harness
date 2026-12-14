@@ -250,7 +250,7 @@ harness verify 8cf0cf9d
 
 ```text
 session   ses_8cf0cf9d61a84fc6bb9a7d13cb9372e6
-events    21
+events    24
 hash      3e2ae378a8b5d376b25efe9baec3ecc4303bae6836a5d38ad69f965e85d4bb89
 result    valid
 ```
