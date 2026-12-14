@@ -26,14 +26,7 @@ Each reproduction below was run against the binary as written. The first two gro
 | [Four hook events never fire](#four-hook-events-are-accepted-but-never-fire) | `SessionStart`, `SubagentStop`, `PreCompact`, `Notification` hooks never run. |
 | [`/model NAME` and `/compact` in the terminal UI](#the-terminal-ui-cannot-switch-model-or-compact-on-demand) | They answer "not available". |
 | [Typed input is queued, not steered](#the-terminal-ui-queues-typed-input-until-the-run-ends-it-does-not-steer) | The architecture document describes otherwise. |
-| [`serve` ignores `--resume` and `--continue`](#harness-serve-silently-ignores---resume-and---continue) | |
 | [`run_cancelled` and `checkpoint` events](#run_cancelled-and-checkpoint-events-are-documented-but-never-emitted) | Defined and documented, never emitted. |
-
-**Rough edges**
-
-| Issue | Consequence |
-| --- | --- |
-| [Exit status 2 has two meanings](#exit-status-2-is-shared-by-stopped-at-a-limit-and-command-line-errors) | Check for a report on standard output. |
 
 ## Reproducing
 
@@ -147,20 +140,6 @@ harness verify "$ID" | tail -2      # a different hash, and still `result    val
 This is a limit of the design rather than a defect in the check, but the wording oversells it. To detect such a change, record `transcript_hash` somewhere else when the session ends; see [sessions](sessions.md#tamper-detection-demonstrated).
 
 Related: a session whose process was killed mid-run stays `INVALID` after it has been resumed and repaired. Before the resume `verify` reports `MissingTerminal` and `MissingToolResult`; afterwards it reports `MissingToolResult` and `ToolResultWithoutCall`, because recovery writes a result for the interrupted call without a matching start event.
-
-## `harness serve` silently ignores `--resume` and `--continue`
-
-`harness serve --help` lists `-r/--resume` and `-c/--continue` because the agent options are shared by every command. `serve` never opens a session itself, so the flags have no effect and no warning is printed.
-
-## Exit status 2 is shared by "stopped at a limit" and command-line errors
-
-The README gives `2` as the status "when it stopped at a limit". Argument errors reported by the option parser also exit `2` (`harness run` with no prompt, an unknown flag, an invalid `--mode`). A script that treats `2` as "resume later" will misread a typo.
-
-```sh
-harness run --bogus; echo $?        # 2
-```
-
-Workaround: with `--json`, a limit leaves a report on standard output and a usage error leaves it empty. See [automation](automation.md#exit-status).
 
 ## `run_cancelled` and `checkpoint` events are documented but never emitted
 
