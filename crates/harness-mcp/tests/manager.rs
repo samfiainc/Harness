@@ -1,5 +1,8 @@
 //! `McpManager`: many servers, independent lifecycles, one tool set.
 
+// The stdio-server cases need `sh` and are Unix-only; their helpers are unused elsewhere.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 mod common;
 
 use std::{
