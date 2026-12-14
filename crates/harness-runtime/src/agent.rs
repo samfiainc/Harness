@@ -404,6 +404,9 @@ impl Agent {
         let prompt = prompt.into();
         let workspace = Workspace::new(&session.workspace)
             .map_err(|error| RuntimeError::Workspace(error.to_string()))?;
+        // Only a checkpoint this run created is announced; a shared one
+        // belongs to (and was announced by) the parent run.
+        let owns_checkpoint = shared_checkpoint.is_none() && self.checkpoint_root.is_some();
         let checkpoint = match (shared_checkpoint, &self.checkpoint_root) {
             (Some(shared), _) => Some(shared),
             (None, Some(root)) => Some(
@@ -419,6 +422,14 @@ impl Agent {
             EventKind::RunStarted { model: self.config.model.clone() },
         )
         .await?;
+        if owns_checkpoint {
+            self.emit(
+                session,
+                Some(run_id),
+                EventKind::Checkpoint { label: checkpoint_label(run_id) },
+            )
+            .await?;
+        }
         // A run that died between a tool call and its result leaves a
         // transcript no provider accepts; close the gap before continuing.
         let dangling = dangling_tool_calls(&session.messages);
@@ -1316,3 +1327,10 @@ fn tool_result_message(call: &ToolCall, result: &ToolResult) -> Message {
     });
     message
 }
+
+/// The label of the checkpoint event a run emits when it starts: the id to
+/// give `harness rollback` (equal to the run id) to undo the run's file edits.
+fn checkpoint_label(run_id: RunId) -> String {
+    format!("rollback point {run_id}: `harness rollback {run_id}` undoes this run's file changes")
+}
+
