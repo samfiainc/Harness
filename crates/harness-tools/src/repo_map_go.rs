@@ -2,6 +2,8 @@
 
 use tree_sitter::{Node, Parser};
 
+const MAX_SOURCE_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SYMBOL_NAME_CHARS: usize = 240;
 const MAX_TREE_DEPTH: usize = 128;
 
 /// A named Go definition, using `::` to separate lexical scopes.
@@ -18,8 +20,12 @@ pub struct Symbol {
 /// Extract function, method, type, interface, and constant definitions from Go source.
 ///
 /// Parsing and traversal are best-effort: invalid UTF-8 names, unsupported receivers, and
-/// parser initialization failures are skipped rather than reported as errors.
+/// parser initialization failures are skipped rather than reported as errors. Sources larger
+/// than 2 MiB are rejected before parsing.
 pub fn extract_symbols(source: &[u8]) -> Vec<Symbol> {
+    if source.len() > MAX_SOURCE_FILE_BYTES {
+        return Vec::new();
+    }
     let mut parser = Parser::new();
     if parser.set_language(&tree_sitter_go::LANGUAGE.into()).is_err() {
         return Vec::new();
@@ -114,7 +120,8 @@ fn receiver_type_name(node: Node<'_>, source: &[u8]) -> Option<String> {
 
 fn declaration_name<'a>(node: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
     let name = node.utf8_text(source).ok()?.trim();
-    (!name.is_empty() && name != "_").then_some(name)
+    (!name.is_empty() && name != "_" && name.chars().count() <= MAX_SYMBOL_NAME_CHARS)
+        .then_some(name)
 }
 
 fn qualify(scope: &str, name: &str) -> String {
@@ -122,7 +129,9 @@ fn qualify(scope: &str, name: &str) -> String {
 }
 
 fn push_symbol(symbols: &mut Vec<Symbol>, node: Node<'_>, kind: &'static str, name: String) {
-    symbols.push(Symbol { line: node.start_position().row + 1, kind, name });
+    if name.chars().count() <= MAX_SYMBOL_NAME_CHARS {
+        symbols.push(Symbol { line: node.start_position().row + 1, kind, name });
+    }
 }
 
 #[cfg(test)]
@@ -206,5 +215,41 @@ mod tests {
         assert_symbol(&symbols, "type", "Build::Result");
         let build = symbols.iter().find(|symbol| symbol.name == "Build").unwrap();
         assert_eq!(build.line, 4);
+    }
+
+    #[test]
+    fn rejects_sources_over_the_size_limit_before_parsing() {
+        let mut source = b"package sample\nfunc IncludedWithoutTheLimit() {}\n".to_vec();
+        source.resize(MAX_SOURCE_FILE_BYTES + 1, b' ');
+
+        assert!(extract_symbols(&source).is_empty());
+    }
+
+    #[test]
+    fn stops_traversal_at_the_depth_limit() {
+        let mut source = String::from("package sample\nfunc Outer() {\nconst Kept = 1\n");
+        for _ in 0..MAX_TREE_DEPTH {
+            source.push_str("if true {\n");
+        }
+        source.push_str("const TooDeep = 2\n");
+        for _ in 0..MAX_TREE_DEPTH {
+            source.push_str("}\n");
+        }
+        source.push_str("}\n");
+
+        let symbols = extract_symbols(source.as_bytes());
+        assert_symbol(&symbols, "function", "Outer");
+        assert_symbol(&symbols, "constant", "Outer::Kept");
+        assert!(!symbols.iter().any(|symbol| symbol.name.ends_with("TooDeep")));
+    }
+
+    #[test]
+    fn skips_names_over_the_character_limit() {
+        let long_name = "é".repeat(MAX_SYMBOL_NAME_CHARS + 1);
+        let source = format!("package sample\nfunc {long_name}() {{}}\nconst Kept = 1\n");
+
+        let symbols = extract_symbols(source.as_bytes());
+        assert_eq!(symbols.len(), 1);
+        assert_symbol(&symbols, "constant", "Kept");
     }
 }
