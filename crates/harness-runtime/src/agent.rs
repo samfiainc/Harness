@@ -240,6 +240,7 @@ impl Agent {
         let mut usage = Usage::default();
         let mut response = String::new();
         let mut steps = 0;
+        let mut repetition = RepetitionGuard::default();
 
         for step in 0..self.config.max_steps {
             if cancellation.is_cancelled() {
@@ -288,10 +289,16 @@ impl Agent {
                 return self.finished(session, run_id, reason, usage, steps, response).await;
             }
 
+            let repeats = repetition.observe(&tool_calls);
+            if repeats >= MAX_IDENTICAL_TURNS {
+                let error = RuntimeError::Stalled { repeats };
+                return self.stalled(session, run_id, usage, error).await;
+            }
             let environment = ToolEnvironment {
                 workspace: &workspace,
                 checkpoint: checkpoint.as_ref(),
                 cancellation: &cancellation,
+                note: (repeats >= WARN_IDENTICAL_TURNS).then_some(REPETITION_NOTE),
             };
             if self.execute_tools(session, run_id, tool_calls, &environment).await?
                 == BatchOutcome::Cancelled
@@ -315,6 +322,13 @@ impl Agent {
         calls: Vec<ToolCall>,
         environment: &ToolEnvironment<'_>,
     ) -> Result<BatchOutcome, RuntimeError> {
+        // A steering note rides on the final result of the turn.
+        let last = calls.len().saturating_sub(1);
+        let note_for = |position: usize| environment.note.filter(|_| position == last);
+        if let Some(note) = environment.note {
+            self.emit(session, Some(run_id), EventKind::Warning { message: note.to_owned() })
+                .await?;
+        }
         let mut index = 0;
         while index < calls.len() {
             if environment.cancellation.is_cancelled() {
@@ -325,7 +339,7 @@ impl Agent {
                         call.id.clone(),
                         "Cancelled by the user before this tool ran.",
                     );
-                    self.record_result(session, run_id, call, result).await?;
+                    self.record_result(session, run_id, call, result, None).await?;
                 }
                 return Ok(BatchOutcome::Cancelled);
             }
@@ -345,14 +359,16 @@ impl Agent {
                     self.tools.execute(call.clone(), environment.context(&self.config))
                 }))
                 .await;
-                for (call, result) in batch.iter().zip(results) {
-                    self.record_result(session, run_id, call, result).await?;
+                for (offset, (call, result)) in batch.iter().zip(results).enumerate() {
+                    let note = note_for(index + offset);
+                    self.record_result(session, run_id, call, result, note).await?;
                 }
                 index += parallel;
                 continue;
             }
 
             let call = &calls[index];
+            let note = note_for(index);
             index += 1;
             self.emit(session, Some(run_id), EventKind::ToolCallStarted(call.clone())).await?;
             let result = match self.authorize(session, run_id, call, environment).await? {
@@ -361,7 +377,7 @@ impl Agent {
                 }
                 Authorization::Refused(message) => ToolResult::failure(call.id.clone(), message),
             };
-            self.record_result(session, run_id, call, result).await?;
+            self.record_result(session, run_id, call, result, note).await?;
         }
         Ok(if environment.cancellation.is_cancelled() {
             BatchOutcome::Cancelled
@@ -380,8 +396,13 @@ impl Agent {
         session: &mut Session,
         run_id: RunId,
         call: &ToolCall,
-        result: ToolResult,
+        mut result: ToolResult,
+        note: Option<&str>,
     ) -> Result<(), RuntimeError> {
+        if let Some(note) = note {
+            result.output.push_str("\n\n");
+            result.output.push_str(note);
+        }
         let message = tool_result_message(call, &result);
         self.emit(session, Some(run_id), EventKind::ToolCallFinished(result)).await?;
         self.emit(session, Some(run_id), EventKind::Message(message)).await?;
@@ -498,7 +519,13 @@ impl Agent {
                 }
             }
         };
-        if text.is_empty() && tool_calls.is_empty() && stop_reason != StopReason::MaxTokens {
+        // An empty end-of-turn is a legitimate (if terse) way for a model to
+        // say it has nothing to add after its tools ran; anything else that
+        // is empty means the stream was malformed.
+        if text.is_empty()
+            && tool_calls.is_empty()
+            && !matches!(stop_reason, StopReason::MaxTokens | StopReason::EndTurn)
+        {
             return Err(RuntimeError::Protocol("provider returned an empty completion".into()));
         }
         let mut message = Message::assistant(text).with_tool_calls(tool_calls);
@@ -586,6 +613,40 @@ impl Agent {
         Err(RuntimeError::Cancelled)
     }
 
+    /// End a run that keeps repeating itself without making progress.
+    async fn stalled(
+        &self,
+        session: &mut Session,
+        run_id: RunId,
+        usage: Usage,
+        error: RuntimeError,
+    ) -> Result<RunReport, RuntimeError> {
+        warn!(%error, "run stalled");
+        // The final assistant turn's calls still need results to stay resumable.
+        for (call_id, name) in dangling_tool_calls(&session.messages) {
+            let mut message = Message::tool(
+                call_id,
+                name,
+                "Not run: the run was stopped for repeating identical tool calls.",
+            );
+            message.metadata = json!({ "is_error": true, "synthetic": true });
+            self.emit(session, Some(run_id), EventKind::Message(message)).await?;
+        }
+        self.emit(
+            session,
+            Some(run_id),
+            EventKind::Error { message: error.to_string(), recoverable: true },
+        )
+        .await?;
+        self.emit(
+            session,
+            Some(run_id),
+            EventKind::RunFinished { reason: FinishReason::ToolError, usage },
+        )
+        .await?;
+        Err(error)
+    }
+
     async fn failed(
         &self,
         session: &mut Session,
@@ -610,6 +671,41 @@ impl Agent {
     }
 }
 
+/// Identical consecutive tool turns after which the model is warned.
+const WARN_IDENTICAL_TURNS: usize = 3;
+/// Identical consecutive tool turns after which the run is stopped.
+const MAX_IDENTICAL_TURNS: usize = 6;
+const REPETITION_NOTE: &str = "[harness] You have now made this exact tool call several times in \
+     a row and it keeps returning the same result. Repeating it will not help. Step back, \
+     reconsider the approach, and try something different or explain what is blocking you.";
+
+/// Counts how many consecutive assistant turns issued identical tool calls.
+#[derive(Default)]
+struct RepetitionGuard {
+    last: Option<String>,
+    repeats: usize,
+}
+
+impl RepetitionGuard {
+    /// Record a turn and return how many times in a row it has now occurred.
+    fn observe(&mut self, calls: &[ToolCall]) -> usize {
+        let mut signature = String::new();
+        for call in calls {
+            signature.push_str(&call.name);
+            signature.push('\u{1f}');
+            signature.push_str(&call.arguments.to_string());
+            signature.push('\u{1e}');
+        }
+        if self.last.as_deref() == Some(signature.as_str()) {
+            self.repeats += 1;
+        } else {
+            self.last = Some(signature);
+            self.repeats = 1;
+        }
+        self.repeats
+    }
+}
+
 /// Upper bound on read-only tool calls executed at once.
 const MAX_PARALLEL_TOOL_CALLS: usize = 16;
 
@@ -629,6 +725,8 @@ struct ToolEnvironment<'a> {
     workspace: &'a Workspace,
     checkpoint: Option<&'a Checkpoint>,
     cancellation: &'a CancellationToken,
+    /// Appended to the last result of the turn to steer the model.
+    note: Option<&'static str>,
 }
 
 impl ToolEnvironment<'_> {

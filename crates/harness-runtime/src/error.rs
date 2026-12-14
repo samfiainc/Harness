@@ -17,6 +17,8 @@ pub enum RuntimeError {
     Checkpoint(String),
     #[error("provider protocol error: {0}")]
     Protocol(String),
+    #[error("run stopped: the model repeated the same tool calls {repeats} times in a row")]
+    Stalled { repeats: usize },
     #[error("run cancelled")]
     Cancelled,
 }
