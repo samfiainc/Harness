@@ -12,6 +12,7 @@
 mod config;
 mod error;
 mod events;
+mod seams;
 mod server;
 
 pub use config::{
@@ -19,4 +20,9 @@ pub use config::{
     ServerConfig, ServerConfigError,
 };
 pub use error::{ApiError, PROBLEM_CONTENT_TYPE, ProblemDetails};
+pub use seams::{
+    ApprovalGateway, ApprovalGatewayError, ApprovalResponse, ApprovalVerdict,
+    InMemoryApprovalGateway, InMemoryRunController, RunControlError, RunController, SessionDeleter,
+    TombstoneDeleter,
+};
 pub use server::{AdmissionRequest, AdmissionResponse, Server};
