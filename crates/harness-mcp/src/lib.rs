@@ -12,6 +12,7 @@ mod config_file;
 mod error;
 mod expand;
 mod protocol;
+mod render;
 mod tool;
 mod transport;
 mod trust;
@@ -32,6 +33,7 @@ pub use protocol::{
     PromptMessage, ReadResourceResult, Resource, ResourceCapabilities, ResourceContents,
     ResourceTemplate, ServerCapabilities, ServerNotification, ToolCapabilities,
 };
+pub use render::{RenderedToolResult, render_resource, render_tool_result, truncate_text};
 pub use tool::{
     MAX_TOOL_DESCRIPTION_BYTES, MAX_TOOL_NAME_BYTES, McpTool, NamespacedTool, namespaced_tool_name,
     namespaced_tool_specs, normalize_input_schema,
