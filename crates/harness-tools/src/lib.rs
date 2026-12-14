@@ -17,6 +17,7 @@ mod list_files;
 mod process_policy;
 mod read_file;
 mod read_files;
+mod redact;
 mod registry;
 mod repo_map;
 pub mod repo_map_go;
@@ -51,6 +52,7 @@ pub use process_policy::{
 };
 pub use read_file::ReadFile;
 pub use read_files::ReadFiles;
+pub use redact::{REDACTED, SecretRedactor, StreamingSecretRedactor};
 pub use registry::ToolRegistry;
 pub use repo_map::RepositoryMap;
 pub use run_command::RunCommand;
