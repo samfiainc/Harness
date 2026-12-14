@@ -7,6 +7,7 @@
 
 mod budget;
 mod files;
+mod prune;
 mod tokens;
 mod transcript;
 
@@ -18,6 +19,7 @@ pub use budget::{ContextBudget, ContextStatus};
 pub use files::{
     FileOp, FileOpKind, FileRecord, FileTracker, RestorationPlan, RestoreFile, file_ops,
 };
+pub use prune::{PRUNED_PREFIX, PruneConfig, PruneReport, is_pruned, prune_tool_results};
 pub use tokens::{
     ContentKind, IMAGE_TOKENS, MESSAGE_OVERHEAD_TOKENS, TokenLedger, UsageAccounting,
     classify_text, estimate_message, estimate_messages, estimate_text, estimate_tools,

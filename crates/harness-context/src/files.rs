@@ -206,10 +206,10 @@ pub fn file_ops(call: &ToolCall) -> Vec<FileOp> {
     let arguments = &call.arguments;
     match family {
         ToolFamily::Read => {
-            // Editor-style tools multiplex on a `command` argument.
             collect_paths(arguments, FileOpKind::Read, &mut ops);
         }
         ToolFamily::Write => {
+            // Editor-style tools multiplex on a `command` argument.
             let viewing = arguments.get("command").and_then(Value::as_str) == Some("view");
             let kind = if viewing { FileOpKind::Read } else { FileOpKind::Write };
             collect_paths(arguments, kind, &mut ops);
