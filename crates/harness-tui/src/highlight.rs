@@ -88,18 +88,6 @@ impl Language {
         })
     }
 
-    /// Guesses a language from a file name, for tool output and diffs.
-    #[must_use]
-    pub(crate) fn from_path(path: &str) -> Option<Self> {
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        match name {
-            "Cargo.lock" => return Some(Self::Toml),
-            "Dockerfile" | "Makefile" => return Some(Self::Bash),
-            _ => {}
-        }
-        Self::from_label(name.rsplit_once('.')?.1)
-    }
-
     fn spec(self) -> &'static Spec {
         match self {
             Self::Rust => &RUST,
@@ -768,15 +756,12 @@ mod tests {
     }
 
     #[test]
-    fn labels_and_paths_resolve_to_languages() {
+    fn labels_resolve_to_languages() {
         assert_eq!(Language::from_label("Rust,ignore"), Some(Language::Rust));
         assert_eq!(Language::from_label("tsx title=\"a\""), Some(Language::JavaScript));
         assert_eq!(Language::from_label("{.python}"), Some(Language::Python));
         assert_eq!(Language::from_label("brainfuck"), None);
         assert_eq!(Language::from_label(""), None);
-        assert_eq!(Language::from_path("src/main.rs"), Some(Language::Rust));
-        assert_eq!(Language::from_path("a/b/Cargo.lock"), Some(Language::Toml));
-        assert_eq!(Language::from_path("README"), None);
     }
 
     #[test]
