@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod effect;
 mod event;
 mod id;
 mod message;
@@ -14,6 +15,11 @@ mod tool;
 mod usage;
 
 pub use config::{DEFAULT_SYSTEM_PROMPT, RuntimeConfig};
+pub use effect::{
+    EffectFingerprint, FileDeleteEffect, FileReadEffect, FileWriteEffect, FileWriteMode,
+    NetworkDestination, NetworkEffect, NetworkProtocol, ParseEffectFingerprintError,
+    PreparedEffect, ProcessEffect,
+};
 pub use event::{Event, EventKind, FinishReason};
 pub use id::{EventId, MessageId, RunId, SessionId, TaskId, ToolCallId};
 pub use message::{ContentPart, Message, Role};
