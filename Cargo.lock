@@ -954,6 +954,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-sandbox"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "harness-server"
 version = "0.1.0"
 dependencies = [
