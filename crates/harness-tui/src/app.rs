@@ -1212,6 +1212,10 @@ async fn event_loop(
                     })
                     .context("draw terminal interface")?;
                 frames.drawn(Instant::now());
+                if shell.view.is_settling() {
+                    // Off-screen entries are still being re-wrapped: keep drawing.
+                    frames.request();
+                }
                 continue;
             }
             () = &mut termination => Flow::Quit,

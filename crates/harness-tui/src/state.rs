@@ -259,6 +259,15 @@ impl ScrollState {
         self.up(usize::MAX);
     }
 
+    /// Moves a scrolled-up view to the line its content moved to (after text above it
+    /// was re-wrapped). Unlike [`ScrollState::set_offset`] this is not the user
+    /// scrolling, so it never starts following the end.
+    pub(crate) fn reposition(&mut self, offset: usize) {
+        if !self.follow {
+            self.offset = offset.min(self.max_offset);
+        }
+    }
+
     /// Scrolls to an absolute line, clamped to the end (where following resumes).
     pub fn set_offset(&mut self, offset: usize) {
         self.offset = offset.min(self.max_offset);
