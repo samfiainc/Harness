@@ -33,6 +33,9 @@ pub enum EventKind {
     SessionCreated { title: String, workspace: std::path::PathBuf, model: String },
     RunStarted { model: String },
     RunFinished { reason: FinishReason, usage: Usage },
+    /// Reserved: never emitted. A cancelled run ends with
+    /// [`RunFinished`](EventKind::RunFinished) and [`FinishReason::Cancelled`];
+    /// kept so logs from early versions still decode and verify.
     RunCancelled,
     Message(Message),
     TextDelta { message_id: crate::MessageId, delta: String },
@@ -43,6 +46,8 @@ pub enum EventKind {
     ApprovalResolved { call_id: ToolCallId, approved: bool },
     Warning { message: String },
     Error { message: String, recoverable: bool },
+    /// Emitted after [`RunStarted`](EventKind::RunStarted) when the run
+    /// records file changes into its own checkpoint; the label names it.
     Checkpoint { label: String },
 }
 
