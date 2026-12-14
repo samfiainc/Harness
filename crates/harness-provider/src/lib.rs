@@ -15,5 +15,5 @@ pub use error::{ProviderError, ProviderErrorKind};
 pub use mock::{ScriptedProvider, text_response};
 pub use openai::OpenAiProvider;
 pub use provider::ModelProvider;
-pub use rate_limit::{RateLimitSnapshot, RateLimitWindow};
+pub use rate_limit::{RateLimitCache, RateLimitSnapshot, RateLimitWindow};
 pub use types::{CompletionRequest, ProviderStream, StopReason, StreamEvent};

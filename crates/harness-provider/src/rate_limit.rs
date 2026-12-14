@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -104,6 +104,17 @@ impl RateLimitSnapshot {
         (!snapshot.is_empty()).then_some(snapshot)
     }
 
+    /// Merges values from a newer partial snapshot without erasing known fields.
+    pub fn merge(&mut self, newer: Self) {
+        merge_window(&mut self.requests, newer.requests);
+        merge_window(&mut self.tokens, newer.tokens);
+        merge_window(&mut self.input_tokens, newer.input_tokens);
+        merge_window(&mut self.output_tokens, newer.output_tokens);
+        if newer.retry_after.is_some() {
+            self.retry_after = newer.retry_after;
+        }
+    }
+
     /// Returns whether no supported rate-limit values were parsed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -112,6 +123,86 @@ impl RateLimitSnapshot {
             && self.input_tokens.is_none()
             && self.output_tokens.is_none()
             && self.retry_after.is_none()
+    }
+}
+
+/// The latest rate-limit snapshots, partitioned by provider and model.
+///
+/// Provider names are trimmed and matched ASCII-case-insensitively. Model IDs
+/// are trimmed but remain case-sensitive. An empty model key can be used for a
+/// provider-wide snapshot. Empty snapshots are not inserted.
+#[derive(Clone, Debug, Default)]
+pub struct RateLimitCache {
+    snapshots: BTreeMap<CacheKey, RateLimitSnapshot>,
+}
+
+impl RateLimitCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts or merges a snapshot and returns the cached result.
+    pub fn update(
+        &mut self,
+        provider: &str,
+        model: &str,
+        snapshot: RateLimitSnapshot,
+    ) -> Option<&RateLimitSnapshot> {
+        if snapshot.is_empty() {
+            return self.get(provider, model);
+        }
+        let key = CacheKey::new(provider, model);
+        Some(
+            self.snapshots
+                .entry(key)
+                .and_modify(|current| current.merge(snapshot))
+                .or_insert(snapshot),
+        )
+    }
+
+    #[must_use]
+    pub fn get(&self, provider: &str, model: &str) -> Option<&RateLimitSnapshot> {
+        self.snapshots.get(&CacheKey::new(provider, model))
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.snapshots.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.snapshots.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct CacheKey {
+    provider: String,
+    model: String,
+}
+
+impl CacheKey {
+    fn new(provider: &str, model: &str) -> Self {
+        Self { provider: provider.trim().to_ascii_lowercase(), model: model.trim().to_owned() }
+    }
+}
+
+fn merge_window(current: &mut Option<RateLimitWindow>, newer: Option<RateLimitWindow>) {
+    let Some(newer) = newer else { return };
+    let Some(current) = current else {
+        *current = Some(newer);
+        return;
+    };
+    if newer.limit.is_some() {
+        current.limit = newer.limit;
+    }
+    if newer.remaining.is_some() {
+        current.remaining = newer.remaining;
+    }
+    if newer.resets_at.is_some() {
+        current.resets_at = newer.resets_at;
     }
 }
 
@@ -359,5 +450,77 @@ mod tests {
         assert_eq!(snapshot.retry_after, Some(Duration::from_secs(60)));
         let snapshot = RateLimitSnapshot::from_anthropic_headers(&past, now()).unwrap();
         assert_eq!(snapshot.retry_after, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn cache_normalizes_keys_and_merges_partial_windows() {
+        let initial_reset = now() + chrono::Duration::minutes(1);
+        let newer_reset = initial_reset + chrono::Duration::minutes(1);
+        let initial = RateLimitSnapshot {
+            requests: Some(RateLimitWindow {
+                limit: Some(100),
+                remaining: Some(80),
+                resets_at: Some(initial_reset),
+            }),
+            tokens: Some(RateLimitWindow {
+                limit: Some(10_000),
+                remaining: Some(8_000),
+                resets_at: Some(initial_reset),
+            }),
+            retry_after: Some(Duration::from_secs(30)),
+            ..RateLimitSnapshot::default()
+        };
+        let partial = RateLimitSnapshot {
+            requests: Some(RateLimitWindow { limit: None, remaining: Some(79), resets_at: None }),
+            tokens: Some(RateLimitWindow {
+                limit: None,
+                remaining: None,
+                resets_at: Some(newer_reset),
+            }),
+            retry_after: Some(Duration::from_secs(5)),
+            ..RateLimitSnapshot::default()
+        };
+
+        let mut cache = RateLimitCache::new();
+        cache.update(" OpenAI ", " gpt-4o ", initial);
+        let cached = *cache.update("openai", "gpt-4o", partial).unwrap();
+        assert_eq!(
+            cached.requests,
+            Some(RateLimitWindow {
+                limit: Some(100),
+                remaining: Some(79),
+                resets_at: Some(initial_reset),
+            })
+        );
+        assert_eq!(
+            cached.tokens,
+            Some(RateLimitWindow {
+                limit: Some(10_000),
+                remaining: Some(8_000),
+                resets_at: Some(newer_reset),
+            })
+        );
+        assert_eq!(cached.retry_after, Some(Duration::from_secs(5)));
+        assert_eq!(cache.get("OPENAI", "gpt-4o"), Some(&cached));
+        assert_eq!(cache.get("openai", " gpt-4o "), Some(&cached));
+        assert_eq!(cache.get("openai", "GPT-4o"), None);
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn cache_ignores_empty_snapshots_and_tracks_independent_models() {
+        let snapshot = RateLimitSnapshot {
+            requests: Some(RateLimitWindow { remaining: Some(4), ..RateLimitWindow::default() }),
+            ..RateLimitSnapshot::default()
+        };
+        let mut cache = RateLimitCache::new();
+        assert!(cache.is_empty());
+        assert_eq!(cache.update("anthropic", "claude", RateLimitSnapshot::default()), None);
+        assert!(cache.is_empty());
+
+        cache.update("anthropic", "claude", snapshot);
+        cache.update("anthropic", "claude-opus", snapshot);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.is_empty());
     }
 }
