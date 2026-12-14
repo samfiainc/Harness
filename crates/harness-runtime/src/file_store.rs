@@ -75,7 +75,11 @@ impl SessionStore for FileSessionStore {
             .await
             .map_err(|error| StoreError::io(&path, error))?;
         file.write_all(&line).await.map_err(|error| StoreError::io(&path, error))?;
-        file.sync_data().await.map_err(|error| StoreError::io(&path, error))?;
+        // Stream deltas are superseded by the complete message that follows, so
+        // they are written without forcing a disk flush per token.
+        if !event.kind.is_transient() {
+            file.sync_data().await.map_err(|error| StoreError::io(&path, error))?;
+        }
         Ok(())
     }
 
