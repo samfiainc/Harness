@@ -1,9 +1,48 @@
 //! Headless remote-control API for the Harness runtime.
 //!
 //! [`Server::router`] exposes a versioned REST surface under `/v1`, durable
-//! event replay, resumable server-sent event streams and a JSON-RPC WebSocket.
-//! See the crate README for the route reference and `openapi.json` for the
-//! machine-readable contract.
+//! event replay, resumable server-sent event streams and a JSON-RPC 2.0
+//! WebSocket over one [`harness_runtime::Agent`]. [`Server::bind`] and
+//! [`Server::serve`] add listening and graceful shutdown.
+//!
+//! * Every failure is an RFC 9457 problem document ([`ApiError`]) with a
+//!   stable `code`.
+//! * The server binds loopback, validates `Host` and `Origin`, and can require
+//!   a bearer token ([`ServerConfig`]).
+//! * Capabilities the runtime does not expose yet are reached through the
+//!   [`ApprovalGateway`], [`RunController`] and [`SessionDeleter`] seams.
+//!
+//! The crate README is the route reference with curl examples, and
+//! [`OPENAPI_JSON`] is the machine-readable contract.
+//!
+//! ```no_run
+//! use std::sync::Arc;
+//!
+//! use harness_core::RuntimeConfig;
+//! use harness_provider::ScriptedProvider;
+//! use harness_runtime::{Agent, MemoryStore};
+//! use harness_server::{Server, ServerConfig};
+//! use harness_tools::ToolRegistry;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let agent = Agent::new(
+//!     Arc::new(ScriptedProvider::text("hello")),
+//!     Arc::new(MemoryStore::new()),
+//!     ToolRegistry::new(),
+//!     RuntimeConfig::default(),
+//! );
+//!
+//! // Defaults overlaid with HARNESS_SERVER_* environment variables.
+//! let server = Server::with_config(agent, ServerConfig::from_env()?)?;
+//! let handle = server.bind().await?;
+//! println!("listening on {}", handle.url());
+//!
+//! tokio::signal::ctrl_c().await?;
+//! let report = handle.shutdown().await?;
+//! println!("cancelled {} run(s)", report.cancelled_runs);
+//! # Ok(())
+//! # }
+//! ```
 
 #![forbid(unsafe_code)]
 
