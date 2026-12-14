@@ -1,0 +1,25 @@
+{
+  "mode": "accept-edits",
+  "permissions": {
+    "allow": [
+      "bash(cargo build*)",
+      "bash(cargo check*)",
+      "bash(cargo test*)",
+      "bash(cargo clippy*)",
+      "bash(cargo fmt*)",
+      "bash(cargo doc*)",
+      "bash(cargo tree*)"
+    ],
+    "ask": [
+      "bash(cargo publish*)",
+      "bash(cargo install*)",
+      "bash(git push*)"
+    ],
+    "deny": [
+      "write_file(*Cargo.lock)",
+      "edit_file(*Cargo.lock)",
+      "multi_edit(*Cargo.lock)",
+      "delete_file(*Cargo.lock)"
+    ]
+  }
+}

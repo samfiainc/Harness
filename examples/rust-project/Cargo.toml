@@ -1,0 +1,10 @@
+[package]
+name = "harness-example"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+
+# This example is a stand-alone project, not a member of the Harness workspace.
+[workspace]
