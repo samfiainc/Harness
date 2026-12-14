@@ -904,9 +904,18 @@ dependencies = [
 name = "harness-mcp"
 version = "0.1.0"
 dependencies = [
+ "async-stream",
+ "async-trait",
+ "axum",
+ "eventsource-stream",
+ "futures",
  "harness-core",
+ "harness-tools",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",

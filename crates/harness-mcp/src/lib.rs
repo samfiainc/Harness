@@ -9,12 +9,14 @@
 mod client;
 mod config;
 mod error;
+mod expand;
 mod protocol;
 mod tool;
 
 pub use client::McpClient;
 pub use config::McpConfig;
 pub use error::McpError;
+pub use expand::{EnvLookup, ExpandError, ProcessEnv, expand_env};
 pub use protocol::{
     CallToolResult, ClientCapabilities, Implementation, InitializeResult, ServerCapabilities,
     ServerNotification, ToolCapabilities,
