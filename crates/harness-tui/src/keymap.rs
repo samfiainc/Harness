@@ -226,6 +226,7 @@ pub(crate) enum KeyAction {
     Delete,
     ShowHelp,
     CycleMode,
+    ToggleTasks,
     // Completion popup.
     CompletionPrevious,
     CompletionNext,
@@ -344,6 +345,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
     ),
     bind(Prompt, &[ctrl('o')], KeyAction::ToggleTools, "expand or collapse all tool output"),
     bind(Prompt, &[ctrl('t')], KeyAction::ToggleThinking, "show or hide the model's thinking"),
+    bind(Prompt, &[alt('t')], KeyAction::ToggleTasks, "collapse or expand the task list"),
     bind(Prompt, &[any(Up)], KeyAction::LineUp, "previous line; at the first line, older prompt"),
     bind(Prompt, &[any(Down)], KeyAction::LineDown, "next line; at the last line, newer prompt"),
     bind(Prompt, &[ctrl('p')], KeyAction::HistoryPrevious, "older prompt from history"),
@@ -445,6 +447,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
 pub(crate) const MOUSE_HELP: &[(&str, &str)] = &[
     ("wheel", "scroll the transcript"),
     ("click a tool card", "expand or collapse it"),
+    ("click the task list", "collapse or expand it"),
     ("Shift+drag", "select text natively (Option+drag on macOS)"),
 ];
 

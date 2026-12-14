@@ -264,7 +264,6 @@ pub(crate) fn pad_to_width(spans: &mut Vec<Span<'static>>, width: usize, style: 
 }
 
 /// Plain text of a rendered line.
-#[cfg(test)]
 #[must_use]
 pub(crate) fn line_text(line: &Line<'_>) -> String {
     line.spans.iter().map(|span| span.content.as_ref()).collect()

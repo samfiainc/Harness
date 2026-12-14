@@ -484,6 +484,16 @@ impl Shell {
                     format!("permission mode: {mode} — {}", mode_summary(mode)),
                 );
             }
+            Command::Tasks => {
+                if self.state.todos().is_empty() {
+                    self.state.push_notice(
+                        NoticeLevel::Info,
+                        "there is no task list yet — the model writes one with todo_write",
+                    );
+                } else {
+                    self.state.toggle_todos();
+                }
+            }
             Command::Copy => self.copy_last_response(),
             Command::Diff => self.spawn_diff(),
             Command::Sessions => self.open_picker().await,
@@ -1050,6 +1060,8 @@ mod tests {
         assert_eq!(harness.shell.terminal_output, [clipboard::osc52("The answer.").unwrap()]);
         assert!(harness.notices().iter().any(|notice| notice.contains("copied 11 characters")));
 
+        harness.submit("/tasks").await;
+        assert!(harness.notices().pop().unwrap().contains("no task list yet"));
         harness.submit("/help").await;
         assert_eq!(*harness.shell.state.overlay(), Overlay::Help);
         assert_eq!(harness.submit("/clear").await, Flow::Repaint);

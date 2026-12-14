@@ -63,7 +63,9 @@ pub(crate) fn handle_event(
                 MouseEventKind::Down(MouseButton::Left)
                     if state.approval().is_none() && *state.overlay() == Overlay::None =>
                 {
-                    if let Some(index) = view.entry_at(mouse.column, mouse.row) {
+                    if state.is_todo_row(mouse.row) {
+                        state.toggle_todos();
+                    } else if let Some(index) = view.entry_at(mouse.column, mouse.row) {
                         state.toggle_entry(index);
                     }
                 }
@@ -238,6 +240,7 @@ fn perform(action: KeyAction, key: KeyEvent, state: &mut AppState, page_height: 
         }
         KeyAction::ToggleTools => state.toggle_tool_expansion(),
         KeyAction::ToggleThinking => state.toggle_thinking(),
+        KeyAction::ToggleTasks => state.toggle_todos(),
         KeyAction::LineUp => {
             if !state.input_mut().up() {
                 state.history_previous();
@@ -784,6 +787,36 @@ mod tests {
         type_text(&mut state, "/th");
         assert_eq!(key(&mut state, KeyCode::BackTab), Action::CycleMode);
         assert_eq!(state.input().value(), "/th", "the draft is untouched");
+    }
+
+    #[test]
+    fn the_task_panel_toggles_with_a_key_or_a_click() {
+        let (session, mut state, view) = setup();
+        let call = ToolCall::new("todo_write", json!({}));
+        let mut result = harness_core::ToolResult::success(call.id.clone(), "");
+        result.structured =
+            json!({"todos": [{"id": "a", "content": "Do it", "status": "pending"}]});
+        state.apply(Event::new(session.id, 1, EventKind::ToolCallStarted(call)));
+        state.apply(Event::new(session.id, 2, EventKind::ToolCallFinished(result)));
+        assert!(!state.todos_collapsed());
+        alt(&mut state, 't');
+        assert!(state.todos_collapsed());
+        assert!(state.input().is_empty(), "the key is not typed");
+
+        state.set_todo_rows(6, 2);
+        let click = |row| {
+            TerminalEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 4,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        handle_event(click(7), &mut state, &view);
+        assert!(!state.todos_collapsed(), "a click on the panel toggles it");
+        handle_event(click(5), &mut state, &view);
+        handle_event(click(8), &mut state, &view);
+        assert!(!state.todos_collapsed(), "clicks elsewhere do not");
     }
 
     #[test]

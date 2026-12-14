@@ -23,6 +23,8 @@ pub enum Command {
     Model(Option<String>),
     /// Show the permission mode, or switch to the named one.
     Mode(Option<PermissionMode>),
+    /// Collapse or expand the task list panel.
+    Tasks,
     /// Summarise the conversation to free context, with optional focus instructions.
     Compact(Option<String>),
     /// Show the workspace's uncommitted changes.
@@ -50,6 +52,7 @@ impl Command {
             Self::Sessions => "sessions",
             Self::Model(_) => "model",
             Self::Mode(_) => "mode",
+            Self::Tasks => "tasks",
             Self::Compact(_) => "compact",
             Self::Diff => "diff",
             Self::Undo => "undo",
@@ -142,6 +145,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         argument: "[plan|ask|accept-edits|auto]",
         summary: "Show or switch the permission mode",
+    },
+    CommandSpec {
+        name: "tasks",
+        aliases: &["todos"],
+        argument: "",
+        summary: "Collapse or expand the task list",
     },
     CommandSpec {
         name: "compact",
@@ -262,6 +271,7 @@ pub fn parse(input: &str) -> Result<Command, CommandError> {
             ),
         },
         "compact" => Ok(Command::Compact(argument_text)),
+        "tasks" => no_argument(Command::Tasks),
         "diff" => no_argument(Command::Diff),
         "undo" => no_argument(Command::Undo),
         "cost" => no_argument(Command::Cost),

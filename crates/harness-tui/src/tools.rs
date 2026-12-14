@@ -14,6 +14,7 @@ pub(crate) fn icon(name: &str) -> &'static str {
         "run_command" => "$",
         "search_content" | "repository_map" => "⌕",
         "list_files" | "directory_tree" => "▤",
+        "todo_write" | "todo_read" => "☑",
         name if name.starts_with("git_") => "±",
         _ => "⚙",
     }
@@ -70,6 +71,20 @@ pub(crate) fn summarize(name: &str, arguments: &Value) -> String {
             }
             line
         }),
+        "todo_write" => arguments.get("todos").and_then(Value::as_array).map(|todos| {
+            let done = todos
+                .iter()
+                .filter(|todo| todo.get("status").and_then(Value::as_str) == Some("completed"))
+                .count();
+            let merge = arguments.get("merge").and_then(Value::as_bool) == Some(true);
+            format!(
+                "{}{} task{} · {done} done",
+                if merge { "update " } else { "" },
+                todos.len(),
+                if todos.len() == 1 { "" } else { "s" }
+            )
+        }),
+        "todo_read" => Some(String::new()),
         "search_content" | "repository_map" => text("query").map(|query| match text("path") {
             Some(path) if !path.is_empty() && path != "." => format!("{query:?} in {path}"),
             _ => format!("{query:?}"),
@@ -218,6 +233,21 @@ mod tests {
         assert_eq!(summarize("search_content", &json!({"query": "x"})), "\"x\"");
         let patch = "*** Begin Patch\n*** Add File: a\n+x\n*** Delete File: b\n*** End Patch";
         assert_eq!(summarize("apply_patch", &json!({"patch": patch})), "a, b");
+    }
+
+    #[test]
+    fn task_list_writes_summarize_their_progress() {
+        let todos = json!([
+            {"id": "a", "content": "one", "status": "completed"},
+            {"id": "b", "content": "two", "status": "in_progress"},
+        ]);
+        assert_eq!(summarize("todo_write", &json!({"todos": todos})), "2 tasks · 1 done");
+        assert_eq!(
+            summarize("todo_write", &json!({"merge": true, "todos": [todos[1].clone()]})),
+            "update 1 task · 0 done"
+        );
+        assert_eq!(summarize("todo_read", &json!({})), "");
+        assert_eq!(icon("todo_write"), "☑");
     }
 
     #[test]

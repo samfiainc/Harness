@@ -402,7 +402,11 @@ fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'stat
         return lines;
     }
 
-    let output = text::sanitize(tool.output.trim_end());
+    // The pinned task panel shows the list; the card only records that it changed.
+    let in_panel = matches!(tool.name.as_str(), "todo_write" | "todo_read")
+        && tool.state == ToolState::Succeeded
+        && !expanded;
+    let output = text::sanitize(if in_panel { "" } else { tool.output.trim_end() });
     if output.is_empty() {
         lines.extend(hidden_hint(0, tool.truncated, false, theme));
         return lines;

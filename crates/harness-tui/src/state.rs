@@ -29,6 +29,10 @@ pub const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_QUEUED_PROMPTS: usize = 16;
 /// Bytes retained per notice.
 const MAX_NOTICE_BYTES: usize = 16 * 1024;
+/// Tasks kept from one `todo_write` result.
+pub const MAX_TODOS: usize = 200;
+/// Bytes kept of one task's text.
+const MAX_TODO_BYTES: usize = 512;
 /// Rough characters-per-token ratio used for the context estimate.
 const CHARS_PER_TOKEN: u64 = 4;
 /// Period of one spinner frame.
@@ -93,6 +97,69 @@ pub enum TranscriptEntry {
         title: String,
         diff: String,
     },
+}
+
+/// Progress of one task in the model's task list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TodoState {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// One task from the model's `todo_write` list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TodoEntry {
+    pub id: String,
+    /// The task, on one line.
+    pub content: String,
+    pub state: TodoState,
+}
+
+/// How many tasks are in each state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TodoCounts {
+    pub pending: usize,
+    pub in_progress: usize,
+    pub completed: usize,
+}
+
+impl TodoCounts {
+    #[must_use]
+    pub const fn total(self) -> usize {
+        self.pending + self.in_progress + self.completed
+    }
+}
+
+/// Reads the task list out of a `todo_write`/`todo_read` structured result
+/// (`{"todos": [{"id", "content", "status"}], ...}`). Returns `None` when the value has
+/// no such list, so an unrelated tool's result never clears the panel. Entries that are
+/// not well formed are skipped rather than trusted.
+#[must_use]
+pub(crate) fn parse_todos(structured: &Value) -> Option<Vec<TodoEntry>> {
+    let items = structured.get("todos")?.as_array()?;
+    let todos = items
+        .iter()
+        .filter_map(|item| {
+            let state = match item.get("status")?.as_str()? {
+                "pending" => TodoState::Pending,
+                "in_progress" => TodoState::InProgress,
+                "completed" => TodoState::Completed,
+                _ => return None,
+            };
+            let content = item.get("content")?.as_str()?;
+            let content = content.split_whitespace().collect::<Vec<_>>().join(" ");
+            let (content, _) = bounded(content, MAX_TODO_BYTES);
+            let id = match item.get("id") {
+                Some(Value::String(id)) => bounded(id.clone(), 64).0,
+                Some(Value::Number(id)) => id.to_string(),
+                _ => String::new(),
+            };
+            (!content.is_empty()).then_some(TodoEntry { id, content, state })
+        })
+        .take(MAX_TODOS)
+        .collect();
+    Some(todos)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -286,6 +353,11 @@ pub struct AppState {
     files: Arc<Vec<String>>,
     scroll: ScrollState,
 
+    todos: Vec<TodoEntry>,
+    todos_collapsed: bool,
+    /// Terminal rows (first, count) the task panel occupied in the last frame.
+    todo_rows: (u16, u16),
+
     approvals: VecDeque<ApprovalModal>,
     overlay: Overlay,
     help_scroll: usize,
@@ -328,6 +400,9 @@ impl AppState {
             completion: None,
             files: Arc::new(Vec::new()),
             scroll: ScrollState::following(),
+            todos: Vec::new(),
+            todos_collapsed: false,
+            todo_rows: (0, 0),
             approvals: VecDeque::new(),
             overlay: Overlay::None,
             help_scroll: 0,
@@ -367,6 +442,7 @@ impl AppState {
         next.permission_mode = self.permission_mode;
         next.clock = self.clock;
         next.show_thinking = self.show_thinking;
+        next.todos_collapsed = self.todos_collapsed;
         next.expand_tools = self.expand_tools;
         next.epoch = self.epoch + 1;
         // Usage recorded before pricing was known must be re-priced.
@@ -391,6 +467,7 @@ impl AppState {
         self.run_started_at = None;
         self.last_sequence = 0;
         self.approvals.clear();
+        self.todos.clear();
         let cleared_through = self.cleared_through;
         let mut hidden = cleared_through > 0;
         for event in events {
@@ -542,6 +619,12 @@ impl AppState {
                     tool.output = output;
                     tool.duration = Some(result.duration);
                     tool.truncated = result.truncated || cut;
+                    if !result.is_error
+                        && matches!(tool.name.as_str(), "todo_write" | "todo_read")
+                        && let Some(todos) = parse_todos(&result.structured)
+                    {
+                        self.todos = todos;
+                    }
                 }
                 self.touch(index);
                 self.approvals.retain(|modal| modal.request().call_id != result.call_id);
@@ -964,6 +1047,49 @@ impl AppState {
         self.permission_mode
     }
 
+    // --- task list ----------------------------------------------------------------
+
+    /// The model's current task list, as last written by `todo_write`.
+    #[must_use]
+    pub fn todos(&self) -> &[TodoEntry] {
+        &self.todos
+    }
+
+    #[must_use]
+    pub fn todo_counts(&self) -> TodoCounts {
+        let mut counts = TodoCounts::default();
+        for todo in &self.todos {
+            match todo.state {
+                TodoState::Pending => counts.pending += 1,
+                TodoState::InProgress => counts.in_progress += 1,
+                TodoState::Completed => counts.completed += 1,
+            }
+        }
+        counts
+    }
+
+    /// Whether the task panel shows one summary line instead of the list.
+    #[must_use]
+    pub const fn todos_collapsed(&self) -> bool {
+        self.todos_collapsed
+    }
+
+    pub fn toggle_todos(&mut self) {
+        self.todos_collapsed = !self.todos_collapsed;
+    }
+
+    /// Records where the task panel was drawn, for mouse hits.
+    pub(crate) fn set_todo_rows(&mut self, first: u16, count: u16) {
+        self.todo_rows = (first, count);
+    }
+
+    /// Whether a terminal row belongs to the task panel drawn in the last frame.
+    #[must_use]
+    pub(crate) fn is_todo_row(&self, row: u16) -> bool {
+        let (first, count) = self.todo_rows;
+        row >= first && row - first < count
+    }
+
     pub fn toggle_thinking(&mut self) {
         self.show_thinking = !self.show_thinking;
     }
@@ -1299,6 +1425,89 @@ mod tests {
         assert_eq!(tool.state, ToolState::Succeeded);
         assert!(tool.output.len() <= MAX_TOOL_OUTPUT_BYTES);
         assert!(tool.truncated);
+    }
+
+    /// Applies a finished tool call with a structured result, as the runtime emits it.
+    fn finish_tool(
+        state: &mut AppState,
+        session: &Session,
+        sequence: u64,
+        name: &str,
+        structured: Value,
+        is_error: bool,
+    ) -> ToolCallId {
+        let call = ToolCall::new(name, json!({}));
+        state.apply(event(session, sequence, EventKind::ToolCallStarted(call.clone())));
+        let mut result = ToolResult::success(call.id.clone(), "text output");
+        result.structured = structured;
+        result.is_error = is_error;
+        state.apply(event(session, sequence + 1, EventKind::ToolCallFinished(result)));
+        call.id
+    }
+
+    #[test]
+    fn the_task_list_follows_the_latest_successful_todo_write() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        assert!(state.todos().is_empty());
+        let list = json!({"todos": [
+            {"id": "a", "content": "Read  the\ncode", "status": "completed", "priority": "high"},
+            {"id": "b", "content": "Write the fix", "status": "in_progress"},
+            {"id": 3, "content": "Run the tests", "status": "pending"},
+            {"id": "bad", "content": "unknown status", "status": "done"},
+            {"id": "empty", "content": "   ", "status": "pending"},
+            "not an object",
+        ], "counts": {"pending": 1, "in_progress": 1, "completed": 1}});
+        finish_tool(&mut state, &session, 1, "todo_write", list.clone(), false);
+        let todos = state.todos();
+        assert_eq!(todos.len(), 3, "malformed entries are skipped: {todos:?}");
+        assert_eq!(
+            todos[0],
+            TodoEntry {
+                id: "a".into(),
+                content: "Read the code".into(),
+                state: TodoState::Completed
+            }
+        );
+        assert_eq!((todos[2].id.as_str(), todos[2].state), ("3", TodoState::Pending));
+        assert_eq!(state.todo_counts(), TodoCounts { pending: 1, in_progress: 1, completed: 1 });
+        assert_eq!(state.todo_counts().total(), 3);
+
+        // A failed write, another tool, and a result without a list change nothing.
+        finish_tool(&mut state, &session, 3, "todo_write", json!({"todos": []}), true);
+        finish_tool(&mut state, &session, 5, "mcp__x__todos", json!({"todos": []}), false);
+        finish_tool(&mut state, &session, 7, "todo_write", json!({"other": 1}), false);
+        finish_tool(&mut state, &session, 9, "todo_write", Value::Null, false);
+        assert_eq!(state.todos().len(), 3);
+
+        // todo_read reports the same shape; an empty list clears the panel.
+        finish_tool(&mut state, &session, 11, "todo_read", json!({"todos": []}), false);
+        assert!(state.todos().is_empty());
+    }
+
+    #[test]
+    fn the_task_list_is_bounded_and_rebuilt_on_replay() {
+        let session = session();
+        let many: Vec<Value> = (0..MAX_TODOS + 50)
+            .map(|n| json!({"id": n.to_string(), "content": "界".repeat(400), "status": "pending"}))
+            .collect();
+        let call = ToolCall::new("todo_write", json!({}));
+        let mut result = ToolResult::success(call.id.clone(), "");
+        result.structured = json!({"todos": many});
+        let events = vec![
+            event(&session, 1, EventKind::ToolCallStarted(call)),
+            event(&session, 2, EventKind::ToolCallFinished(result)),
+        ];
+        let mut state = AppState::resume(&session, events.clone());
+        assert_eq!(state.todos().len(), MAX_TODOS);
+        assert!(state.todos().iter().all(|todo| todo.content.len() <= MAX_TODO_BYTES));
+
+        state.toggle_todos();
+        state.clear_transcript();
+        assert_eq!(state.todos().len(), MAX_TODOS, "/clear hides history, not the task list");
+        state.replay(events.into_iter().take(1));
+        assert!(state.todos().is_empty(), "a replay starts from nothing");
+        assert!(state.todos_collapsed(), "and keeps the panel preference");
     }
 
     #[test]

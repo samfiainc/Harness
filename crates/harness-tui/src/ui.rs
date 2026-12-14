@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     APPROVAL_OPTIONS, AppState, ApprovalModal, COMMANDS, CompletionKind, InputState, Overlay,
-    RunState, SessionPicker, Theme, TranscriptView, diff, keymap,
+    RunState, SessionPicker, Theme, TodoEntry, TodoState, TranscriptView, diff, keymap,
     text::{self, display_width, wrap_spans},
     tools,
     transcript::SPINNER,
@@ -19,6 +19,8 @@ use crate::{
 
 /// Rows the editor may occupy before it scrolls.
 const MAX_INPUT_ROWS: usize = 8;
+/// Tasks listed in the expanded task panel; the rest are counted.
+const MAX_TODO_ROWS: usize = 6;
 /// Rows of a completion popup.
 const MAX_POPUP_ROWS: usize = 8;
 
@@ -43,8 +45,10 @@ pub fn draw(
     let input_height = if bordered { layout.rows.len().min(max_rows) as u16 + 2 } else { 1 };
     let status_height = u16::from(area.height >= 4);
     let queue_height = if area.height >= 12 { state.queued().len().min(3) as u16 } else { 0 };
+    let todo_height = todo_panel_height(state, area.height);
     let areas = Layout::vertical([
         Constraint::Min(0),
+        Constraint::Length(todo_height),
         Constraint::Length(queue_height),
         Constraint::Length(input_height),
         Constraint::Length(status_height),
@@ -52,10 +56,12 @@ pub fn draw(
     .split(area);
 
     view.draw(frame, areas[0], state);
-    draw_queue(frame, areas[1], state, &theme);
-    let cursor = draw_input(frame, areas[2], state, &layout, bordered, &theme);
-    draw_status(frame, areas[3], state, &theme);
-    draw_completion(frame, area, areas[2], state, &theme);
+    draw_todos(frame, areas[1], state, &theme);
+    state.set_todo_rows(areas[1].y, areas[1].height);
+    draw_queue(frame, areas[2], state, &theme);
+    let cursor = draw_input(frame, areas[3], state, &layout, bordered, &theme);
+    draw_status(frame, areas[4], state, &theme);
+    draw_completion(frame, area, areas[3], state, &theme);
 
     let modal_cursor = if let Some(modal) = state.approval() {
         Some(draw_approval(frame, area, modal, &theme))
@@ -120,6 +126,119 @@ pub(crate) fn layout_input(input: &InputState, width: usize) -> InputLayout {
         offset += 1;
     }
     InputLayout { rows, cursor: position }
+}
+
+/// Rows the task panel takes: none without tasks or on a tiny screen, one when
+/// collapsed or finished, otherwise a header plus up to [`MAX_TODO_ROWS`] tasks.
+fn todo_panel_height(state: &AppState, screen_height: u16) -> u16 {
+    let counts = state.todo_counts();
+    if counts.total() == 0 || screen_height < 10 {
+        return 0;
+    }
+    let finished = counts.completed == counts.total();
+    if state.todos_collapsed() || finished || screen_height < 16 {
+        return 1;
+    }
+    1 + counts.total().min(MAX_TODO_ROWS) as u16
+}
+
+/// The first task shown so that the task in progress (or, failing that, the next
+/// pending one) is inside a window of `rows` tasks, with one finished task above it
+/// for context when there is room.
+fn todo_window_start(todos: &[TodoEntry], rows: usize) -> usize {
+    let focus = todos
+        .iter()
+        .position(|todo| todo.state == TodoState::InProgress)
+        .or_else(|| todos.iter().position(|todo| todo.state == TodoState::Pending))
+        .unwrap_or(0);
+    focus.saturating_sub(1).min(todos.len().saturating_sub(rows))
+}
+
+fn draw_todos(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let width = usize::from(area.width);
+    let todos = state.todos();
+    let counts = state.todo_counts();
+    let total = counts.total();
+    let finished = counts.completed == total;
+    let mut summary = format!("{}/{total} done", counts.completed);
+    if counts.in_progress > 0 {
+        summary.push_str(&format!(" · {} in progress", counts.in_progress));
+    }
+    if counts.pending > 0 {
+        summary.push_str(&format!(" · {} pending", counts.pending));
+    }
+    let glyph = |state: TodoState| match state {
+        TodoState::Pending => ("☐", theme.dim),
+        TodoState::InProgress => ("▸", theme.tool_running),
+        TodoState::Completed => ("✓", theme.tool_ok),
+    };
+
+    let mut header = vec![
+        Span::styled(if finished { " ✓ " } else { " ☰ " }, theme.tool_ok),
+        Span::styled("Tasks ", theme.tool_name),
+        Span::styled(summary, theme.dim),
+    ];
+    let mut lines = Vec::new();
+    if area.height == 1 {
+        // One line: the counts and whatever is being worked on right now.
+        let current = todos
+            .iter()
+            .find(|todo| todo.state == TodoState::InProgress)
+            .or_else(|| todos.iter().find(|todo| todo.state == TodoState::Pending));
+        if let Some(current) = current.filter(|_| !finished) {
+            let (mark, style) = glyph(current.state);
+            header.push(Span::styled(format!(" · {mark} "), style));
+            let room = width.saturating_sub(text::spans_width(&header));
+            header.push(Span::styled(
+                text::truncate(&text::sanitize(&current.content), room),
+                theme.text,
+            ));
+        }
+        lines.push(Line::from(header));
+    } else {
+        let hint = " alt+t to collapse";
+        if text::spans_width(&header) + display_width(hint) < width {
+            header.push(Span::styled(hint, theme.dim));
+        }
+        lines.push(Line::from(header));
+        let rows = usize::from(area.height) - 1;
+        let start = todo_window_start(todos, rows);
+        for (index, todo) in todos.iter().enumerate().skip(start).take(rows) {
+            let (mark, style) = glyph(todo.state);
+            // The last row says how many tasks follow instead of cutting silently.
+            let after = total - index - 1;
+            let more = if index + 1 == start + rows && after > 0 {
+                format!(" (+{after} more)")
+            } else {
+                String::new()
+            };
+            let room = width.saturating_sub(5 + display_width(&more));
+            let content_style = match todo.state {
+                TodoState::Pending => theme.text,
+                TodoState::InProgress => theme.tool_name,
+                TodoState::Completed => theme.dim,
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("   {mark} "), style),
+                Span::styled(text::truncate(&text::sanitize(&todo.content), room), content_style),
+                Span::styled(more, theme.dim),
+            ]));
+        }
+    }
+    let lines: Vec<Line<'static>> = lines
+        .into_iter()
+        .map(|line| {
+            if text::spans_width(&line.spans) > width {
+                Line::styled(text::truncate(&text::line_text(&line), width), theme.dim)
+            } else {
+                line
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn draw_queue(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
@@ -800,6 +919,80 @@ mod tests {
         for width in [8, 14, 20] {
             let rows = screen(&mut state, width, 5);
             assert!(rows[4].starts_with(" accept"), "{width}: {rows:?}");
+        }
+    }
+
+    fn with_todos(statuses: &[&str]) -> (Session, AppState) {
+        let (session, mut state) = state();
+        let todos: Vec<serde_json::Value> = statuses
+            .iter()
+            .enumerate()
+            .map(|(n, status)| json!({"id": n.to_string(), "content": format!("Task number {n}"), "status": status}))
+            .collect();
+        let call = ToolCall::new("todo_write", json!({"todos": todos.clone()}));
+        let mut result = harness_core::ToolResult::success(call.id.clone(), "Todos");
+        result.structured = json!({"todos": todos});
+        state.apply(Event::new(session.id, 1, EventKind::ToolCallStarted(call)));
+        state.apply(Event::new(session.id, 2, EventKind::ToolCallFinished(result)));
+        (session, state)
+    }
+
+    #[test]
+    fn the_task_panel_is_pinned_above_the_editor_with_counts() {
+        let (_, mut state) = with_todos(&["completed", "in_progress", "pending"]);
+        let rows = screen(&mut state, 70, 20);
+        assert_eq!(rows[0], "☑ todo_write 3 tasks · 1 done  ✓ 0ms", "the card stays compact");
+        assert_eq!(rows[1], "", "its output is in the panel, not repeated");
+        assert!(rows[12].starts_with(" ☰ Tasks 1/3 done · 1 in progress · 1 pending"), "{rows:#?}");
+        assert!(rows[12].ends_with("alt+t to collapse"));
+        assert_eq!(rows[13], "   ✓ Task number 0");
+        assert_eq!(rows[14], "   ▸ Task number 1");
+        assert_eq!(rows[15], "   ☐ Task number 2");
+        assert!(rows[16].starts_with('╭'), "the editor follows directly");
+
+        state.toggle_todos();
+        let rows = screen(&mut state, 70, 20);
+        assert_eq!(rows[15], " ☰ Tasks 1/3 done · 1 in progress · 1 pending · ▸ Task number 1");
+        assert!(rows[16].starts_with('╭'));
+
+        // With no tasks the panel takes no room at all.
+        let (_, mut empty) = state_without_todos();
+        let rows = screen(&mut empty, 70, 20);
+        assert!(!rows.join("\n").contains("Tasks"));
+        assert!(rows[16].starts_with('╭'));
+    }
+
+    fn state_without_todos() -> (Session, AppState) {
+        with_todos(&[])
+    }
+
+    #[test]
+    fn long_task_lists_show_a_window_around_the_current_task() {
+        let mut statuses = vec!["completed"; 5];
+        statuses.push("in_progress");
+        statuses.extend(["pending"; 6]);
+        let (_, mut state) = with_todos(&statuses);
+        let rows = screen(&mut state, 60, 24);
+        let header = rows.iter().position(|row| row.contains("Tasks 5/12 done")).unwrap();
+        assert_eq!(rows[header + 1], "   ✓ Task number 4", "one finished task for context");
+        assert_eq!(rows[header + 2], "   ▸ Task number 5");
+        assert_eq!(rows[header + MAX_TODO_ROWS], "   ☐ Task number 9 (+2 more)");
+        assert!(rows[header + MAX_TODO_ROWS + 1].starts_with('╭'));
+
+        // A finished list shrinks to one line; small screens get one line or none.
+        let (_, mut done) = with_todos(&["completed", "completed"]);
+        let rows = screen(&mut done, 60, 24);
+        assert_eq!(rows[19], " ✓ Tasks 2/2 done");
+        let rows = screen(&mut state, 60, 12);
+        assert!(
+            rows[7].starts_with(" ☰ Tasks 5/12 done") && rows[7].ends_with("▸ Task num…"),
+            "{rows:#?}"
+        );
+        assert!(!screen(&mut state, 60, 9).join("\n").contains("Tasks 5/12"));
+        for width in 0..40 {
+            for height in 0..22 {
+                screen(&mut state, width, height);
+            }
         }
     }
 
