@@ -20,8 +20,8 @@ use async_trait::async_trait;
 use harness_core::{Event, Session, SessionId};
 
 use crate::{
-    JournalIssue, SessionStore, SessionSummary, StoreError,
-    journal::{LastRecord, inspect_tail, read_journal_records},
+    JournalIssue, JournalRead, SessionStore, SessionSummary, StoreError,
+    journal::{LastRecord, inspect_tail, read_journal, read_journal_records},
 };
 
 pub(crate) const SNAPSHOT_FILE: &str = "session.json";
@@ -103,6 +103,21 @@ impl FileSessionStore {
     pub async fn flush(&self) -> Result<(), StoreError> {
         let shared = Arc::clone(&self.shared);
         blocking(move || shared.flush_all()).await
+    }
+
+    /// Reads and validates a session's event log without failing on damage.
+    ///
+    /// [`SessionStore::events`] quietly drops a torn final record and fails on
+    /// any other damage. This returns the readable prefix together with what,
+    /// if anything, stopped the read: a torn final record, a record that is
+    /// not an event, or a sequence that is not contiguous from 1. The log is
+    /// never modified.
+    pub async fn journal(&self, id: SessionId) -> Result<JournalRead, StoreError> {
+        let shared = Arc::clone(&self.shared);
+        let events_path = self.events_path(id);
+        let snapshot_path = self.snapshot_path(id);
+        blocking(move || Ok(read_journal(&shared.read_log(id, &events_path, &snapshot_path)?)))
+            .await
     }
 
     fn session_dir(&self, id: SessionId) -> PathBuf {
@@ -808,12 +823,14 @@ impl Shared {
         Ok(armed.then_some(log))
     }
 
-    fn events(
+    /// Reads the session's whole log, buffered deltas included. A session
+    /// that exists but has no log yet reads as empty.
+    fn read_log(
         &self,
         session: SessionId,
         events_path: &Path,
         snapshot_path: &Path,
-    ) -> Result<Vec<Event>, StoreError> {
+    ) -> Result<Vec<u8>, StoreError> {
         let cached = lock(&self.logs).entries.get(&session).map(|entry| Arc::clone(&entry.log));
         // Held across the read so this store's own appends cannot interleave.
         let mut guard = cached.as_ref().map(|log| lock(log));
@@ -822,23 +839,45 @@ impl Shared {
         {
             log.flush()?;
         }
-        let bytes = match fs::read(events_path) {
-            Ok(bytes) => bytes,
+        match fs::read(events_path) {
+            Ok(bytes) => Ok(bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return match snapshot_path.try_exists() {
+                match snapshot_path.try_exists() {
                     Ok(true) => Ok(Vec::new()),
                     Ok(false) => Err(StoreError::NotFound(session)),
                     Err(error) => Err(StoreError::io(snapshot_path, error)),
-                };
+                }
             }
-            Err(error) => return Err(StoreError::io(events_path, error)),
-        };
-        drop(guard);
-        bytes
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_slice(line).map_err(StoreError::from))
-            .collect()
+            Err(error) => Err(StoreError::io(events_path, error)),
+        }
+    }
+
+    fn events(
+        &self,
+        session: SessionId,
+        events_path: &Path,
+        snapshot_path: &Path,
+    ) -> Result<Vec<Event>, StoreError> {
+        let bytes = self.read_log(session, events_path, snapshot_path)?;
+        let journal = read_journal_records(&bytes);
+        match journal.recovery {
+            None => Ok(journal.events),
+            // An append that a crash interrupted, or one another process is
+            // in the middle of. Its caller was never told the event was
+            // stored, so the events before it are the whole log.
+            Some(issue @ JournalIssue::TruncatedFinalLine { .. }) => {
+                tracing::warn!(
+                    %session,
+                    path = %events_path.display(),
+                    %issue,
+                    "ignoring a partially written record at the end of the event log"
+                );
+                Ok(journal.events)
+            }
+            Some(issue) => {
+                Err(StoreError::CorruptJournal { session, path: events_path.to_owned(), issue })
+            }
+        }
     }
 
     /// Sequence of the last event in the session's log, or `None` when that
@@ -1181,11 +1220,13 @@ mod tests {
         lock(&faults).fail_write_after = Some(7);
         let failed = store.append(&durable(&session, 2)).await;
         assert!(matches!(failed, Err(StoreError::Io { .. })));
-        // The torn bytes stay on disk until the next write removes them.
+        // The torn bytes stay on disk until the next write removes them; a
+        // reader already ignores them.
         assert_eq!(
             log_bytes(&store, &session).len(),
             lines(std::slice::from_ref(&first)).len() + 7
         );
+        assert_eq!(store.events(session.id).await.unwrap(), vec![first.clone()]);
 
         let retried = durable(&session, 2);
         store.append(&retried).await.unwrap();
