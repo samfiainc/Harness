@@ -1,6 +1,6 @@
 [package]
 name = "harness-lsp"
-description = "Async Language Server Protocol client for Harness"
+description = "Language-server management, diagnostics, and navigation tools for Harness"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

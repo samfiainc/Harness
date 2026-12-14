@@ -1,4 +1,12 @@
-//! Async Language Server Protocol client.
+//! Language-server integration for Harness.
+//!
+//! [`LspManager`] runs the right language server for each file, keeps it in
+//! sync with the files on disk, and answers diagnostics and navigation queries
+//! in workspace coordinates. [`lsp_tools`] exposes that to the model, and
+//! [`LspManager::diagnostics_after_edit`] is the hook a runtime calls after an
+//! edit. [`LspClient`] is the underlying single-server protocol client.
+//!
+//! See the crate README for configuration and behaviour.
 
 #![forbid(unsafe_code)]
 
