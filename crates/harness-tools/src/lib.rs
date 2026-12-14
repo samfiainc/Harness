@@ -101,6 +101,17 @@ pub use write_file::WriteFile;
 /// [`SessionToolState`]. To share or inspect that state, build the registry yourself and
 /// register [`session_tools`] with your own state.
 pub fn standard_registry() -> ToolRegistry {
+    registry_with_state(SessionToolState::default())
+}
+
+/// The standard tools, with the shell tools and per-session tools sharing
+/// `state`: its shell configuration (including any sandbox), background
+/// processes, and task list.
+///
+/// When the shell is sandboxed, the direct-argv `run_command` tool is left
+/// out: it spawns processes without the shell, so it would not be confined.
+pub fn registry_with_state(state: SessionToolState) -> ToolRegistry {
+    let sandboxed = state.shell.sandbox_backend().is_some();
     let mut registry = ToolRegistry::new();
     registry.register(ApplyPatch).expect("apply_patch registration");
     registry.register(ListFiles).expect("list_files registration");
@@ -112,8 +123,10 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(MultiEdit).expect("multi_edit registration");
     registry.register(DeleteFile).expect("delete_file registration");
     registry.register(MoveFile).expect("move_file registration");
-    registry.register(RunCommand).expect("run_command registration");
-    registry.register(Bash::default()).expect("bash registration");
+    if !sandboxed {
+        registry.register(RunCommand).expect("run_command registration");
+    }
+    registry.register(Bash::new(state.shell.clone())).expect("bash registration");
     registry.register(SearchContent).expect("search_content registration");
     registry.register(Glob).expect("glob registration");
     registry.register(RepositoryMap).expect("repository_map registration");
@@ -125,7 +138,7 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(GitBranch).expect("git_branch registration");
     registry.register(GitCommit).expect("git_commit registration");
     registry.register(WebFetch::new()).expect("web_fetch registration");
-    for tool in session_tools(SessionToolState::default()) {
+    for tool in session_tools(state) {
         registry.register_shared(tool).expect("session tool registration");
     }
     // Classification only applies to registered tools, so it comes last.
