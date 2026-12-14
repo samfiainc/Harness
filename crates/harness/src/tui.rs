@@ -2,16 +2,18 @@
 
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
 use anyhow::Result;
 use async_trait::async_trait;
 use harness_core::ToolCallId;
+use harness_ext::CommandCatalog;
 use harness_runtime::{ApprovalHandler, ApprovalRequest, ApprovalResponse};
 use harness_tui::{
-    ApprovalChoice, ApprovalDeliveryError, ApprovalResponder, CheckpointCommands, ThemeName,
-    TuiOptions,
+    ApprovalChoice, ApprovalDeliveryError, ApprovalResponder, CheckpointCommands, CustomCommands,
+    ThemeName, TuiOptions,
 };
 use tokio::sync::oneshot;
 
@@ -114,6 +116,28 @@ impl ApprovalResponder for ApprovalBridge {
     }
 }
 
+/// The user's and project's slash commands, offered in the UI's completion
+/// popup and expanded into prompts when submitted.
+struct ProjectCommands {
+    catalog: CommandCatalog,
+    workspace: PathBuf,
+}
+
+impl CustomCommands for ProjectCommands {
+    fn list(&self) -> Vec<(String, String)> {
+        self.catalog
+            .commands()
+            .iter()
+            .map(|command| (command.name.clone(), command.description.clone()))
+            .collect()
+    }
+
+    fn expand(&self, line: &str) -> Option<Result<String, String>> {
+        let expanded = self.catalog.expand_input(line.trim(), &self.workspace)?;
+        Some(expanded.map(|command| command.prompt).map_err(|error| error.to_string()))
+    }
+}
+
 /// Run the terminal UI until the user quits.
 pub async fn run(
     app: &App,
@@ -130,7 +154,11 @@ pub async fn run(
         .with_context_window(app.context_window)
         .with_mouse(mouse)
         .with_command_handler(Arc::new(CheckpointCommands::new(app.data_dir.join("checkpoints"))))
-        .with_approval_responder(bridge);
+        .with_approval_responder(bridge)
+        .with_custom_commands(Arc::new(ProjectCommands {
+            catalog: app.commands.clone(),
+            workspace: app.workspace.clone(),
+        }));
     harness_tui::run(app.agent.clone(), session, options).await
 }
 
@@ -200,6 +228,29 @@ mod tests {
         waiting.abort();
         let _ = waiting.await;
         assert!(bridge.slots().is_empty(), "the abandoned slot is removed");
+    }
+
+    #[test]
+    fn project_commands_are_listed_and_expanded_for_the_ui() {
+        let workspace = tempfile::tempdir().unwrap();
+        let directory = workspace.path().join(".harness/commands");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("review.md"),
+            "---\ndescription: Review a file.\n---\nReview $ARGUMENTS carefully.\n",
+        )
+        .unwrap();
+        let (catalog, diagnostics) = CommandCatalog::discover(workspace.path(), None);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let commands = ProjectCommands { catalog, workspace: workspace.path().to_path_buf() };
+
+        assert_eq!(commands.list(), [("review".to_owned(), "Review a file.".to_owned())]);
+        assert_eq!(
+            commands.expand("/review src/lib.rs").unwrap().unwrap().trim(),
+            "Review src/lib.rs carefully."
+        );
+        assert!(commands.expand("/unknown").is_none());
+        assert!(commands.expand("plain text").is_none());
     }
 
     #[test]
