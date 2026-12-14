@@ -130,6 +130,8 @@ impl Server {
             .fallback(not_found)
             .method_not_allowed_fallback(method_not_allowed)
             .layer(DefaultBodyLimit::max(config.max_body_bytes))
+            // Outermost: nothing, not even a 404, is answered before the guard.
+            .layer(middleware::from_fn_with_state(self.clone(), crate::security::guard))
             .with_state(self.clone())
     }
 }

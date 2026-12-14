@@ -16,6 +16,7 @@ mod feed;
 mod routes;
 mod runs;
 mod seams;
+mod security;
 mod server;
 mod sse;
 mod ws;
@@ -33,5 +34,6 @@ pub use seams::{
     InMemoryApprovalGateway, InMemoryRunController, RunControlError, RunController, SessionDeleter,
     TombstoneDeleter,
 };
+pub use security::WS_BEARER_PROTOCOL_PREFIX;
 pub use server::{Server, ServerBuilder};
 pub use ws::WS_PROTOCOL;

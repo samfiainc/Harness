@@ -62,6 +62,10 @@ impl Fixture {
         self.agent.create_session(self.workspace().to_path_buf()).await.unwrap()
     }
 
+    pub async fn store_is_empty(&self) -> bool {
+        self.store.list().await.unwrap().is_empty()
+    }
+
     pub async fn get(&self, uri: &str) -> (StatusCode, Value) {
         response_json(self.send(request("GET", uri)).await).await
     }
