@@ -340,6 +340,11 @@ impl LspManager {
         };
 
         match self.start(definition, root).await {
+            Ok(client) if self.inner.shut_down.load(Ordering::SeqCst) => {
+                // The manager was shut down while this server was starting.
+                let _ = client.shutdown().await;
+                Err(LspError::Unavailable("the LSP manager has been shut down".to_owned()))
+            }
             Ok(client) => {
                 let running = Arc::new(Running {
                     id: definition.id.clone(),
