@@ -210,10 +210,10 @@ Where they work:
 
 - In `harness chat`, type the command at the prompt. `/help` lists custom commands under the built-in ones.
 - As the first message: `harness chat "/review 42"`.
-- **Not** in the terminal UI, which answers `✗ unknown command /review — type /help to list commands`. See [known issues](KNOWN_ISSUES.md#custom-slash-commands-do-not-work-in-the-terminal-ui).
+- In the terminal UI, type the command at the prompt; it is listed in the `/` popup and in `/help`.
 - **Not** in `harness run`. `harness run "/review 42"` sends the literal text `/review 42` to the model.
 
-A built-in command wins over a custom one with the same name, so a file named `help.md`, `mode.md`, `new.md`, `status.md`, `undo.md`, or `quit.md` is unreachable in `chat`. An unknown command is not sent to the model:
+A built-in command wins over a custom one with the same name, so a file named `help.md`, `mode.md`, `new.md`, `status.md`, `undo.md`, or `quit.md` is unreachable in `chat` and in the terminal UI. An unknown command is not sent to the model:
 
 ```text
 ? unknown command /nosuch; try /help

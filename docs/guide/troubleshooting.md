@@ -135,7 +135,7 @@ A hook blocks only by exiting with status `2` or printing `{"decision": "block"}
 
 - Harness reads the workspace directory only; it does not look in parent directories. Start it from the directory that holds `AGENTS.md` and `.harness/`.
 - Startup prints `extensions: …` for every file it skipped, with the reason.
-- Custom slash commands work in `harness chat` only, not in the terminal UI or `harness run`. ([Known issue](KNOWN_ISSUES.md#custom-slash-commands-do-not-work-in-the-terminal-ui).)
+- Custom slash commands work in `harness chat` and the terminal UI, not in `harness run`, which sends the text as written.
 - A skill needs a `description` in its front matter.
 
 ## Sandbox
