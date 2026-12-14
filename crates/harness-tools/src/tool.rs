@@ -1,0 +1,88 @@
+use std::{sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use harness_core::{ToolCall, ToolResult, ToolSpec};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::{ToolError, Workspace};
+
+#[derive(Clone, Debug)]
+pub struct ToolOutput {
+    pub output: String,
+    pub structured: Value,
+    pub truncated: bool,
+}
+
+impl ToolOutput {
+    #[must_use]
+    pub fn text(output: impl Into<String>) -> Self {
+        Self { output: output.into(), structured: Value::Null, truncated: false }
+    }
+
+    #[must_use]
+    pub fn with_structured(mut self, structured: Value) -> Self {
+        self.structured = structured;
+        self
+    }
+
+    #[must_use]
+    pub fn truncated(mut self, truncated: bool) -> Self {
+        self.truncated = truncated;
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolContext {
+    pub workspace: Workspace,
+    pub cancellation: CancellationToken,
+    pub timeout: Duration,
+    pub max_output_bytes: usize,
+}
+
+impl ToolContext {
+    #[must_use]
+    pub fn new(workspace: Workspace) -> Self {
+        Self {
+            workspace,
+            cancellation: CancellationToken::new(),
+            timeout: Duration::from_secs(120),
+            max_output_bytes: 128 * 1024,
+        }
+    }
+}
+
+#[async_trait]
+pub trait Tool: Send + Sync + 'static {
+    fn spec(&self) -> ToolSpec;
+
+    async fn execute(
+        &self,
+        arguments: Value,
+        context: &ToolContext,
+    ) -> Result<ToolOutput, ToolError>;
+}
+
+pub type SharedTool = Arc<dyn Tool>;
+
+pub(crate) fn arguments<T: serde::de::DeserializeOwned>(
+    value: Value,
+    tool: &str,
+) -> Result<T, ToolError> {
+    serde_json::from_value(value).map_err(|error| ToolError::invalid(tool, error))
+}
+
+pub(crate) fn result_from(output: Result<ToolOutput, ToolError>, call: &ToolCall) -> ToolResult {
+    match output {
+        Ok(output) => ToolResult {
+            call_id: call.id.clone(),
+            output: output.output,
+            structured: output.structured,
+            is_error: false,
+            duration: Duration::ZERO,
+            truncated: output.truncated,
+        },
+        Err(error) => ToolResult::failure(call.id.clone(), error.to_string()),
+    }
+}
