@@ -6,9 +6,6 @@
 //! view of the text that maps every match back to exact original byte offsets) and, when no safe
 //! match exists, explain the failure by locating the closest region of the file.
 
-// Consumers land in the following commits.
-#![allow(dead_code)]
-
 use std::{borrow::Cow, collections::HashMap, ops::Range, path::Path};
 
 use ignore::WalkBuilder;
