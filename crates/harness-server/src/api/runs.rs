@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{State, rejection::JsonRejection},
     http::{StatusCode, header::LOCATION},
     response::IntoResponse,
 };
@@ -9,7 +9,7 @@ use harness_runtime::RunReport;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::{json, run_id, session_id};
+use super::{ApiPath, json, run_id, session_id};
 use crate::{ApiError, RunView, Server};
 
 /// Body of `POST /v1/sessions/{session_id}/runs` and the legacy admissions route.
@@ -60,7 +60,7 @@ impl Server {
 
 pub(crate) async fn start(
     State(server): State<Server>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     request: Result<Json<AdmissionRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let id = session_id(&id)?;
@@ -72,14 +72,14 @@ pub(crate) async fn start(
 
 pub(crate) async fn show(
     State(server): State<Server>,
-    Path((id, run)): Path<(String, String)>,
+    ApiPath((id, run)): ApiPath<(String, String)>,
 ) -> Result<Json<RunView>, ApiError> {
     Ok(Json(server.run_status(session_id(&id)?, run_id(&run)?).await?))
 }
 
 pub(crate) async fn cancel(
     State(server): State<Server>,
-    Path((id, run)): Path<(String, String)>,
+    ApiPath((id, run)): ApiPath<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     let view = server.cancel_run(session_id(&id)?, run_id(&run)?).await?;
     Ok((StatusCode::ACCEPTED, Json(view)))
@@ -89,7 +89,7 @@ pub(crate) async fn cancel(
 /// disconnects or the route times out, the run is cancelled.
 pub(crate) async fn admit(
     State(server): State<Server>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     request: Result<Json<AdmissionRequest>, JsonRejection>,
 ) -> Result<Json<AdmissionResponse>, ApiError> {
     let id = session_id(&id)?;

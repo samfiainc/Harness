@@ -8,17 +8,43 @@ pub(crate) mod transcript;
 use axum::{
     Json,
     extract::{
-        Query,
+        FromRequestParts, Path, Query,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::StatusCode,
+    http::{StatusCode, request::Parts},
 };
 use harness_core::{RunId, SessionId};
+use serde::de::DeserializeOwned;
 
 use crate::ApiError;
 
 pub(crate) const DEFAULT_PAGE_SIZE: usize = 50;
 pub(crate) const MAX_PAGE_SIZE: usize = 200;
+
+/// Path parameters, with undecodable paths reported as a problem document
+/// instead of the framework's plain-text rejection.
+pub(crate) struct ApiPath<T>(pub(crate) T);
+
+impl<S, T> FromRequestParts<S> for ApiPath<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Self(value)),
+            Err(rejection) => {
+                tracing::debug!(%rejection, "path parameters rejected");
+                Err(ApiError::bad_request(
+                    "invalid_path",
+                    "the request path contains a segment that could not be decoded",
+                ))
+            }
+        }
+    }
+}
 
 pub(crate) fn session_id(value: &str) -> Result<SessionId, ApiError> {
     value

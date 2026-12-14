@@ -2,14 +2,14 @@
 
 use axum::{
     Json,
-    extract::{Path, State, rejection::JsonRejection},
+    extract::{State, rejection::JsonRejection},
     http::StatusCode,
     response::IntoResponse,
 };
 use harness_core::{RunId, SessionId, ToolCallId};
 use serde::{Deserialize, Serialize};
 
-use super::{json, run_id, session_id};
+use super::{ApiPath, json, run_id, session_id};
 use crate::{
     ApiError, ApprovalGatewayError, ApprovalResponse, ApprovalVerdict, RunControlError, Server,
 };
@@ -130,7 +130,7 @@ impl Server {
 
 pub(crate) async fn respond(
     State(server): State<Server>,
-    Path((id, call)): Path<(String, String)>,
+    ApiPath((id, call)): ApiPath<(String, String)>,
     request: Result<Json<ApprovalRequest>, JsonRejection>,
 ) -> Result<Json<ApprovalReceipt>, ApiError> {
     let (id, call) = (session_id(&id)?, call_id(&call)?);
@@ -139,7 +139,7 @@ pub(crate) async fn respond(
 
 pub(crate) async fn pending(
     State(server): State<Server>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<PendingApprovals>, ApiError> {
     let id = session_id(&id)?;
     server.load_session(id).await?;
@@ -150,7 +150,7 @@ pub(crate) async fn pending(
 
 pub(crate) async fn steer(
     State(server): State<Server>,
-    Path((id, run)): Path<(String, String)>,
+    ApiPath((id, run)): ApiPath<(String, String)>,
     request: Result<Json<SteerRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let (id, run) = (session_id(&id)?, run_id(&run)?);

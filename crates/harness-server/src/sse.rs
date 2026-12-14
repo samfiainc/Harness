@@ -8,7 +8,7 @@
 use std::convert::Infallible;
 
 use axum::{
-    extract::{Path, Query, State, rejection::QueryRejection},
+    extract::{Query, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode, header::ACCEPT},
     response::{
         IntoResponse, Response, Sse,
@@ -22,7 +22,7 @@ use serde_json::json;
 
 use crate::{
     ApiError, Server,
-    api::{self, query, session_id},
+    api::{self, ApiPath, query, session_id},
     feed::{FeedItem, GlobalFeed, SessionFeed, event_name},
 };
 
@@ -34,7 +34,7 @@ pub(crate) struct StreamQuery {
 /// `GET /v1/sessions/{session_id}/stream`
 pub(crate) async fn session_stream(
     State(server): State<Server>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     headers: HeaderMap,
     params: Result<Query<StreamQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
@@ -91,7 +91,7 @@ pub(crate) async fn global_stream(State(server): State<Server>) -> Response {
 /// is what this path served before `/stream` existed.
 pub(crate) async fn session_events(
     state: State<Server>,
-    path: Path<String>,
+    path: ApiPath<String>,
     headers: HeaderMap,
     params: Result<Query<api::transcript::EventsQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {

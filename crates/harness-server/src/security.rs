@@ -21,8 +21,8 @@ use axum::{
         header::{
             ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
             ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
-            ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, CACHE_CONTROL, HOST, ORIGIN,
-            SEC_WEBSOCKET_PROTOCOL, VARY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+            ACCESS_CONTROL_REQUEST_METHOD, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST,
+            ORIGIN, SEC_WEBSOCKET_PROTOCOL, VARY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
         },
     },
     middleware::Next,
@@ -199,8 +199,42 @@ fn websocket_protocol_token(headers: &HeaderMap) -> Option<&[u8]> {
         })
 }
 
+/// Replace any error the framework produced on its own (for example an
+/// extractor rejection) with a problem document, so clients only ever have
+/// to understand one error shape. The original body is logged, not forwarded.
+fn normalize(response: Response) -> Response {
+    let status = response.status();
+    let is_problem = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes() == crate::PROBLEM_CONTENT_TYPE.as_bytes());
+    if is_problem || !(status.is_client_error() || status.is_server_error()) {
+        return response;
+    }
+    let (code, detail) = match status {
+        StatusCode::NOT_FOUND => ("route_not_found", "the requested route does not exist"),
+        StatusCode::METHOD_NOT_ALLOWED => {
+            ("method_not_allowed", "the route does not support this HTTP method")
+        }
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            ("payload_too_large", "the request body exceeds the configured limit")
+        }
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+            ("unsupported_media_type", "the request body must be application/json")
+        }
+        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
+            ("request_timeout", "the request exceeded the server time limit")
+        }
+        status if status.is_client_error() => ("bad_request", "the request could not be processed"),
+        _ => ("internal_error", "the server could not complete the request"),
+    };
+    tracing::debug!(%status, code, "normalised a non-problem error response");
+    ApiError::new(status, code, detail).into_response()
+}
+
 /// Add CORS headers for an allowed origin and conservative defaults to every response.
-fn harden(mut response: Response, origin: Option<HeaderValue>) -> Response {
+fn harden(response: Response, origin: Option<HeaderValue>) -> Response {
+    let mut response = normalize(response);
     let headers = response.headers_mut();
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     if !headers.contains_key(CACHE_CONTROL) {
@@ -252,6 +286,31 @@ mod tests {
         assert_eq!(websocket_protocol_token(&split), Some(&b"tok456"[..]));
         let none = headers(&[("sec-websocket-protocol", "harness.v1")]);
         assert_eq!(websocket_protocol_token(&none), None);
+    }
+
+    #[test]
+    fn framework_errors_are_normalised_into_problems() {
+        for (status, code) in [
+            (StatusCode::BAD_REQUEST, "bad_request"),
+            (StatusCode::NOT_FOUND, "route_not_found"),
+            (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+            (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+            (StatusCode::IM_A_TEAPOT, "bad_request"),
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            (StatusCode::BAD_GATEWAY, "internal_error"),
+        ] {
+            let leaked = "internal detail that must not be forwarded";
+            let response = normalize((status, leaked).into_response());
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[CONTENT_TYPE], crate::PROBLEM_CONTENT_TYPE);
+            let error = ApiError::new(status, code, "");
+            assert_eq!(error.code(), code);
+        }
+        // Successful responses and existing problems pass through untouched.
+        let ok = normalize((StatusCode::OK, "fine").into_response());
+        assert_eq!(ok.headers()[CONTENT_TYPE], "text/plain; charset=utf-8");
+        let problem = ApiError::conflict("session_busy", "busy").into_response();
+        assert_eq!(normalize(problem).status(), StatusCode::CONFLICT);
     }
 
     #[test]

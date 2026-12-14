@@ -2,7 +2,7 @@
 
 use axum::{
     Json,
-    extract::{Path, Query, State, rejection::QueryRejection},
+    extract::{Query, State, rejection::QueryRejection},
     http::{
         HeaderMap, HeaderValue, StatusCode,
         header::{CONTENT_TYPE, LOCATION},
@@ -13,7 +13,7 @@ use harness_core::{Event, Message, Session, SessionId, SessionStatus};
 use harness_runtime::{ExportOptions, NoRedaction, export_json, export_markdown, fork_session};
 use serde::{Deserialize, Serialize};
 
-use super::{page_size, query, session_id};
+use super::{ApiPath, page_size, query, session_id};
 use crate::{ApiError, Server, feed::validate_cursor, sse::replay_cursor};
 
 #[derive(Debug, Default, Deserialize)]
@@ -35,7 +35,7 @@ pub(crate) struct MessagesResponse {
 /// consumed, so it stays valid as the transcript grows.
 pub(crate) async fn messages(
     State(server): State<Server>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     params: Result<Query<MessagesQuery>, QueryRejection>,
 ) -> Result<Json<MessagesResponse>, ApiError> {
     let id = session_id(&id)?;
@@ -81,7 +81,7 @@ pub(crate) struct EventsResponse {
 /// Durable events with a sequence greater than `after`, oldest first.
 pub(crate) async fn events(
     State(server): State<Server>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     params: Result<Query<EventsQuery>, QueryRejection>,
 ) -> Result<Json<EventsResponse>, ApiError> {
     let id = session_id(&id)?;
@@ -107,7 +107,7 @@ pub(crate) struct ForkResponse {
 /// Copy a session and its history into a new, independent session.
 pub(crate) async fn fork(
     State(server): State<Server>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let id = session_id(&id)?;
     server.load_session(id).await?;
@@ -140,7 +140,7 @@ pub(crate) struct ExportQuery {
 /// into side files: the response is self-contained.
 pub(crate) async fn export(
     State(server): State<Server>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
     params: Result<Query<ExportQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     let id = session_id(&id)?;

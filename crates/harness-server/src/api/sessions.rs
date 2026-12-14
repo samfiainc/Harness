@@ -3,7 +3,7 @@ use std::path::{Path as FsPath, PathBuf};
 use axum::{
     Json,
     extract::{
-        Path, Query, State,
+        Query, State,
         rejection::{JsonRejection, QueryRejection},
     },
     http::{StatusCode, header::LOCATION},
@@ -14,7 +14,7 @@ use harness_core::{Session, SessionId, SessionStatus};
 use harness_runtime::{SessionSummary, StoreError};
 use serde::{Deserialize, Serialize};
 
-use super::{json, page_size, query, session_id};
+use super::{ApiPath, json, page_size, query, session_id};
 use crate::{ApiError, Server};
 
 #[derive(Debug, Deserialize)]
@@ -171,14 +171,14 @@ impl WorkspaceFilter {
 
 pub(crate) async fn show(
     State(server): State<Server>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<Json<Session>, ApiError> {
     Ok(Json(server.load_session(session_id(&id)?).await?))
 }
 
 pub(crate) async fn delete(
     State(server): State<Server>,
-    Path(id): Path<String>,
+    ApiPath(id): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
     let id = session_id(&id)?;
     server.load_session(id).await?;
