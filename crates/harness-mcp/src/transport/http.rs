@@ -421,7 +421,7 @@ async fn listen(shared: Arc<HttpShared>) {
     let mut last_event_id: Option<String> = None;
     let mut retry_delay = Duration::from_secs(1);
     let mut failures = 0_u32;
-    loop {
+    'connect: loop {
         epoch.borrow_and_update();
         let mut request = shared.request(Method::GET).header(ACCEPT, "text/event-stream");
         if let Some(id) = &last_event_id {
@@ -438,7 +438,21 @@ async fn listen(shared: Arc<HttpShared>) {
             }
             Ok(response) if response.status().is_success() => {
                 let mut events = sse_events(response, shared.max_message_bytes);
-                while let Some(Ok(event)) = events.next().await {
+                loop {
+                    let event = tokio::select! {
+                        biased;
+                        renewed = epoch.changed() => {
+                            if renewed.is_err() {
+                                return;
+                            }
+                            // This stream belongs to the session that was just replaced.
+                            last_event_id = None;
+                            failures = 0;
+                            continue 'connect;
+                        }
+                        event = events.next() => event,
+                    };
+                    let Some(Ok(event)) = event else { break };
                     failures = 0;
                     if !event.id.is_empty() {
                         last_event_id = Some(event.id);
