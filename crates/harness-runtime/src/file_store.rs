@@ -190,15 +190,6 @@ impl SessionStore for FileSessionStore {
         // event, and indentation is a fifth of a pretty-printed transcript.
         let mut bytes = serde_json::to_vec(session)?;
         bytes.push(b'\n');
-        let mut file = fs::File::create(&temporary)
-            .await
-            .map_err(|error| StoreError::io(&temporary, error))?;
-        file.write_all(&bytes).await.map_err(|error| StoreError::io(&temporary, error))?;
-        file.sync_all().await.map_err(|error| StoreError::io(&temporary, error))?;
-        drop(file);
-        harness_core::replace_file(&temporary, &path)
-            .map_err(|error| StoreError::io(&path, error))?;
-        Ok(())
         let summary = SessionSummary::from(session);
         blocking(move || {
             fs::create_dir_all(&directory).map_err(|error| StoreError::io(&directory, error))?;
@@ -358,7 +349,10 @@ pub(crate) fn write_atomic(
         // writer replaces the file right after the rename.
         let metadata = file.metadata().map_err(|error| StoreError::io(&temporary, error))?;
         drop(file);
-        fs::rename(&temporary, &path).map_err(|error| StoreError::io(&path, error))?;
+        // Retries briefly on Windows, where a reader holding the old file open
+        // makes a plain rename fail.
+        harness_core::replace_file(&temporary, &path)
+            .map_err(|error| StoreError::io(&path, error))?;
         Ok(metadata)
     })();
     if result.is_err() {
