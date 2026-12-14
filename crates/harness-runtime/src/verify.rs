@@ -641,10 +641,17 @@ fn verify_tool_message(
 
 #[cfg(test)]
 mod tests {
-    use harness_core::{Message, Session, SessionId};
+    use std::sync::Arc;
+
+    use harness_core::{Message, RuntimeConfig, Session, SessionId};
+    use harness_provider::{ScriptedProvider, text_response};
+    use harness_tools::ToolRegistry;
     use serde_json::json;
+    use tempfile::tempdir;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
+    use crate::{Agent, MemoryStore, SessionStore};
 
     struct Fixture {
         session_id: SessionId,
@@ -927,5 +934,29 @@ mod tests {
             report.issues.iter().filter(|issue| issue.code == IssueCode::SessionMismatch).count()
                 == fixture.events.len()
         );
+    }
+
+    #[tokio::test]
+    async fn persisted_agent_snapshot_and_events_verify_end_to_end() {
+        let workspace = tempdir().unwrap();
+        let usage = Usage {
+            input_tokens: 11,
+            output_tokens: 4,
+            cache_read_tokens: 2,
+            cache_write_tokens: 1,
+        };
+        let provider = Arc::new(ScriptedProvider::new([text_response("Verified.", usage)]));
+        let store = Arc::new(MemoryStore::new());
+        let agent =
+            Agent::new(provider, store.clone(), ToolRegistry::new(), RuntimeConfig::default());
+        let mut session = agent.create_session(workspace.path().to_path_buf()).await.unwrap();
+        let run =
+            agent.run(&mut session, "Verify this run", CancellationToken::new()).await.unwrap();
+
+        let events = store.events(session.id).await.unwrap();
+        let report = verify_session(&session, &events).unwrap();
+        assert!(report.is_valid(), "{report:#?}");
+        assert_eq!(report.recomputed_usage, run.usage);
+        assert_eq!(report.transcript_hash, transcript_hash(&events).unwrap());
     }
 }
