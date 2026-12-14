@@ -10,10 +10,13 @@ use crate::{
     StreamEvent,
 };
 
+/// The items of one scripted stream, or the error `complete` itself returns.
+type ScriptedResponse = Result<Vec<Result<StreamEvent, ProviderError>>, ProviderError>;
+
 /// A deterministic provider used for tests, examples, and offline development.
 #[derive(Debug, Default)]
 pub struct ScriptedProvider {
-    responses: Mutex<VecDeque<Result<Vec<StreamEvent>, ProviderError>>>,
+    responses: Mutex<VecDeque<ScriptedResponse>>,
     requests: Mutex<Vec<CompletionRequest>>,
 }
 
@@ -21,7 +24,12 @@ impl ScriptedProvider {
     #[must_use]
     pub fn new(responses: impl IntoIterator<Item = Vec<StreamEvent>>) -> Self {
         Self {
-            responses: Mutex::new(responses.into_iter().map(Ok).collect()),
+            responses: Mutex::new(
+                responses
+                    .into_iter()
+                    .map(|events| Ok(events.into_iter().map(Ok).collect()))
+                    .collect(),
+            ),
             requests: Mutex::new(Vec::new()),
         }
     }
@@ -35,7 +43,13 @@ impl ScriptedProvider {
     }
 
     pub fn push(&self, events: Vec<StreamEvent>) {
-        self.responses.lock().expect("scripted provider lock poisoned").push_back(Ok(events));
+        self.push_stream(events.into_iter().map(Ok).collect());
+    }
+
+    /// Queues a stream whose items may include errors, to script a failure
+    /// that happens after `complete` has returned.
+    pub fn push_stream(&self, items: Vec<Result<StreamEvent, ProviderError>>) {
+        self.responses.lock().expect("scripted provider lock poisoned").push_back(Ok(items));
     }
 
     pub fn push_error(&self, error: ProviderError) {
@@ -45,6 +59,12 @@ impl ScriptedProvider {
     #[must_use]
     pub fn requests(&self) -> usize {
         self.requests.lock().expect("scripted provider lock poisoned").len()
+    }
+
+    /// Every request received so far, oldest first.
+    #[must_use]
+    pub fn request_log(&self) -> Vec<CompletionRequest> {
+        self.requests.lock().expect("scripted provider lock poisoned").clone()
     }
 }
 
@@ -74,7 +94,7 @@ impl ModelProvider for ScriptedProvider {
                     "scripted provider has no response remaining",
                 ))
             })?;
-        Ok(Box::pin(stream::iter(response.into_iter().map(Ok))))
+        Ok(Box::pin(stream::iter(response)))
     }
 }
 
@@ -102,6 +122,23 @@ mod tests {
         let first = stream.next().await.unwrap().unwrap();
         assert_eq!(first, StreamEvent::TextDelta("done".into()));
         assert_eq!(provider.requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn scripted_streams_can_fail_part_way_and_requests_are_logged() {
+        let provider = ScriptedProvider::default();
+        provider.push_stream(vec![
+            Ok(StreamEvent::TextDelta("partial".into())),
+            Err(ProviderError::new(ProviderErrorKind::Network, "reset")),
+        ]);
+        let stream = provider
+            .complete(CompletionRequest::new("model-a", vec![]), CancellationToken::new())
+            .await
+            .unwrap();
+        let items = stream.collect::<Vec<_>>().await;
+        assert_eq!(items[0], Ok(StreamEvent::TextDelta("partial".into())));
+        assert_eq!(items[1].as_ref().unwrap_err().kind, ProviderErrorKind::Network);
+        assert_eq!(provider.request_log()[0].model, "model-a");
     }
 
     #[tokio::test]
