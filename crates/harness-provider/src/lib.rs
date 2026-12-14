@@ -26,7 +26,7 @@ pub use error::{ProviderError, ProviderErrorKind};
 pub use gemini::GeminiProvider;
 pub use mock::{ScriptedProvider, text_response};
 pub use ollama::OllamaProvider;
-pub use openai::OpenAiProvider;
+pub use openai::{MaxTokensParam, OpenAiProvider};
 pub use openai_responses::OpenAiResponsesProvider;
 pub use provider::ModelProvider;
 pub use rate_limit::{RateLimitCache, RateLimitSnapshot, RateLimitWindow};

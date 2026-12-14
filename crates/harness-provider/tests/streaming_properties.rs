@@ -4,7 +4,7 @@ use futures::StreamExt;
 use harness_core::{ToolCall, Usage};
 use harness_provider::{
     AnthropicProvider, CompletionRequest, ModelProvider, OpenAiProvider, ProviderError,
-    ProviderErrorKind, ProviderStream, StopReason, StreamEvent,
+    ProviderStream, StopReason, StreamEvent,
 };
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
@@ -155,8 +155,9 @@ fn fragment_calls(calls: &[FixtureCall], rng: &mut DeterministicRng) -> Vec<Call
         .iter()
         .map(|call| CallFragments {
             index: call.index,
-            ids: fragment_text(&call.id, rng),
-            names: fragment_text(&call.name, rng),
+            // Providers send the id and name whole, in the first delta.
+            ids: vec![call.id.clone()],
+            names: vec![call.name.clone()],
             arguments: fragment_text(&call.argument_text, rng),
         })
         .collect()
@@ -225,7 +226,8 @@ fn openai_body(seed: u64) -> String {
     body.push_str(&sse(json!({
         "choices": [],
         "usage": {
-            "prompt_tokens": USAGE.input_tokens,
+            // OpenAI counts cached tokens inside `prompt_tokens`.
+            "prompt_tokens": USAGE.input_tokens + USAGE.cache_read_tokens,
             "completion_tokens": USAGE.output_tokens,
             "prompt_tokens_details": { "cached_tokens": USAGE.cache_read_tokens }
         }
@@ -469,17 +471,11 @@ fn assert_invalid_tool_call(events: Vec<Result<StreamEvent, ProviderError>>, con
 #[tokio::test]
 async fn malformed_and_truncated_tool_arguments_surface_as_invalid_tool_calls() {
     for (seed, arguments) in [(17, r#"{"path":]"#), (18, r#"{"path":"雪"#)] {
-        let kind = ProviderKind::Anthropic;
-        let events =
-            collect_fragmented(kind, argument_error_body(kind, arguments, true), seed).await;
-        assert_invalid_tool_call(events, &format!("anthropic seed {seed}"));
-
-        let kind = ProviderKind::OpenAi;
-        let events =
-            collect_fragmented(kind, argument_error_body(kind, arguments, true), seed).await;
-        assert_eq!(events.len(), 1, "unexpected events for seed {seed}: {events:?}");
-        let error = events.into_iter().next().unwrap().unwrap_err();
-        assert_eq!(error.kind, ProviderErrorKind::Protocol);
+        for kind in [ProviderKind::Anthropic, ProviderKind::OpenAi] {
+            let events =
+                collect_fragmented(kind, argument_error_body(kind, arguments, true), seed).await;
+            assert_invalid_tool_call(events, &format!("seed {seed}"));
+        }
     }
 
     // A tool block the server never closed is still handed back to the model.
