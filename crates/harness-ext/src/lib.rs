@@ -12,6 +12,7 @@ pub mod agents;
 pub mod commands;
 mod diagnostic;
 mod env;
+mod extension_set;
 pub mod frontmatter;
 mod fsutil;
 pub mod hooks;
@@ -25,5 +26,6 @@ pub use commands::{
 };
 pub use diagnostic::{Diagnostic, Scope, Severity};
 pub use env::{DEFAULT_USER_DIR_NAME, ExtEnv, HARNESS_HOME_VAR};
+pub use extension_set::{ExtensionSet, LoadOptions};
 pub use memory::{InstructionFile, InstructionLimits, Instructions};
 pub use skills::{LoadedSkill, Skill, SkillCatalog, SkillError, SkillTool};
