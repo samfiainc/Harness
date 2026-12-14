@@ -149,7 +149,18 @@ impl App {
             sandbox::policy(level, &workspace, home.as_deref(), &args.sandbox_writable)?
         {
             shell = shell.sandbox(policy).map_err(|error| {
-                anyhow!("--sandbox {level:?} cannot be enforced on this machine: {error}")
+                let name = clap::ValueEnum::to_possible_value(&level)
+                    .map_or_else(String::new, |value| value.get_name().to_owned());
+                // The library's own remedy talks about its API; say what to
+                // do on the command line instead.
+                let reason = match &error {
+                    harness_sandbox::SandboxError::Unavailable { reason, .. } => reason.clone(),
+                    other => other.to_string(),
+                };
+                anyhow!(
+                    "--sandbox {name} cannot be enforced on this machine: {reason}. Commands \
+                     were not run unconfined; pass `--sandbox off` to run without a sandbox"
+                )
             })?;
         }
         let tool_state = SessionToolState { shell, ..SessionToolState::default() };

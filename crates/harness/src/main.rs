@@ -25,7 +25,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use harness_core::{FinishReason, SessionId};
-use harness_runtime::{RunReport, RuntimeError, Steering};
+use harness_runtime::{PermissionMode, RunReport, RuntimeError, Steering};
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
@@ -56,7 +56,13 @@ const EXIT_CANCELLED: u8 = 130;
 async fn execute(cli: Cli) -> Result<ExitCode> {
     let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
     let workspace = cli.workspace.as_path();
-    match cli.command.unwrap_or_else(|| Command::Tui(TuiArgs::default())) {
+    // A bare `harness` is `harness tui`; parse it as such so the environment
+    // variables behind the flags (HARNESS_MODEL, HARNESS_MODE, …) apply.
+    let command = match cli.command {
+        Some(command) => command,
+        None => Command::Tui(default_tui_args()?),
+    };
+    match command {
         Command::Tui(args) => {
             if cli.json {
                 return Err(anyhow!("--json needs a one-shot command: use `harness run`"));
@@ -129,6 +135,9 @@ async fn run(
     args: RunArgs,
     as_json: bool,
 ) -> Result<ExitCode> {
+    if as_json && args.stream_json {
+        return Err(anyhow!("--json and --stream-json cannot be used together"));
+    }
     let prompt = read_prompt(&args.prompt)?;
     let quiet = as_json || args.stream_json;
     let frontend = if quiet { Frontend::Quiet } else { Frontend::Plain };
@@ -152,7 +161,9 @@ async fn run(
                 app.agent.permissions().mode()
             ))
         );
-        if !app.interactive && args.agent.mode.is_none() {
+        let needs_approval =
+            !matches!(app.agent.permissions().mode(), PermissionMode::Auto | PermissionMode::Plan);
+        if !app.interactive && needs_approval {
             eprintln!(
                 "{} no terminal to approve tool calls: edits and commands will be refused. \
                  Pass --mode accept-edits or --mode auto to pre-approve them.",
@@ -183,6 +194,15 @@ async fn run(
         FinishReason::Completed => ExitCode::SUCCESS,
         _ => ExitCode::from(EXIT_INCOMPLETE),
     })
+}
+
+/// The options of `harness tui` with no arguments, including any that come
+/// from environment variables.
+fn default_tui_args() -> Result<TuiArgs> {
+    match Cli::try_parse_from(["harness", "tui"])?.command {
+        Some(Command::Tui(args)) => Ok(args),
+        _ => Ok(TuiArgs::default()),
+    }
 }
 
 /// The prompt argument, or all of standard input when it is `-`.
