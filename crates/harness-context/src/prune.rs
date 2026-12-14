@@ -165,18 +165,11 @@ pub fn prune_tool_results(
     let mut report =
         PruneReport { tokens_before, tokens_after: tokens_before, ..Default::default() };
 
-    // Build every replacement first: a pass that would free too little is
+    // Plan every replacement first: a pass that would free too little is
     // abandoned as a whole rather than invalidating the prompt cache for it.
-    let mut replacements: Vec<(usize, Reason, Message, u64)> = Vec::new();
-    let mut savings = 0_u64;
-    for (index, reason, stub) in plan(messages, &sizes, config, target_tokens) {
-        let stub_message = stubbed(&messages[index], stub, reason, sizes[index]);
-        let stub_size = estimate_message(&stub_message);
-        if stub_size < sizes[index] {
-            savings += sizes[index] - stub_size;
-            replacements.push((index, reason, stub_message, stub_size));
-        }
-    }
+    let replacements = plan(messages, &sizes, config, target_tokens);
+    let savings: u64 =
+        replacements.iter().map(|(index, _, _, stub_size)| sizes[*index] - stub_size).sum();
     if savings < config.min_savings_tokens {
         return report;
     }
@@ -197,7 +190,7 @@ fn plan(
     sizes: &[u64],
     config: &PruneConfig,
     target_tokens: Option<u64>,
-) -> Vec<(usize, Reason, String)> {
+) -> Vec<(usize, Reason, Message, u64)> {
     let mut calls: HashMap<&ToolCallId, CallInfo<'_>> = HashMap::new();
     let mut sequence = 0;
     for message in messages.iter().filter(|message| message.role == Role::Assistant) {
@@ -223,18 +216,28 @@ fn plan(
         !config.protects(tool_name(message, &calls))
     };
 
-    let mut actions: Vec<(usize, Reason, String)> = Vec::new();
+    let mut actions: Vec<(usize, Reason, Message, u64)> = Vec::new();
     let mut planned = vec![false; messages.len()];
     let mut total: u64 = sizes.iter().sum();
+    // Builds the stub for one result; a stub that would not be smaller than
+    // what it replaces is not worth having.
+    let replacement = |index: usize, reason: Reason| -> Option<(Message, u64)> {
+        let call = lookup(&messages[index], &calls).map(|info| info.call);
+        let stub = stub_text(&messages[index], call, reason);
+        let message = stubbed(&messages[index], stub, reason, sizes[index]);
+        let size = estimate_message(&message);
+        (size < sizes[index]).then_some((message, size))
+    };
 
     if config.deduplicate {
         let events = file_events(messages, &calls);
         for index in (0..messages.len()).filter(|&index| eligible(index)) {
             let Some(info) = lookup(&messages[index], &calls) else { continue };
             let Some(reason) = superseded(info, &events) else { continue };
+            let Some((message, size)) = replacement(index, reason) else { continue };
             planned[index] = true;
-            total = total.saturating_sub(sizes[index]);
-            actions.push((index, reason, stub_text(&messages[index], Some(info.call), reason)));
+            total = total - sizes[index] + size;
+            actions.push((index, reason, message, size));
         }
     }
 
@@ -257,9 +260,9 @@ fn plan(
         if target_tokens.is_some_and(|target| total <= target) {
             break;
         }
-        total = total.saturating_sub(sizes[index]);
-        let call = lookup(&messages[index], &calls).map(|info| info.call);
-        actions.push((index, Reason::Old, stub_text(&messages[index], call, Reason::Old)));
+        let Some((message, size)) = replacement(index, Reason::Old) else { continue };
+        total = total - sizes[index] + size;
+        actions.push((index, Reason::Old, message, size));
     }
     actions.sort_by_key(|(index, ..)| *index);
     actions
@@ -576,6 +579,18 @@ mod tests {
 
         let mut already_under = messages.clone();
         assert!(prune_tool_results(&mut already_under, &config(), Some(total)).is_noop());
+    }
+
+    #[test]
+    fn target_accounts_for_the_size_of_the_stubs() {
+        let messages = reads(30, 12);
+        let total = estimate_messages(&messages);
+        for target in [total - 500, total - 1_500, total - 2_500] {
+            let mut pruned = messages.clone();
+            let report = prune_tool_results(&mut pruned, &config(), Some(target));
+            assert!(report.tokens_after <= target, "target {target}: {report:?}");
+            assert_eq!(report.tokens_after, estimate_messages(&pruned));
+        }
     }
 
     #[test]
