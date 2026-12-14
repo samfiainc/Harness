@@ -258,10 +258,10 @@ Other things that surprise people:
 The sandbox fails closed. If you ask for it and the operating system cannot provide it, Harness exits before running anything rather than continuing without it:
 
 ```text
-error: --sandbox Workspace cannot be enforced on this machine: sandbox unavailable: the `seatbelt` backend cannot be used: `/usr/bin/sandbox-exec` could not be started: Operation not permitted (os error 1). …
+error: --sandbox workspace cannot be enforced on this machine: the `seatbelt` backend cannot be used: `/usr/bin/sandbox-exec` could not be started: Operation not permitted (os error 1). Commands were not run unconfined; pass `--sandbox off` to run without a sandbox
 ```
 
-(This was produced by running Harness somewhere `sandbox-exec` is forbidden.) The end of that message mentions `danger-full-access`; that is a term from the sandbox library, not a command-line option. The way to run without a sandbox is to leave `--sandbox` off or pass `--sandbox off`.
+(This was produced by running Harness somewhere `sandbox-exec` is forbidden.) The message names the level you asked for and the way out: fix the platform, or pass `--sandbox off` to say explicitly that commands may run unconfined. `--sandbox off` also overrides a `sandbox` level from a settings file.
 
 ## Platforms
 

@@ -63,7 +63,7 @@ Both concern `HARNESS_MOCK_SCRIPT`. The first means the file is not a JSON array
 
 The call needed approval and there was no terminal to ask. Pass `--mode accept-edits` or `--mode auto`, or an `--allow` rule for exactly what you want. With `--json` and `--stream-json` this is always the case, even in a terminal. See [when nobody can answer](permissions.md#when-nobody-can-answer).
 
-`harness run` also prints `note: no terminal to approve tool calls: edits and commands will be refused` in this situation. It prints that even when your settings file or `HARNESS_MODE` already pre-approves; then the note is wrong and can be ignored. ([Known issue](KNOWN_ISSUES.md#the-no-terminal-note-is-printed-even-when-a-settings-file-pre-approves).)
+`harness run` also prints `note: no terminal to approve tool calls: edits and commands will be refused` at the start when the mode in force is `ask` or `accept-edits`. It goes by the resolved mode, so `"mode": "auto"` in a settings file or `HARNESS_MODE=auto` silences it just as `--mode auto` does.
 
 ### `Permission denied: plan mode is read-only; …`
 
@@ -155,9 +155,9 @@ Some tools turn this into misleading advice of their own. npm suggests `sudo cho
 
 `strict` has no network at all, including loopback and DNS.
 
-### `error: --sandbox Workspace cannot be enforced on this machine: sandbox unavailable: …`
+### `error: --sandbox workspace cannot be enforced on this machine: …`
 
-The operating system's sandbox could not be set up, so Harness refused to start rather than run unconfined. On macOS this happens when Harness is itself inside a sandbox that forbids `sandbox-exec`. On Linux it means `bwrap` is missing or unprivileged user namespaces are disabled, which is common in containers. Run without `--sandbox`, or fix the platform. The `danger-full-access` in the message is not a flag.
+The operating system's sandbox could not be set up, so Harness refused to start rather than run unconfined. On macOS this happens when Harness is itself inside a sandbox that forbids `sandbox-exec`. On Linux it means `bwrap` is missing or unprivileged user namespaces are disabled, which is common in containers. Fix the platform, or accept running unconfined with `--sandbox off`, as the message says.
 
 ### ``error: build the sandbox policy: writable_roots path `…` must be absolute``
 

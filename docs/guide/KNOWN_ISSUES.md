@@ -38,9 +38,6 @@ Each reproduction below was run against the binary as written. The first two gro
 | --- | --- |
 | [`mcp list` ignores `trusted_projects`](#harness-mcp-list-ignores-trusted_projects) | Reports `needs trust` for servers that do start. |
 | [MCP tool errors read "I/O failed"](#an-mcp-tools-own-error-is-reported-as-io-failed) | Misleading prefix. |
-| [The "no terminal" note](#the-no-terminal-note-is-printed-even-when-a-settings-file-pre-approves) | Printed even when settings pre-approve. |
-| [The sandbox-unavailable message](#the-sandbox-unavailable-error-names-a-level-and-an-option-that-do-not-exist) | Names a level and an option that do not exist. |
-| [`--json` with `--stream-json`](#--json-and---stream-json-are-documented-as-conflicting-but-both-are-accepted) | Accepted; the stream wins. |
 | [Exit status 2 has two meanings](#exit-status-2-is-shared-by-stopped-at-a-limit-and-command-line-errors) | Check for a report on standard output. |
 
 ## Reproducing
@@ -98,32 +95,6 @@ ls prod.env            # exists
 Similarly, the subject of `move_file` is its `source`; the destination is not matched, so `--deny 'write_file(secrets/*)' --deny 'move_file(secrets/*)'` does not stop a move of `free.txt` to `secrets/z.txt`.
 
 Workaround: `--deny apply_patch`, or a `PreToolUse` hook that inspects the patch text ([example](extending.md#block-writes-to-a-path)).
-
-## The "no terminal" note is printed even when a settings file pre-approves
-
-`harness run` without a terminal prints `note: no terminal to approve tool calls: edits and commands will be refused. Pass --mode accept-edits or --mode auto to pre-approve them.` whenever `--mode` is absent from the command line. It does not consider `HARNESS_MODE` or a `mode` from settings, so with `"mode": "auto"` in `settings.json` the line above it says `mode auto` and the note says edits will be refused. They are not refused.
-
-```sh
-echo '{"provider": "mock", "mode": "auto"}' > "$HARNESS_DATA_DIR/settings.json"
-harness run hi < /dev/null 2>&1 | head -2
-```
-
-```text
-session 60d92dee · mock/mock · mode auto
-note: no terminal to approve tool calls: edits and commands will be refused. Pass --mode accept-edits or --mode auto to pre-approve them.
-```
-
-Cause: `main.rs` tests `args.agent.mode.is_none()` on the raw flags instead of the resolved mode.
-
-## The sandbox-unavailable error names a level and an option that do not exist
-
-When the sandbox cannot be set up the message reads `--sandbox Workspace cannot be enforced on this machine: … Alternatively the user can explicitly approve running without a sandbox (`danger-full-access`)`. The level is spelled `workspace` on the command line (the message prints the Rust variant name), and `danger-full-access` is a library term with no command-line equivalent; the user-facing way to run unsandboxed is `--sandbox off`.
-
-```sh
-# macOS: forbid the launcher, then ask for the sandbox.
-sandbox-exec -p '(version 1)(allow default)(deny process-exec (literal "/usr/bin/sandbox-exec"))' \
-  harness run hi --provider mock --sandbox workspace < /dev/null
-```
 
 ## Four hook events are accepted but never fire
 
@@ -250,18 +221,6 @@ Related: a session whose process was killed mid-run stays `INVALID` after it has
 ## `harness serve` silently ignores `--resume` and `--continue`
 
 `harness serve --help` lists `-r/--resume` and `-c/--continue` because the agent options are shared by every command. `serve` never opens a session itself, so the flags have no effect and no warning is printed.
-
-## `--json` and `--stream-json` are documented as conflicting but both are accepted
-
-`harness run --help` describes `--stream-json`, and the source marks it `conflicts_with = "json"`. Because `--json` is a global flag defined on the parent command, the conflict is never triggered: `harness --json run … --stream-json` is accepted and behaves as `--stream-json`.
-
-```sh
-harness --json run hi --provider mock --stream-json < /dev/null | head -c 60
-```
-
-```text
-{"id":"294428b4-73d6-438f-b704-e8f3725a2c4a","session_id":"fc
-```
 
 ## Exit status 2 is shared by "stopped at a limit" and command-line errors
 

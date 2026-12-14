@@ -239,6 +239,20 @@ check "run: default mock reply" "Harness is operational. This is the determinist
 check "run: session line" "· mock/mock · mode ask"
 check "run: no-terminal note" "note: no terminal to approve tool calls"
 check_status "run: exits 0" 0
+# The note follows the mode in force, wherever it came from.
+for mode in plan auto; do
+    h run "hello" --provider mock --mode "$mode"
+    check_absent "no-terminal note: not printed with --mode $mode" "no terminal to approve tool calls"
+    OUT=$(HARNESS_MODE=$mode "$HARNESS" -C "$W" --data-dir "$D" run hello --provider mock 2>&1 < /dev/null)
+    check_absent "no-terminal note: not printed with HARNESS_MODE=$mode" "no terminal to approve tool calls"
+    echo "{\"provider\": \"mock\", \"mode\": \"$mode\"}" > "$D/settings.json"
+    h run "hello"
+    check "settings supply mode $mode" "· mock/mock · mode $mode"
+    check_absent "no-terminal note: not printed with mode $mode in settings" "no terminal to approve tool calls"
+    rm "$D/settings.json"
+done
+h run "hello" --provider mock --mode accept-edits
+check "no-terminal note: printed in accept-edits" "note: no terminal to approve tool calls"
 
 cat > "$SCRIPT" << 'EOF'
 [
@@ -447,6 +461,8 @@ mkdir -p "$TMP/sandbox/outside"
 bash_call "echo ok > inside.txt" --mode auto --sandbox workspace
 case "$OUT" in
     *"cannot be enforced on this machine"*)
+        check "sandbox unavailable: the level is named as typed" "error: --sandbox workspace cannot be enforced on this machine"
+        check "sandbox unavailable: the way out is --sandbox off" 'pass `--sandbox off` to run without a sandbox'
         skip "sandbox demonstrations (no usable OS sandbox here)"
         ;;
     *)
@@ -465,6 +481,18 @@ case "$OUT" in
         check_file "--sandbox-writable adds a directory" "$TMP/sandbox/outside/cache.txt"
         ;;
 esac
+if have sandbox-exec; then
+    # macOS: forbid the sandbox launcher, then ask for the sandbox.
+    OUT=$(sandbox-exec -p '(version 1)(allow default)(deny process-exec (literal "/usr/bin/sandbox-exec"))' \
+        "$HARNESS" -C "$W" --data-dir "$D" run hi --provider mock --sandbox read-only 2>&1 < /dev/null)
+    STATUS=$?
+    check "sandbox unavailable: fails closed" "error: --sandbox read-only cannot be enforced on this machine"
+    check "sandbox unavailable: suggests --sandbox off" 'Commands were not run unconfined; pass `--sandbox off` to run without a sandbox'
+    check_absent "sandbox unavailable: no library jargon" "danger-full-access"
+    check_status "sandbox unavailable: exits 1" 1
+else
+    skip "sandbox-unavailable message (needs macOS sandbox-exec)"
+fi
 h run hi --provider mock --sandbox workspace --sandbox-writable relative/dir
 check "writable dir must be absolute" 'build the sandbox policy: writable_roots path `relative/dir` must be absolute'
 h run hi --provider mock --sandbox workspace --sandbox-writable /definitely/missing
@@ -930,6 +958,13 @@ check_status "a repeating run exits 1" 1
 
 h --json chat hi --provider mock
 check "--json needs run" 'error: --json needs a one-shot command: use `harness run`'
+h --json run hi --provider mock --stream-json
+check "--json with --stream-json is rejected" "error: --json and --stream-json cannot be used together"
+check_status "--json with --stream-json exits 1" 1
+check_absent "--json with --stream-json runs nothing" '"session_id"'
+h run hi --provider mock --stream-json --json
+check "--stream-json with --json after run is rejected" "the argument '--stream-json' cannot be used with '--json'"
+check_status "--stream-json with --json after run exits 2" 2
 
 # ---------------------------------------------------------------------------
 section "server.md"

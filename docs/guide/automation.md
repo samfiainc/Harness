@@ -34,7 +34,7 @@ With `--json` or `--stream-json`:
 - startup notes (ignored project settings, untrusted hooks, MCP servers needing trust) are **not** printed, so check your configuration interactively first;
 - if the run fails before finishing, standard output has no report (`--json`) or no `result` line (`--stream-json`), and the reason is on standard error.
 
-`--json` is a global flag and can go before or after `run`. `--stream-json` belongs to `run`. Giving both produces the stream.
+`--json` is a global flag and can go before or after `run`. `--stream-json` belongs to `run`. Giving both is an error: `--json and --stream-json cannot be used together` (exit status 1) when `--json` comes before `run`, and the option parser's `the argument '--stream-json' cannot be used with '--json'` (exit status 2) when both follow it.
 
 ## Prompts from standard input
 

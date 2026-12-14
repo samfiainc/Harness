@@ -380,7 +380,7 @@ A prompt needs someone to answer it. When there is nobody, the call is refused w
 - `harness run --json` or `--stream-json`, always, even in a terminal, because their output is for a program;
 - a sub-agent started from the terminal UI or from `harness serve`. Those interfaces learn about pending approvals from the parent session's events and never see a sub-agent's, so the sub-agent is told at once that the call cannot be approved.
 
-Without a terminal and without `--mode`, `harness run` warns up front:
+Without a terminal, `harness run` warns up front when the mode in force is `ask` or `accept-edits`, wherever that mode came from (the default, `--mode`, `HARNESS_MODE`, or a settings file). In `plan` nothing would ask, and in `auto` almost nothing does, so neither prints it:
 
 ```text
 note: no terminal to approve tool calls: edits and commands will be refused. Pass --mode accept-edits or --mode auto to pre-approve them.
