@@ -61,6 +61,8 @@ pub struct Agent {
     approvals: Option<Arc<dyn ApprovalHandler>>,
     hooks: Option<Arc<dyn RunHooks>>,
     prompt_sections: Arc<Vec<(String, String)>>,
+    /// Whether to read `AGENTS.md`-style files into the system prompt.
+    repository_instructions: bool,
     /// Token usage spent by sub-agents, keyed by the parent session that
     /// should account for it.
     delegated_usage: Arc<Mutex<HashMap<SessionId, Usage>>>,
@@ -86,6 +88,7 @@ impl Agent {
             approvals: None,
             hooks: None,
             prompt_sections: Arc::new(Vec::new()),
+            repository_instructions: true,
             delegated_usage: Arc::default(),
         }
     }
@@ -140,6 +143,15 @@ impl Agent {
         self
     }
 
+    /// Turn the built-in discovery of repository instruction files on or off.
+    /// Turn it off when a prompt section already supplies them, so they are
+    /// not sent twice.
+    #[must_use]
+    pub fn with_repository_instructions(mut self, enabled: bool) -> Self {
+        self.repository_instructions = enabled;
+        self
+    }
+
     #[must_use]
     pub fn config(&self) -> &RuntimeConfig {
         &self.config
@@ -150,6 +162,9 @@ impl Agent {
     pub fn system_prompt(&self, workspace: &Workspace) -> String {
         let mut context =
             PromptContext::gather(workspace, &self.config.model, self.permissions.mode());
+        if !self.repository_instructions {
+            context.instructions.clear();
+        }
         for (title, body) in self.prompt_sections.iter() {
             context = context.with_section(title.clone(), body.clone());
         }

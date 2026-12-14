@@ -63,7 +63,8 @@ impl PromptContext {
     }
 
     /// Add a named section. Empty bodies are ignored; oversized bodies are
-    /// truncated on a character boundary.
+    /// truncated on a character boundary. An empty title appends the body
+    /// verbatim, for text that already carries its own headings.
     #[must_use]
     pub fn with_section(mut self, title: impl Into<String>, body: impl Into<String>) -> Self {
         let mut body: String = body.into();
@@ -120,7 +121,12 @@ pub fn build_system_prompt(base: &str, context: &PromptContext) -> String {
     }
 
     for (title, body) in &context.sections {
-        let _ = write!(prompt, "\n# {title}\n{}\n", body.trim_end());
+        if title.is_empty() {
+            // The body brings its own headings.
+            let _ = write!(prompt, "\n{}\n", body.trim());
+        } else {
+            let _ = write!(prompt, "\n# {title}\n{}\n", body.trim_end());
+        }
     }
     prompt
 }
@@ -228,6 +234,14 @@ mod tests {
             let found = first[cursor..].find(needle).unwrap_or_else(|| panic!("missing {needle}"));
             cursor += found + needle.len();
         }
+    }
+
+    #[test]
+    fn untitled_sections_are_appended_verbatim() {
+        let context = context(PermissionMode::Ask).with_section("", "\n# Skills\n- review\n\n");
+        let prompt = build_system_prompt("base", &context);
+        assert!(prompt.ends_with("\n\n# Skills\n- review\n"), "{prompt:?}");
+        assert!(!prompt.contains("# \n"));
     }
 
     #[test]
