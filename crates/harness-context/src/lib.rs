@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod budget;
+mod cut;
 mod files;
 mod prune;
 mod tokens;
@@ -17,6 +18,7 @@ mod truncate;
 mod testkit;
 
 pub use budget::{ContextBudget, ContextStatus};
+pub use cut::{CutPoint, choose_cut};
 pub use files::{
     FileOp, FileOpKind, FileRecord, FileTracker, RestorationPlan, RestoreFile, file_ops,
 };
