@@ -1,6 +1,6 @@
 [package]
 name = "harness-lsp"
-description = "Async Language Server Protocol client for Harness"
+description = "Language-server management, diagnostics, and navigation tools for Harness"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,9 +9,17 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+harness-core = { path = "../harness-core" }
+harness-tools = { path = "../harness-tools" }
+async-trait.workspace = true
 lsp-types = "0.94.1"
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3.23"
+tokio = { workspace = true, features = ["test-util"] }
