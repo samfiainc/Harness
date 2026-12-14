@@ -149,9 +149,8 @@ async fn initializes_handles_notifications_and_lists_namespaced_tools() {
     assert_eq!(notification.method, "notifications/tools/list_changed");
     assert_eq!(notification.params["generation"], 2);
 
-    let client_operation = client.call_namespaced_tool(
-        "fs",
-        "mcp__fs__read_file",
+    let client_operation = client.call_tool(
+        &specs[0].remote_name,
         json!({ "path": "README.md" }),
         CancellationToken::new(),
     );
@@ -166,7 +165,8 @@ async fn initializes_handles_notifications_and_lists_namespaced_tools() {
     assert_eq!(result.text(), "file contents");
     assert_eq!(result.structured_content, Some(json!({ "ok": true })));
     assert!(!result.is_error);
-    client.shutdown().await.unwrap();
+    client.shutdown().await;
+    assert!(client.is_closed());
 }
 
 #[tokio::test]

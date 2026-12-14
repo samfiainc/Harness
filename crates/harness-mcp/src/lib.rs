@@ -13,10 +13,11 @@ mod error;
 mod expand;
 mod protocol;
 mod tool;
+mod transport;
 mod trust;
 
-pub use client::McpClient;
-pub use config::McpConfig;
+pub use client::{McpClient, RequestOptions};
+pub use config::{McpConfig, PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 pub use config_file::{
     ConfigIssue, ConfigScope, ConfigSource, DEFAULT_REQUEST_TIMEOUT, DEFAULT_STARTUP_TIMEOUT,
     MAX_CONFIG_FILE_BYTES, MAX_SERVER_NAME_BYTES, MAX_SERVERS_PER_FILE, McpConfigLocations,
@@ -26,8 +27,13 @@ pub use config_file::{
 pub use error::McpError;
 pub use expand::{EnvLookup, ExpandError, ProcessEnv, expand_env};
 pub use protocol::{
-    CallToolResult, ClientCapabilities, Implementation, InitializeResult, ServerCapabilities,
-    ServerNotification, ToolCapabilities,
+    CallToolResult, ClientCapabilities, GetPromptResult, Implementation, InitializeResult,
+    LogMessage, LoggingLevel, ProgressUpdate, Prompt, PromptArgument, PromptCapabilities,
+    PromptMessage, ReadResourceResult, Resource, ResourceCapabilities, ResourceContents,
+    ResourceTemplate, ServerCapabilities, ServerNotification, ToolCapabilities,
 };
-pub use tool::{McpTool, NamespacedTool, namespaced_tool_specs};
+pub use tool::{
+    MAX_TOOL_DESCRIPTION_BYTES, MAX_TOOL_NAME_BYTES, McpTool, NamespacedTool, namespaced_tool_name,
+    namespaced_tool_specs, normalize_input_schema,
+};
 pub use trust::TrustStore;
