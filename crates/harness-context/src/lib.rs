@@ -108,7 +108,7 @@ pub use overflow::is_context_overflow;
 pub use prune::{PRUNED_PREFIX, PruneConfig, PruneReport, is_pruned, prune_tool_results};
 pub use summary::{
     ExistingSummary, SUMMARY_METADATA_KEY, SUMMARY_SECTIONS, SUMMARY_SYSTEM_PROMPT, SUMMARY_TAG,
-    parse_summary_message,
+    parse_summary_message, summary_message,
 };
 pub use tokens::{
     ContentKind, IMAGE_TOKENS, MESSAGE_OVERHEAD_TOKENS, TokenLedger, UsageAccounting,

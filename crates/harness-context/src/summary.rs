@@ -198,7 +198,10 @@ pub(crate) fn extract_summary(reply: &str) -> Option<String> {
 /// the start of a conversation and after a system prompt — and records its
 /// generation (how many compactions produced it) in the wrapper tag and in
 /// `metadata.context_summary`.
-pub(crate) fn summary_message(summary: &str, generation: u32, strategy: &str) -> Message {
+/// Wrap summary text in the user-role message that stands in for the
+/// compacted part of a transcript. [`parse_summary_message`] reads it back.
+#[must_use]
+pub fn summary_message(summary: &str, generation: u32, strategy: &str) -> Message {
     let text = format!(
         "{SUMMARY_TAG} generation=\"{generation}\">\n{PREAMBLE}\n\n{}\n{SUMMARY_CLOSE}",
         summary.trim()
