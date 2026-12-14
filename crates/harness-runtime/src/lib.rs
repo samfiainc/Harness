@@ -12,8 +12,9 @@ mod store;
 pub use agent::{Agent, RunReport};
 pub use error::RuntimeError;
 pub use export::{
-    ExportError, ExportOptions, NoRedaction, SecretRedactor, TRANSCRIPT_SCHEMA_VERSION,
-    TranscriptExport, export_json, export_markdown,
+    ArtifactReference, DEFAULT_MAX_INLINE_BYTES, ExportArtifact, ExportError, ExportOptions,
+    NoRedaction, SecretRedactor, TRANSCRIPT_SCHEMA_VERSION, TranscriptExport, export_json,
+    export_markdown,
 };
 pub use file_store::FileSessionStore;
 pub use memory_store::MemoryStore;

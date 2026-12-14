@@ -8,11 +8,24 @@ use thiserror::Error;
 /// The JSON transcript schema version. Consumers should reject versions they do not understand.
 pub const TRANSCRIPT_SCHEMA_VERSION: u32 = 1;
 
+/// The default maximum number of original content bytes retained inline per string.
+pub const DEFAULT_MAX_INLINE_BYTES: usize = 64 * 1024;
+
 /// Controls which parts of a session are included in an export.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExportOptions {
     /// Include the event log in addition to the session snapshot and its messages.
     pub include_events: bool,
+    /// Maximum number of original content bytes retained inline per string, after redaction.
+    /// Larger strings are replaced by a UTF-8-safe preview and an artifact reference. The reference
+    /// marker itself is not included in this budget. Zero externalizes every non-empty string.
+    pub max_inline_bytes: usize,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self { include_events: false, max_inline_bytes: DEFAULT_MAX_INLINE_BYTES }
+    }
 }
 
 /// A caller-supplied hook for removing secrets from exported text.
@@ -47,6 +60,24 @@ impl SecretRedactor for NoRedaction {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TranscriptExport {
     pub content: String,
+    /// Full, redacted contents for oversized strings. Callers choose where to write these files;
+    /// each file name is relative and unique within this export.
+    pub artifacts: Vec<ExportArtifact>,
+}
+
+/// A stable reference embedded in JSON and Markdown in place of an oversized string.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ArtifactReference {
+    pub file_name: String,
+    /// The UTF-8 byte length of the complete artifact after redaction.
+    pub byte_len: usize,
+}
+
+/// An externalized string and the reference that points to it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExportArtifact {
+    pub reference: ArtifactReference,
+    pub contents: String,
 }
 
 #[derive(Debug, Error)]
@@ -64,15 +95,16 @@ pub fn export_json(
     redactor: &dyn SecretRedactor,
 ) -> Result<TranscriptExport, ExportError> {
     let prepared = PreparedTranscript::new(session, events, options, redactor);
+    let references = prepared.references();
     let transcript = JsonTranscript {
         schema_version: TRANSCRIPT_SCHEMA_VERSION,
         session: &prepared.session,
         events: prepared.events.as_deref(),
-        artifacts: &[],
+        artifacts: &references,
     };
     let mut content = serde_json::to_string_pretty(&transcript)?;
     content.push('\n');
-    Ok(TranscriptExport { content })
+    Ok(TranscriptExport { content, artifacts: prepared.artifacts })
 }
 
 /// Export a session as a human-readable Markdown transcript.
@@ -91,7 +123,8 @@ pub fn export_markdown(
     if let Some(events) = &prepared.events {
         markdown.events(events)?;
     }
-    Ok(TranscriptExport { content: markdown.output })
+    markdown.artifacts(&prepared.artifacts);
+    Ok(TranscriptExport { content: markdown.output, artifacts: prepared.artifacts })
 }
 
 #[derive(Serialize)]
@@ -103,18 +136,17 @@ struct JsonTranscript<'a> {
     artifacts: &'a [ArtifactReference],
 }
 
-// Artifact metadata is part of the versioned envelope from the start. The next layer populates it.
-#[derive(Serialize)]
-struct ArtifactReference {
-    file_name: String,
-}
-
 struct PreparedTranscript {
     session: Session,
     events: Option<Vec<Event>>,
+    artifacts: Vec<ExportArtifact>,
 }
 
 impl PreparedTranscript {
+    fn references(&self) -> Vec<ArtifactReference> {
+        self.artifacts.iter().map(|artifact| artifact.reference.clone()).collect()
+    }
+
     fn new(
         session: &Session,
         events: &[Event],
@@ -126,19 +158,25 @@ impl PreparedTranscript {
         if let Some(events) = &mut events {
             events.sort_by_key(|event| (event.sequence, event.timestamp, event.id));
         }
-        let mut preparer = Preparer { redactor };
+        let mut preparer = Preparer {
+            redactor,
+            max_inline_bytes: options.max_inline_bytes,
+            artifacts: Vec::new(),
+        };
         preparer.session(&mut session);
         if let Some(events) = &mut events {
             for event in events {
                 preparer.event(event);
             }
         }
-        Self { session, events }
+        Self { session, events, artifacts: preparer.artifacts }
     }
 }
 
 struct Preparer<'a> {
     redactor: &'a dyn SecretRedactor,
+    max_inline_bytes: usize,
+    artifacts: Vec<ExportArtifact>,
 }
 
 impl Preparer<'_> {
@@ -234,7 +272,26 @@ impl Preparer<'_> {
     }
 
     fn text(&mut self, text: &mut String) {
-        *text = self.redactor.redact(text);
+        let redacted = self.redactor.redact(text);
+        if redacted.len() <= self.max_inline_bytes {
+            *text = redacted;
+            return;
+        }
+
+        let reference = ArtifactReference {
+            file_name: format!("artifact-{:04}.txt", self.artifacts.len() + 1),
+            byte_len: redacted.len(),
+        };
+        let mut preview_end = self.max_inline_bytes;
+        while !redacted.is_char_boundary(preview_end) {
+            preview_end -= 1;
+        }
+        let preview = &redacted[..preview_end];
+        *text = format!(
+            "{preview}\n\n[Full content exported as {} ({} bytes)]",
+            reference.file_name, reference.byte_len
+        );
+        self.artifacts.push(ExportArtifact { reference, contents: redacted });
     }
 }
 
@@ -333,6 +390,22 @@ impl MarkdownWriter {
         Ok(())
     }
 
+    fn artifacts(&mut self, artifacts: &[ExportArtifact]) {
+        if artifacts.is_empty() {
+            return;
+        }
+        self.line("## Artifacts");
+        self.blank();
+        for artifact in artifacts {
+            let reference = &artifact.reference;
+            self.line(&format!(
+                "- [`{0}`]({0}) — {1} bytes",
+                reference.file_name, reference.byte_len
+            ));
+        }
+        self.blank();
+    }
+
     fn fenced(&mut self, language: &str, content: &str) {
         let mut longest_run = 0;
         let mut current_run = 0;
@@ -387,7 +460,7 @@ mod tests {
         let session = session();
         let first = Event::new(session.id, 1, EventKind::RunStarted { model: "test-model".into() });
         let second = Event::new(session.id, 2, EventKind::RunCancelled);
-        let options = ExportOptions { include_events: true };
+        let options = ExportOptions { include_events: true, ..ExportOptions::default() };
 
         let forward =
             export_json(&session, &[first.clone(), second.clone()], options, &NoRedaction).unwrap();
@@ -428,12 +501,17 @@ mod tests {
             export_json(
                 &session,
                 std::slice::from_ref(&event),
-                ExportOptions { include_events: true },
+                ExportOptions { include_events: true, ..ExportOptions::default() },
                 &redactor,
             )
             .unwrap(),
-            export_markdown(&session, &[event], ExportOptions { include_events: true }, &redactor)
-                .unwrap(),
+            export_markdown(
+                &session,
+                &[event],
+                ExportOptions { include_events: true, ..ExportOptions::default() },
+                &redactor,
+            )
+            .unwrap(),
         ] {
             assert!(!export.content.contains("hunter2"));
             assert!(export.content.contains("[redacted]"));
@@ -454,12 +532,76 @@ mod tests {
         let with_events = export_markdown(
             &session,
             &[event],
-            ExportOptions { include_events: true },
+            ExportOptions { include_events: true, ..ExportOptions::default() },
             &NoRedaction,
         )
         .unwrap();
         assert!(with_events.content.contains("## Events\n"));
         assert!(with_events.content.contains("\"type\": \"checkpoint\""));
+    }
+
+    #[test]
+    fn oversized_unicode_text_uses_a_bounded_preview_and_artifact() {
+        let mut session = session();
+        session.title.clear();
+        session.model.clear();
+        session.workspace.clear();
+        session.messages.clear();
+        session.messages.push(Message::user("éééé"));
+        let options = ExportOptions { max_inline_bytes: 5, ..ExportOptions::default() };
+
+        let json = export_json(&session, &[], options, &NoRedaction).unwrap();
+        assert_eq!(json.artifacts.len(), 1);
+        let artifact = &json.artifacts[0];
+        assert_eq!(artifact.reference.file_name, "artifact-0001.txt");
+        assert_eq!(artifact.reference.byte_len, 8);
+        assert_eq!(artifact.contents, "éééé");
+        let value: Value = serde_json::from_str(&json.content).unwrap();
+        let text = value["session"]["messages"][0]["content"][0]["text"].as_str().unwrap();
+        let preview = text.split("\n\n").next().unwrap();
+        assert_eq!(preview, "éé");
+        assert!(preview.len() <= options.max_inline_bytes);
+        assert!(text.contains("artifact-0001.txt"));
+        assert_eq!(value["artifacts"][0]["file_name"], "artifact-0001.txt");
+        assert_eq!(value["artifacts"][0]["byte_len"], 8);
+
+        let markdown = export_markdown(&session, &[], options, &NoRedaction).unwrap();
+        assert_eq!(markdown.artifacts, json.artifacts);
+        assert!(markdown.content.contains("[`artifact-0001.txt`](artifact-0001.txt)"));
+        assert!(!markdown.content.contains("éééé"));
+    }
+
+    #[test]
+    fn artifacts_contain_only_redacted_content() {
+        let mut session = session();
+        session.messages.clear();
+        session.messages.push(Message::user("token=hunter2"));
+        let options = ExportOptions { max_inline_bytes: 8, ..ExportOptions::default() };
+        let redactor = |text: &str| text.replace("hunter2", "[redacted]");
+
+        let export = export_json(&session, &[], options, &redactor).unwrap();
+        assert!(!export.content.contains("hunter2"));
+        assert!(!export.artifacts.is_empty());
+        assert!(export.artifacts.iter().all(|artifact| !artifact.contents.contains("hunter2")));
+        assert!(export.artifacts.iter().any(|artifact| artifact.contents.contains("[redacted]")));
+    }
+
+    #[test]
+    fn artifact_numbering_is_independent_of_event_input_order() {
+        let session = session();
+        let first = Event::new(
+            session.id,
+            1,
+            EventKind::TextDelta { message_id: session.messages[0].id, delta: "a".repeat(32) },
+        );
+        let second = Event::new(session.id, 2, EventKind::Warning { message: "b".repeat(32) });
+        let options = ExportOptions { include_events: true, max_inline_bytes: 8 };
+
+        let forward =
+            export_json(&session, &[first.clone(), second.clone()], options, &NoRedaction).unwrap();
+        let reversed = export_json(&session, &[second, first], options, &NoRedaction).unwrap();
+        assert_eq!(forward, reversed);
+        assert!(forward.artifacts.len() >= 2);
     }
 
     #[test]
