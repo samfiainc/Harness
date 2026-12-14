@@ -1,5 +1,6 @@
 //! The sandbox policy: what a command may read, write and connect to.
 
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -343,7 +344,10 @@ impl SandboxPolicy {
         for (name, value) in &self.env.set {
             encoder.field(name.as_bytes(), value.as_bytes());
         }
-        encoder.0.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+        encoder.0.finalize().iter().fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
     }
 }
 
