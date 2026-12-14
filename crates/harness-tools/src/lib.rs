@@ -63,8 +63,8 @@ pub use instructions::{
 };
 pub use list_files::ListFiles;
 pub use process_policy::{
-    DangerousOption, ProcessPolicy, ProcessPolicyError, find_dangerous_option,
-    validate_working_directory,
+    CommandClassification, CommandRisk, DangerousOption, ProcessPolicy, ProcessPolicyError,
+    classify_argv, classify_command, find_dangerous_option, validate_working_directory,
 };
 pub use read_file::ReadFile;
 pub use read_files::ReadFiles;
