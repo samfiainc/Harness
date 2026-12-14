@@ -6,7 +6,7 @@
 
 use std::{collections::BTreeSet, fmt};
 
-use harness_core::ContentPart;
+use harness_core::{ContentPart, ModelPricing};
 use thiserror::Error;
 
 use crate::CompletionRequest;
@@ -44,6 +44,7 @@ impl From<&str> for CatalogModelId {
 pub enum ProviderId {
     OpenAi,
     Anthropic,
+    Gemini,
 }
 
 impl ProviderId {
@@ -52,6 +53,7 @@ impl ProviderId {
         match self {
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -139,6 +141,13 @@ pub struct ModelSpec {
     pub limits: ModelLimits,
     /// Options rejected even though they do not have a corresponding capability flag.
     pub unsupported_options: Vec<ModelOption>,
+    /// List price for the model's base tier, when known.
+    ///
+    /// Providers that charge more above a prompt-size threshold or for
+    /// longer-lived cache entries are priced at their base rate here.
+    pub pricing: Option<ModelPricing>,
+    /// Other names the provider accepts for this model, such as dated snapshots.
+    pub aliases: Vec<WireModelId>,
 }
 
 impl ModelSpec {
@@ -157,7 +166,32 @@ impl ModelSpec {
             capabilities,
             limits,
             unsupported_options: Vec::new(),
+            pricing: None,
+            aliases: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_pricing(mut self, pricing: ModelPricing) -> Self {
+        self.pricing = Some(pricing);
+        self
+    }
+
+    #[must_use]
+    pub fn with_aliases<A: Into<WireModelId>>(
+        mut self,
+        aliases: impl IntoIterator<Item = A>,
+    ) -> Self {
+        self.aliases = aliases.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Whether `name` is this model's catalog ID, wire ID, or an alias.
+    #[must_use]
+    pub fn is_named(&self, name: &str) -> bool {
+        self.id.as_str() == name
+            || self.wire_model.as_str() == name
+            || self.aliases.iter().any(|alias| alias.as_str() == name)
     }
 
     #[must_use]
@@ -251,12 +285,27 @@ impl ModelCatalog {
         Ok(Self { models })
     }
 
-    /// Built-in OpenAI and Anthropic models supported by the native adapters.
+    /// Built-in Anthropic, OpenAI and Gemini models supported by the native adapters.
+    ///
+    /// The entries are a snapshot of each provider's published limits and list
+    /// prices. Extend or replace them with [`Self::with_models`] or [`Self::new`].
     #[must_use]
     pub fn built_in() -> Self {
-        // The static entries are unique by construction; keep construction fallible for custom
-        // catalogs while making the built-in catalog infallible for callers.
-        Self::new(built_in_models()).expect("built-in model IDs must be unique")
+        // Uniqueness of the static entries is asserted by a unit test, so the
+        // built-in catalog can be infallible for callers.
+        Self { models: built_in_models() }
+    }
+
+    /// Returns a catalog with `models` added, replacing entries with the same ID.
+    #[must_use]
+    pub fn with_models(mut self, models: impl IntoIterator<Item = ModelSpec>) -> Self {
+        for model in models {
+            match self.models.iter_mut().find(|existing| existing.id == model.id) {
+                Some(existing) => *existing = model,
+                None => self.models.push(model),
+            }
+        }
+        self
     }
 
     #[must_use]
@@ -266,6 +315,75 @@ impl ModelCatalog {
 
     pub fn resolve(&self, id: &CatalogModelId) -> Result<&ModelSpec, ModelCatalogError> {
         self.get(id).ok_or_else(|| ModelCatalogError::UnknownModel(id.clone()))
+    }
+
+    /// Finds a model by the name a user or a provider would use for it.
+    ///
+    /// `name` may be a catalog ID, a wire ID or an alias, optionally prefixed
+    /// with `<provider>/`. A catalog ID wins over other matches. A name that
+    /// matches models from more than one provider is ambiguous rather than
+    /// resolved to an arbitrary one.
+    pub fn find(&self, name: &str) -> Result<&ModelSpec, ModelCatalogError> {
+        let name = name.trim();
+        let (provider, bare) = match name.split_once('/') {
+            Some((prefix, rest))
+                if self.models.iter().any(|model| model.provider.as_str() == prefix) =>
+            {
+                (Some(prefix), rest)
+            }
+            _ => (None, name),
+        };
+        let in_scope = |model: &&ModelSpec| {
+            provider.is_none_or(|provider| model.provider.as_str() == provider)
+        };
+        if let Some(model) =
+            self.models.iter().filter(in_scope).find(|model| model.id.as_str() == bare)
+        {
+            return Ok(model);
+        }
+        let matches = self
+            .models
+            .iter()
+            .filter(in_scope)
+            .filter(|model| model.is_named(bare))
+            .collect::<Vec<_>>();
+        match matches.as_slice() {
+            [] => Err(ModelCatalogError::UnknownModel(CatalogModelId::new(name))),
+            [model] => Ok(model),
+            _ => Err(ModelCatalogError::AmbiguousModel {
+                model: name.to_owned(),
+                candidates: matches
+                    .iter()
+                    .map(|model| format!("{}/{}", model.provider, model.id))
+                    .collect(),
+            }),
+        }
+    }
+
+    /// The model's context window in tokens, for context-aware compaction.
+    ///
+    /// Accepts the same names as [`Self::find`]; unknown or ambiguous names
+    /// return `None`.
+    #[must_use]
+    pub fn context_window(&self, model: &str) -> Option<u32> {
+        self.find(model).ok().map(|model| model.limits.context_tokens)
+    }
+
+    /// The most output tokens the model can produce in one response.
+    #[must_use]
+    pub fn max_output_tokens(&self, model: &str) -> Option<u32> {
+        self.find(model).ok().map(|model| model.limits.max_output_tokens)
+    }
+
+    /// The model's list price, for [`harness_core::RunCost::record`].
+    #[must_use]
+    pub fn pricing(&self, model: &str) -> Option<ModelPricing> {
+        self.find(model).ok().and_then(|model| model.pricing)
+    }
+
+    /// The models served by one provider.
+    pub fn for_provider(&self, provider: ProviderId) -> impl Iterator<Item = &ModelSpec> {
+        self.models.iter().filter(move |model| model.provider == provider)
     }
 
     pub fn validate_request(
@@ -297,6 +415,8 @@ pub enum ModelCatalogError {
     UnknownModel(CatalogModelId),
     #[error("duplicate catalog model `{0}`")]
     DuplicateModel(CatalogModelId),
+    #[error("model name `{model}` is ambiguous; use one of: {}", candidates.join(", "))]
+    AmbiguousModel { model: String, candidates: Vec<String> },
     #[error("model `{model}` does not support {option}")]
     UnsupportedOption { model: CatalogModelId, option: ModelOption },
     #[error(
@@ -305,86 +425,268 @@ pub enum ModelCatalogError {
     OutputTokenLimitExceeded { model: CatalogModelId, requested: u32, maximum: u32 },
 }
 
+/// Micro-minor units in one thousandth of a US dollar (a tenth of a cent).
+const MICROS_PER_MILLIDOLLAR: u128 = 100_000;
+
+/// Builds a price from thousandths of a dollar per million tokens, in the
+/// order input, output, cache read, cache write.
+const fn usd_millis(
+    input: u128,
+    output: u128,
+    cache_read: u128,
+    cache_write: u128,
+) -> ModelPricing {
+    ModelPricing::new(
+        input * MICROS_PER_MILLIDOLLAR,
+        output * MICROS_PER_MILLIDOLLAR,
+        cache_read * MICROS_PER_MILLIDOLLAR,
+        cache_write * MICROS_PER_MILLIDOLLAR,
+    )
+}
+
+const FULL: ModelCapabilities =
+    ModelCapabilities { tools: true, vision: true, reasoning: true, streaming_usage: true };
+const NO_REASONING: ModelCapabilities =
+    ModelCapabilities { tools: true, vision: true, reasoning: false, streaming_usage: true };
+
+fn limits(context_tokens: u32, max_output_tokens: u32) -> ModelLimits {
+    ModelLimits { context_tokens, max_output_tokens }
+}
+
+/// A model whose catalog ID is also its wire ID.
+fn model(
+    provider: ProviderId,
+    id: &str,
+    capabilities: ModelCapabilities,
+    limits: ModelLimits,
+    pricing: ModelPricing,
+) -> ModelSpec {
+    ModelSpec::new(id, provider, id, capabilities, limits).with_pricing(pricing)
+}
+
+/// A model that rejects a caller-chosen sampling temperature.
+fn fixed_sampling(spec: ModelSpec) -> ModelSpec {
+    spec.with_unsupported_options([ModelOption::Temperature])
+}
+
+// Limits and list prices as published by each provider on 2026-12-13. Prices
+// are for the base tier: Anthropic cache writes at the five-minute rate, and
+// the lowest prompt-size tier where a provider charges more for long prompts.
 fn built_in_models() -> Vec<ModelSpec> {
+    let mut models = anthropic_models();
+    models.extend(openai_models());
+    models.extend(gemini_models());
+    models
+}
+
+fn anthropic_models() -> Vec<ModelSpec> {
+    use ProviderId::Anthropic;
+    let large = limits(1_000_000, 128_000);
     vec![
-        ModelSpec::new(
-            "gpt-4o",
-            ProviderId::OpenAi,
-            "gpt-4o",
-            ModelCapabilities {
-                tools: true,
-                vision: true,
-                reasoning: false,
-                streaming_usage: true,
-            },
-            ModelLimits { context_tokens: 128_000, max_output_tokens: 16_384 },
-        ),
-        ModelSpec::new(
-            "gpt-4o-mini",
-            ProviderId::OpenAi,
-            "gpt-4o-mini",
-            ModelCapabilities {
-                tools: true,
-                vision: true,
-                reasoning: false,
-                streaming_usage: true,
-            },
-            ModelLimits { context_tokens: 128_000, max_output_tokens: 16_384 },
-        ),
-        ModelSpec::new(
-            "gpt-4.1",
-            ProviderId::OpenAi,
-            "gpt-4.1",
-            ModelCapabilities {
-                tools: true,
-                vision: true,
-                reasoning: false,
-                streaming_usage: true,
-            },
-            ModelLimits { context_tokens: 1_047_576, max_output_tokens: 32_768 },
-        ),
-        ModelSpec::new(
-            "o3",
-            ProviderId::OpenAi,
-            "o3",
-            ModelCapabilities { tools: true, vision: true, reasoning: true, streaming_usage: true },
-            ModelLimits { context_tokens: 200_000, max_output_tokens: 100_000 },
+        fixed_sampling(model(
+            Anthropic,
+            "claude-fable-5-2",
+            FULL,
+            large,
+            usd_millis(8_000, 40_000, 200, 10_000),
+        )),
+        fixed_sampling(model(
+            Anthropic,
+            "claude-fable-5-1",
+            FULL,
+            large,
+            usd_millis(10_000, 50_000, 250, 12_500),
+        )),
+        fixed_sampling(model(
+            Anthropic,
+            "claude-fable-5",
+            FULL,
+            large,
+            usd_millis(10_000, 50_000, 1_000, 12_500),
+        )),
+        fixed_sampling(model(
+            Anthropic,
+            "claude-opus-5-5",
+            FULL,
+            large,
+            usd_millis(4_000, 20_000, 200, 5_000),
+        )),
+        fixed_sampling(model(
+            Anthropic,
+            "claude-opus-5",
+            FULL,
+            large,
+            usd_millis(5_000, 25_000, 500, 6_250),
+        )),
+        fixed_sampling(model(
+            Anthropic,
+            "claude-opus-4-8",
+            FULL,
+            large,
+            usd_millis(5_000, 25_000, 500, 6_250),
+        )),
+        fixed_sampling(model(
+            Anthropic,
+            "claude-opus-4-7",
+            FULL,
+            large,
+            usd_millis(5_000, 25_000, 500, 6_250),
+        )),
+        model(Anthropic, "claude-opus-4-6", FULL, large, usd_millis(5_000, 25_000, 500, 6_250)),
+        fixed_sampling(model(
+            Anthropic,
+            "claude-sonnet-5-5",
+            FULL,
+            large,
+            usd_millis(2_000, 10_000, 100, 2_500),
+        )),
+        fixed_sampling(model(
+            Anthropic,
+            "claude-sonnet-5",
+            FULL,
+            large,
+            usd_millis(2_000, 10_000, 200, 2_500),
+        )),
+        model(Anthropic, "claude-sonnet-4-6", FULL, large, usd_millis(3_000, 15_000, 300, 3_750)),
+        // Priced for prompts up to 100K tokens; longer prompts cost more.
+        fixed_sampling(model(
+            Anthropic,
+            "claude-haiku-5-5",
+            FULL,
+            large,
+            usd_millis(100, 500, 10, 125),
+        )),
+        model(
+            Anthropic,
+            "claude-haiku-4-5",
+            FULL,
+            limits(200_000, 64_000),
+            usd_millis(1_000, 5_000, 100, 1_250),
         )
-        .with_unsupported_options([ModelOption::Temperature]),
-        ModelSpec::new(
-            "o4-mini",
-            ProviderId::OpenAi,
-            "o4-mini",
-            ModelCapabilities { tools: true, vision: true, reasoning: true, streaming_usage: true },
-            ModelLimits { context_tokens: 200_000, max_output_tokens: 100_000 },
-        )
-        .with_unsupported_options([ModelOption::Temperature]),
-        ModelSpec::new(
-            "claude-sonnet-4",
-            ProviderId::Anthropic,
-            "claude-sonnet-4-20250514",
-            ModelCapabilities { tools: true, vision: true, reasoning: true, streaming_usage: true },
-            ModelLimits { context_tokens: 200_000, max_output_tokens: 64_000 },
+        .with_aliases(["claude-haiku-4-5-20251001"]),
+    ]
+}
+
+fn openai_models() -> Vec<ModelSpec> {
+    use ProviderId::OpenAi;
+    let large = limits(1_050_000, 128_000);
+    let medium = limits(400_000, 128_000);
+    vec![
+        fixed_sampling(model(
+            OpenAi,
+            "gpt-6.3-astra",
+            FULL,
+            large,
+            usd_millis(8_000, 40_000, 400, 8_000),
+        )),
+        fixed_sampling(model(
+            OpenAi,
+            "gpt-6.2-sol",
+            FULL,
+            large,
+            usd_millis(2_000, 10_000, 100, 2_000),
+        )),
+        fixed_sampling(model(
+            OpenAi,
+            "gpt-6.1-terra",
+            FULL,
+            large,
+            usd_millis(1_000, 5_000, 50, 1_000),
+        )),
+        fixed_sampling(model(OpenAi, "gpt-6-luna", FULL, large, usd_millis(100, 500, 10, 100))),
+        fixed_sampling(model(
+            OpenAi,
+            "gpt-5.6-sol",
+            FULL,
+            large,
+            usd_millis(5_000, 30_000, 500, 5_000),
+        )),
+        // Priced for prompts under 272K tokens; longer prompts cost more.
+        fixed_sampling(model(
+            OpenAi,
+            "gpt-5.5",
+            FULL,
+            large,
+            usd_millis(5_000, 30_000, 500, 5_000),
+        )),
+        fixed_sampling(model(
+            OpenAi,
+            "gpt-5.4",
+            FULL,
+            large,
+            usd_millis(2_500, 15_000, 250, 2_500),
+        )),
+        fixed_sampling(model(
+            OpenAi,
+            "gpt-5.4-mini",
+            FULL,
+            medium,
+            usd_millis(750, 4_500, 75, 750),
+        )),
+        fixed_sampling(model(
+            OpenAi,
+            "gpt-5.2",
+            FULL,
+            medium,
+            usd_millis(1_750, 14_000, 175, 1_750),
+        )),
+        fixed_sampling(model(
+            OpenAi,
+            "gpt-5.1",
+            FULL,
+            medium,
+            usd_millis(1_250, 10_000, 125, 1_250),
+        )),
+        model(
+            OpenAi,
+            "gpt-4.1",
+            NO_REASONING,
+            limits(1_047_576, 32_768),
+            usd_millis(2_000, 8_000, 500, 2_000),
         ),
-        ModelSpec::new(
-            "claude-opus-4",
-            ProviderId::Anthropic,
-            "claude-opus-4-20250514",
-            ModelCapabilities { tools: true, vision: true, reasoning: true, streaming_usage: true },
-            ModelLimits { context_tokens: 200_000, max_output_tokens: 32_000 },
+        model(
+            OpenAi,
+            "gpt-4.1-mini",
+            NO_REASONING,
+            limits(1_047_576, 32_768),
+            usd_millis(400, 1_600, 100, 400),
         ),
-        ModelSpec::new(
-            "claude-3.5-haiku",
-            ProviderId::Anthropic,
-            "claude-3-5-haiku-latest",
-            ModelCapabilities {
-                tools: true,
-                vision: true,
-                reasoning: false,
-                streaming_usage: true,
-            },
-            ModelLimits { context_tokens: 200_000, max_output_tokens: 8_192 },
+        model(
+            OpenAi,
+            "gpt-4o",
+            NO_REASONING,
+            limits(128_000, 16_384),
+            usd_millis(2_500, 10_000, 1_250, 2_500),
         ),
+        model(
+            OpenAi,
+            "gpt-4o-mini",
+            NO_REASONING,
+            limits(128_000, 16_384),
+            usd_millis(150, 600, 75, 150),
+        ),
+    ]
+}
+
+fn gemini_models() -> Vec<ModelSpec> {
+    use ProviderId::Gemini;
+    let gemini_4 = limits(1_000_000, 64_000);
+    let gemini_3 = limits(1_048_576, 65_536);
+    vec![
+        model(Gemini, "gemini-4-carbon", FULL, gemini_4, usd_millis(4_000, 20_000, 200, 4_000)),
+        model(Gemini, "gemini-4-neon", FULL, gemini_4, usd_millis(3_000, 15_000, 150, 3_000)),
+        model(Gemini, "gemini-4-hydrogen", FULL, gemini_4, usd_millis(1_500, 7_500, 75, 1_500)),
+        // The published price doubles on 2027-01-01.
+        model(Gemini, "gemini-3.8-flash", FULL, gemini_3, usd_millis(750, 3_750, 75, 750)),
+        // Priced for prompts up to 200K tokens; longer prompts cost more.
+        model(
+            Gemini,
+            "gemini-3.1-pro-preview",
+            FULL,
+            gemini_3,
+            usd_millis(2_000, 12_000, 200, 2_000),
+        ),
+        model(Gemini, "gemini-3-flash-preview", FULL, gemini_3, usd_millis(500, 3_000, 50, 500)),
     ]
 }
 
@@ -419,32 +721,195 @@ mod tests {
 
     #[test]
     fn separates_catalog_provider_and_wire_identity() {
-        let catalog = ModelCatalog::built_in();
-        let model = catalog.resolve(&CatalogModelId::from("claude-sonnet-4")).unwrap();
+        let catalog = ModelCatalog::new([ModelSpec::new(
+            "fast",
+            ProviderId::Anthropic,
+            "claude-haiku-4-5",
+            no_tool_capabilities(),
+            ModelLimits { context_tokens: 200_000, max_output_tokens: 64_000 },
+        )])
+        .unwrap();
+        let model = catalog.resolve(&CatalogModelId::from("fast")).unwrap();
 
-        assert_eq!(model.id.as_str(), "claude-sonnet-4");
+        assert_eq!(model.id.as_str(), "fast");
         assert_eq!(model.provider, ProviderId::Anthropic);
-        assert_eq!(model.wire_model.as_str(), "claude-sonnet-4-20250514");
-        assert!(model.capabilities.reasoning);
-        assert_eq!(model.limits.max_output_tokens, 64_000);
+        assert_eq!(model.wire_model.as_str(), "claude-haiku-4-5");
+        assert_eq!(model.pricing, None);
     }
 
     #[test]
-    fn built_in_models_declare_capabilities_and_limits() {
+    fn built_in_models_are_unique_consistent_and_priced() {
         let catalog = ModelCatalog::built_in();
-        let gpt = catalog.resolve(&CatalogModelId::from("gpt-4o")).unwrap();
+        // `built_in` skips the fallible constructor, so check its invariant here.
+        assert_eq!(ModelCatalog::new(built_in_models()).unwrap().len(), catalog.len());
+        for provider in [ProviderId::Anthropic, ProviderId::OpenAi, ProviderId::Gemini] {
+            assert!(catalog.for_provider(provider).count() >= 3, "{provider}");
+        }
+        for model in catalog.iter() {
+            assert!(model.limits.context_tokens >= 128_000, "{}", model.id);
+            assert!(model.limits.max_output_tokens > 0, "{}", model.id);
+            assert!(model.limits.max_output_tokens < model.limits.context_tokens, "{}", model.id);
+            assert!(model.capabilities.tools && model.capabilities.vision, "{}", model.id);
+            let pricing = model.pricing.unwrap_or_else(|| panic!("{} has no price", model.id));
+            assert!(pricing.input_micros_per_million > 0, "{}", model.id);
+            assert!(
+                pricing.output_micros_per_million > pricing.input_micros_per_million,
+                "{}",
+                model.id
+            );
+            // Reading from the cache is always cheaper than fresh input.
+            assert!(
+                pricing.cache_read_micros_per_million < pricing.input_micros_per_million,
+                "{}",
+                model.id
+            );
+            assert!(
+                pricing.cache_write_micros_per_million >= pricing.input_micros_per_million,
+                "{}",
+                model.id
+            );
+        }
+    }
+
+    #[test]
+    fn built_in_entries_match_published_limits_and_prices() {
+        let catalog = ModelCatalog::built_in();
+
+        let sonnet = catalog.find("claude-sonnet-5-5").unwrap();
+        assert_eq!(sonnet.provider, ProviderId::Anthropic);
         assert_eq!(
-            gpt.capabilities,
-            ModelCapabilities {
-                tools: true,
-                vision: true,
-                reasoning: false,
-                streaming_usage: true
+            sonnet.limits,
+            ModelLimits { context_tokens: 1_000_000, max_output_tokens: 128_000 }
+        );
+        assert!(sonnet.capabilities.reasoning);
+        assert!(!sonnet.supports(ModelOption::Temperature));
+        // $2 in, $10 out, $0.10 cache read, $2.50 cache write per million tokens,
+        // where one dollar is 100 minor units of a million micros each.
+        assert_eq!(
+            sonnet.pricing,
+            Some(ModelPricing::new(200_000_000, 1_000_000_000, 10_000_000, 250_000_000))
+        );
+
+        let haiku = catalog.find("claude-haiku-4-5").unwrap();
+        assert_eq!(
+            haiku.limits,
+            ModelLimits { context_tokens: 200_000, max_output_tokens: 64_000 }
+        );
+        assert!(haiku.supports(ModelOption::Temperature));
+
+        let gpt = catalog.find("gpt-6.2-sol").unwrap();
+        assert_eq!(gpt.provider, ProviderId::OpenAi);
+        assert_eq!(
+            gpt.limits,
+            ModelLimits { context_tokens: 1_050_000, max_output_tokens: 128_000 }
+        );
+        assert_eq!(gpt.pricing.unwrap().cache_read_micros_per_million, 10_000_000);
+
+        let legacy = catalog.find("gpt-4.1").unwrap();
+        assert_eq!(
+            legacy.limits,
+            ModelLimits { context_tokens: 1_047_576, max_output_tokens: 32_768 }
+        );
+        assert!(!legacy.capabilities.reasoning);
+        assert!(legacy.supports(ModelOption::Temperature));
+
+        let gemini = catalog.find("gemini-3.8-flash").unwrap();
+        assert_eq!(gemini.provider, ProviderId::Gemini);
+        assert_eq!(
+            gemini.limits,
+            ModelLimits { context_tokens: 1_048_576, max_output_tokens: 65_536 }
+        );
+        assert_eq!(gemini.pricing.unwrap().input_micros_per_million, 75_000_000);
+    }
+
+    #[test]
+    fn pricing_hook_costs_a_usage_record() {
+        let catalog = ModelCatalog::built_in();
+        let usage = harness_core::Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 100_000,
+            cache_read_tokens: 2_000_000,
+            cache_write_tokens: 400_000,
+        };
+        let cost = catalog.pricing("anthropic/claude-opus-5-5").unwrap().cost(usage);
+        // $4 input + $2 output + $0.40 cache reads + $2 cache writes = $8.40.
+        assert_eq!(cost.total_micros(), 840_000_000);
+        assert_eq!(catalog.pricing("no-such-model"), None);
+    }
+
+    #[test]
+    fn context_window_resolves_ids_aliases_and_provider_prefixes() {
+        let catalog = ModelCatalog::built_in();
+        assert_eq!(catalog.context_window("claude-opus-5-5"), Some(1_000_000));
+        assert_eq!(catalog.context_window(" anthropic/claude-haiku-4-5 "), Some(200_000));
+        assert_eq!(catalog.context_window("claude-haiku-4-5-20251001"), Some(200_000));
+        assert_eq!(catalog.context_window("openai/gpt-4o"), Some(128_000));
+        assert_eq!(catalog.context_window("gemini/gemini-4-neon"), Some(1_000_000));
+        assert_eq!(catalog.max_output_tokens("gpt-4o"), Some(16_384));
+        // The wrong provider prefix does not match another provider's model.
+        assert_eq!(catalog.context_window("openai/claude-opus-5-5"), None);
+        assert_eq!(catalog.context_window("qwen2.5-coder"), None);
+        assert_eq!(catalog.context_window(""), None);
+    }
+
+    #[test]
+    fn find_prefers_catalog_ids_and_reports_ambiguity() {
+        let spec = |id: &str, provider, wire: &str| {
+            ModelSpec::new(
+                id,
+                provider,
+                wire,
+                no_tool_capabilities(),
+                ModelLimits { context_tokens: 8_000, max_output_tokens: 1_024 },
+            )
+        };
+        let catalog = ModelCatalog::new([
+            spec("fast", ProviderId::OpenAi, "shared-wire"),
+            spec("smart", ProviderId::Anthropic, "shared-wire"),
+            spec("shared-id", ProviderId::Gemini, "gemini-wire"),
+            spec("other", ProviderId::OpenAi, "shared-id"),
+        ])
+        .unwrap();
+
+        assert_eq!(catalog.find("fast").unwrap().provider, ProviderId::OpenAi);
+        // A catalog ID beats another model's wire ID of the same name.
+        assert_eq!(catalog.find("shared-id").unwrap().provider, ProviderId::Gemini);
+        assert_eq!(catalog.find("gemini-wire").unwrap().id.as_str(), "shared-id");
+        assert_eq!(
+            catalog.find("shared-wire").unwrap_err(),
+            ModelCatalogError::AmbiguousModel {
+                model: "shared-wire".into(),
+                candidates: vec!["openai/fast".into(), "anthropic/smart".into()],
             }
         );
-        assert_eq!(gpt.limits, ModelLimits { context_tokens: 128_000, max_output_tokens: 16_384 });
-        assert!(catalog.iter().all(|model| model.limits.context_tokens > 0));
-        assert!(catalog.iter().all(|model| model.limits.max_output_tokens > 0));
+        // A provider prefix removes the ambiguity.
+        assert_eq!(catalog.find("anthropic/shared-wire").unwrap().id.as_str(), "smart");
+        assert_eq!(
+            catalog.find("missing").unwrap_err(),
+            ModelCatalogError::UnknownModel(CatalogModelId::from("missing"))
+        );
+        // An unknown prefix is part of the name, as in `org/model` identifiers.
+        assert!(matches!(
+            catalog.find("meta-llama/llama"),
+            Err(ModelCatalogError::UnknownModel(_))
+        ));
+    }
+
+    #[test]
+    fn with_models_adds_and_replaces_entries() {
+        let custom = ModelSpec::new(
+            "gpt-4o",
+            ProviderId::OpenAi,
+            "my-gpt-4o-deployment",
+            no_tool_capabilities(),
+            ModelLimits { context_tokens: 64_000, max_output_tokens: 4_096 },
+        );
+        let before = ModelCatalog::built_in().len();
+        let catalog = ModelCatalog::built_in().with_models([custom, test_spec()]);
+        assert_eq!(catalog.len(), before + 1);
+        assert_eq!(catalog.context_window("gpt-4o"), Some(64_000));
+        assert_eq!(catalog.context_window("my-gpt-4o-deployment"), Some(64_000));
+        assert_eq!(catalog.context_window("test-model"), Some(8_000));
     }
 
     #[test]
@@ -483,11 +948,11 @@ mod tests {
         }
 
         let catalog = ModelCatalog::built_in();
-        let o3 = catalog.resolve(&CatalogModelId::from("o3")).unwrap();
+        let reasoning = catalog.resolve(&CatalogModelId::from("gpt-5.4")).unwrap();
         assert_eq!(
-            o3.validate_options([ModelOption::Temperature]).unwrap_err(),
+            reasoning.validate_options([ModelOption::Temperature]).unwrap_err(),
             ModelCatalogError::UnsupportedOption {
-                model: CatalogModelId::from("o3"),
+                model: CatalogModelId::from("gpt-5.4"),
                 option: ModelOption::Temperature,
             }
         );

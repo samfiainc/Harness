@@ -4,7 +4,7 @@ use futures::StreamExt;
 use harness_core::{ToolCall, Usage};
 use harness_provider::{
     AnthropicProvider, CompletionRequest, ModelProvider, OpenAiProvider, ProviderError,
-    ProviderErrorKind, ProviderStream, StopReason, StreamEvent,
+    ProviderStream, StopReason, StreamEvent,
 };
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
@@ -155,8 +155,9 @@ fn fragment_calls(calls: &[FixtureCall], rng: &mut DeterministicRng) -> Vec<Call
         .iter()
         .map(|call| CallFragments {
             index: call.index,
-            ids: fragment_text(&call.id, rng),
-            names: fragment_text(&call.name, rng),
+            // Providers send the id and name whole, in the first delta.
+            ids: vec![call.id.clone()],
+            names: vec![call.name.clone()],
             arguments: fragment_text(&call.argument_text, rng),
         })
         .collect()
@@ -225,7 +226,8 @@ fn openai_body(seed: u64) -> String {
     body.push_str(&sse(json!({
         "choices": [],
         "usage": {
-            "prompt_tokens": USAGE.input_tokens,
+            // OpenAI counts cached tokens inside `prompt_tokens`.
+            "prompt_tokens": USAGE.input_tokens + USAGE.cache_read_tokens,
             "completion_tokens": USAGE.output_tokens,
             "prompt_tokens_details": { "cached_tokens": USAGE.cache_read_tokens }
         }
@@ -447,32 +449,43 @@ fn argument_error_body(kind: ProviderKind, arguments: &str, close_call: bool) ->
     }
 }
 
+fn assert_invalid_tool_call(events: Vec<Result<StreamEvent, ProviderError>>, context: &str) {
+    let events = events.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+    let calls = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::ToolCall(call) => Some(call),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 1, "{context}: {events:?}");
+    assert_eq!(calls[0].name, "read_file", "{context}");
+    assert!(
+        harness_provider::invalid_tool_arguments(&calls[0].arguments).is_some(),
+        "{context}: arguments were not marked invalid: {}",
+        calls[0].arguments
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Done(_))), "{context}: {events:?}");
+}
+
 #[tokio::test]
-async fn malformed_and_truncated_tool_arguments_are_protocol_errors() {
-    for kind in [ProviderKind::OpenAi, ProviderKind::Anthropic] {
-        for (seed, arguments) in [(17, r#"{"path":]"#), (18, r#"{"path":"雪"#)] {
+async fn malformed_and_truncated_tool_arguments_surface_as_invalid_tool_calls() {
+    for (seed, arguments) in [(17, r#"{"path":]"#), (18, r#"{"path":"雪"#)] {
+        for kind in [ProviderKind::Anthropic, ProviderKind::OpenAi] {
             let events =
                 collect_fragmented(kind, argument_error_body(kind, arguments, true), seed).await;
-            assert_eq!(events.len(), 1, "unexpected events for seed {seed}: {events:?}");
-            let error = events.into_iter().next().unwrap().unwrap_err();
-            assert_eq!(error.kind, ProviderErrorKind::Protocol);
-            assert!(
-                error.message.contains("malformed tool arguments"),
-                "unexpected error for seed {seed}: {error}"
-            );
+            assert_invalid_tool_call(events, &format!("seed {seed}"));
         }
     }
 
+    // A tool block the server never closed is still handed back to the model.
     let events = collect_fragmented(
         ProviderKind::Anthropic,
         argument_error_body(ProviderKind::Anthropic, r#"{"path":"雪"#, false),
         19,
     )
     .await;
-    assert_eq!(events.len(), 1, "unexpected events: {events:?}");
-    let error = events.into_iter().next().unwrap().unwrap_err();
-    assert_eq!(error.kind, ProviderErrorKind::Protocol);
-    assert!(error.message.contains("incomplete tool call"), "unexpected error: {error}");
+    assert_invalid_tool_call(events, "anthropic unclosed block");
 }
 
 fn spawn_cancellation_server(kind: ProviderKind) -> TestServer {

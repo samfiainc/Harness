@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -115,6 +119,20 @@ impl RateLimitSnapshot {
         }
     }
 
+    /// The latest reset time among windows that report no remaining capacity.
+    ///
+    /// `None` means no reported window is exhausted, or an exhausted window
+    /// did not say when it resets.
+    #[must_use]
+    pub fn exhausted_until(&self) -> Option<DateTime<Utc>> {
+        [self.requests, self.tokens, self.input_tokens, self.output_tokens]
+            .into_iter()
+            .flatten()
+            .filter(|window| window.remaining == Some(0))
+            .filter_map(|window| window.resets_at)
+            .max()
+    }
+
     /// Returns whether no supported rate-limit values were parsed.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -137,6 +155,9 @@ pub struct RateLimitCache {
 }
 
 impl RateLimitCache {
+    /// Most provider/model pairs retained; the lowest-sorting key is evicted.
+    pub const MAX_ENTRIES: usize = 1_024;
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -153,6 +174,10 @@ impl RateLimitCache {
             return self.get(provider, model);
         }
         let key = CacheKey::new(provider, model);
+        if self.snapshots.len() >= Self::MAX_ENTRIES && !self.snapshots.contains_key(&key) {
+            // Model names can come from user input; never grow without bound.
+            self.snapshots.pop_first();
+        }
         Some(
             self.snapshots
                 .entry(key)
@@ -174,6 +199,118 @@ impl RateLimitCache {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.snapshots.is_empty()
+    }
+}
+
+/// A [`RateLimitCache`] shared between adapters and the retry layer.
+///
+/// Adapters record the rate-limit headers of every response; the retry layer
+/// records server-directed delays and asks, before sending, whether the
+/// provider has said to wait. Cloning yields another handle to the same state.
+#[derive(Clone, Debug, Default)]
+pub struct RateLimitTracker {
+    state: Arc<Mutex<TrackerState>>,
+}
+
+#[derive(Debug, Default)]
+struct TrackerState {
+    cache: RateLimitCache,
+    /// When each provider/model pair may be called again.
+    blocked_until: BTreeMap<CacheKey, DateTime<Utc>>,
+}
+
+impl RateLimitTracker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records rate-limit information observed at `now`.
+    ///
+    /// A snapshot with an exhausted window or a `retry_after` blocks the pair
+    /// until the later of the two. Any other non-empty snapshot shows the
+    /// provider is accepting requests again and lifts an earlier block.
+    pub fn record(
+        &self,
+        provider: &str,
+        model: &str,
+        snapshot: RateLimitSnapshot,
+        now: DateTime<Utc>,
+    ) {
+        if snapshot.is_empty() {
+            return;
+        }
+        let retry_at = snapshot
+            .retry_after
+            .and_then(|delay| chrono::Duration::from_std(delay).ok())
+            .and_then(|delay| now.checked_add_signed(delay));
+        let blocked_until = [retry_at, snapshot.exhausted_until()]
+            .into_iter()
+            .flatten()
+            .filter(|at| *at > now)
+            .max();
+        let key = CacheKey::new(provider, model);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cache.update(provider, model, snapshot);
+        match blocked_until {
+            Some(until) => {
+                if state.blocked_until.len() >= RateLimitCache::MAX_ENTRIES
+                    && !state.blocked_until.contains_key(&key)
+                {
+                    state.blocked_until.pop_first();
+                }
+                state.blocked_until.insert(key, until);
+            }
+            None => {
+                state.blocked_until.remove(&key);
+            }
+        }
+    }
+
+    /// Records a server-directed delay taken from an error.
+    pub fn record_retry_after(
+        &self,
+        provider: &str,
+        model: &str,
+        retry_after: Duration,
+        now: DateTime<Utc>,
+    ) {
+        let snapshot =
+            RateLimitSnapshot { retry_after: Some(retry_after), ..RateLimitSnapshot::default() };
+        self.record(provider, model, snapshot, now);
+    }
+
+    /// The most recent merged snapshot for a provider/model pair.
+    #[must_use]
+    pub fn snapshot(&self, provider: &str, model: &str) -> Option<RateLimitSnapshot> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cache.get(provider, model).copied()
+    }
+
+    /// How much longer the provider asked callers to wait, if it still applies.
+    #[must_use]
+    pub fn blocked_for(&self, provider: &str, model: &str, now: DateTime<Utc>) -> Option<Duration> {
+        let key = CacheKey::new(provider, model);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let until = *state.blocked_until.get(&key)?;
+        match until.signed_duration_since(now).to_std() {
+            Ok(remaining) if !remaining.is_zero() => Some(remaining),
+            _ => {
+                state.blocked_until.remove(&key);
+                None
+            }
+        }
+    }
+
+    /// Number of provider/model pairs with a recorded snapshot.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).cache.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -241,7 +378,7 @@ fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok().map(str::trim).filter(|value| !value.is_empty())
 }
 
-fn parse_retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Duration> {
+pub(crate) fn parse_retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<Duration> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
@@ -505,6 +642,114 @@ mod tests {
         assert_eq!(cache.get("openai", " gpt-4o "), Some(&cached));
         assert_eq!(cache.get("openai", "GPT-4o"), None);
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn cache_size_is_bounded() {
+        let snapshot = RateLimitSnapshot {
+            retry_after: Some(Duration::from_secs(1)),
+            ..RateLimitSnapshot::default()
+        };
+        let mut cache = RateLimitCache::new();
+        for index in 0..RateLimitCache::MAX_ENTRIES + 50 {
+            cache.update("openai", &format!("model-{index:05}"), snapshot);
+        }
+        assert_eq!(cache.len(), RateLimitCache::MAX_ENTRIES);
+        assert!(cache.get("openai", "model-00000").is_none());
+        assert!(cache.get("openai", "model-01073").is_some());
+    }
+
+    fn exhausted(resets_at: DateTime<Utc>) -> RateLimitWindow {
+        RateLimitWindow { limit: Some(10), remaining: Some(0), resets_at: Some(resets_at) }
+    }
+
+    #[test]
+    fn exhausted_until_is_the_latest_reset_of_an_empty_window() {
+        let soon = now() + chrono::Duration::seconds(5);
+        let later = now() + chrono::Duration::seconds(30);
+        let snapshot = RateLimitSnapshot {
+            requests: Some(exhausted(soon)),
+            tokens: Some(exhausted(later)),
+            // Capacity remains here, so its reset is irrelevant.
+            input_tokens: Some(RateLimitWindow {
+                limit: Some(10),
+                remaining: Some(3),
+                resets_at: Some(later + chrono::Duration::hours(1)),
+            }),
+            // Exhausted without a reset time: nothing to wait for.
+            output_tokens: Some(RateLimitWindow {
+                remaining: Some(0),
+                ..RateLimitWindow::default()
+            }),
+            retry_after: None,
+        };
+        assert_eq!(snapshot.exhausted_until(), Some(later));
+        assert_eq!(RateLimitSnapshot::default().exhausted_until(), None);
+    }
+
+    #[test]
+    fn tracker_blocks_until_reset_and_unblocks_on_fresh_capacity() {
+        let tracker = RateLimitTracker::new();
+        assert!(tracker.is_empty());
+        assert_eq!(tracker.blocked_for("anthropic", "claude", now()), None);
+
+        let reset = now() + chrono::Duration::seconds(20);
+        tracker.record(
+            "Anthropic",
+            "claude",
+            RateLimitSnapshot { requests: Some(exhausted(reset)), ..RateLimitSnapshot::default() },
+            now(),
+        );
+        assert_eq!(
+            tracker.blocked_for("anthropic", "claude", now()),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            tracker.blocked_for("anthropic", "claude", now() + chrono::Duration::seconds(15)),
+            Some(Duration::from_secs(5))
+        );
+        // Other models and providers are unaffected.
+        assert_eq!(tracker.blocked_for("anthropic", "other", now()), None);
+        assert_eq!(tracker.blocked_for("openai", "claude", now()), None);
+        assert_eq!(
+            tracker.snapshot("anthropic", "claude").unwrap().requests,
+            Some(exhausted(reset))
+        );
+        assert_eq!(tracker.len(), 1);
+
+        // A later response with capacity lifts the block.
+        tracker.record(
+            "anthropic",
+            "claude",
+            RateLimitSnapshot {
+                requests: Some(RateLimitWindow {
+                    remaining: Some(9),
+                    ..RateLimitWindow::default()
+                }),
+                ..RateLimitSnapshot::default()
+            },
+            now(),
+        );
+        assert_eq!(tracker.blocked_for("anthropic", "claude", now()), None);
+    }
+
+    #[test]
+    fn tracker_honours_retry_after_and_expires_it() {
+        let tracker = RateLimitTracker::new();
+        let shared = tracker.clone();
+        shared.record_retry_after("openai", "gpt", Duration::from_secs(8), now());
+        assert_eq!(tracker.blocked_for("openai", "gpt", now()), Some(Duration::from_secs(8)));
+        assert_eq!(
+            tracker.blocked_for("openai", "gpt", now() + chrono::Duration::seconds(8)),
+            None
+        );
+        // Once expired, the block is forgotten rather than re-reported.
+        assert_eq!(tracker.blocked_for("openai", "gpt", now()), None);
+
+        // Empty snapshots and already-elapsed delays change nothing.
+        tracker.record("openai", "gpt", RateLimitSnapshot::default(), now());
+        tracker.record_retry_after("openai", "gpt", Duration::ZERO, now());
+        assert_eq!(tracker.blocked_for("openai", "gpt", now()), None);
     }
 
     #[test]

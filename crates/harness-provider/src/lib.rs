@@ -1,32 +1,49 @@
 //! Streaming model-provider abstractions.
+//!
+//! [`ModelProvider`] is the boundary between Harness and a model vendor. The
+//! adapters translate each vendor's streaming API into [`StreamEvent`]s.
+//! [`ProviderRegistry`] builds a provider from a `provider/model` spec,
+//! [`RetryingProvider`] and [`FallbackProvider`] add retries and failover, and
+//! [`ModelCatalog`] describes model limits and prices. See the crate README.
 
 #![forbid(unsafe_code)]
 
 mod anthropic;
 mod catalog;
 mod error;
+mod fallback;
 mod gemini;
+mod http;
 mod mock;
 mod ollama;
 mod openai;
 mod openai_responses;
 mod provider;
 mod rate_limit;
+mod registry;
 mod retry;
+mod retrying;
+mod tool_args;
 mod types;
 
-pub use anthropic::AnthropicProvider;
+pub use anthropic::{AnthropicProvider, PromptCaching};
 pub use catalog::{
     CatalogModelId, ModelCapabilities, ModelCatalog, ModelCatalogError, ModelLimits, ModelOption,
     ModelSpec, ProviderId, WireModelId,
 };
 pub use error::{ProviderError, ProviderErrorKind};
+pub use fallback::{FallbackProvider, FallbackTarget};
 pub use gemini::GeminiProvider;
 pub use mock::{ScriptedProvider, text_response};
 pub use ollama::OllamaProvider;
-pub use openai::OpenAiProvider;
+pub use openai::{MaxTokensParam, OpenAiProvider};
 pub use openai_responses::OpenAiResponsesProvider;
 pub use provider::ModelProvider;
-pub use rate_limit::{RateLimitCache, RateLimitSnapshot, RateLimitWindow};
-pub use retry::{RetryPolicy, RetrySafety};
+pub use rate_limit::{RateLimitCache, RateLimitSnapshot, RateLimitTracker, RateLimitWindow};
+pub use registry::{
+    ProviderApi, ProviderDescription, ProviderRegistry, RegistryError, ResolvedModel,
+};
+pub use retry::{RetryNotice, RetryPolicy, RetrySafety};
+pub use retrying::RetryingProvider;
+pub use tool_args::{INVALID_TOOL_ARGUMENTS_KEY, invalid_tool_arguments};
 pub use types::{CompletionRequest, ProviderStream, StopReason, StreamEvent};

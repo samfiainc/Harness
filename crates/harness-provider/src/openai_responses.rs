@@ -19,14 +19,15 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream, StopReason,
-    StreamEvent,
+    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream,
+    RateLimitTracker, StopReason, StreamEvent, http,
 };
 
 pub struct OpenAiResponsesProvider {
     client: Client,
     api_key: SecretString,
     base_url: String,
+    rate_limits: Option<RateLimitTracker>,
 }
 
 impl OpenAiResponsesProvider {
@@ -36,7 +37,12 @@ impl OpenAiResponsesProvider {
             .user_agent(concat!("harness/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| ProviderError::new(ProviderErrorKind::Network, error.to_string()))?;
-        Ok(Self { client, api_key, base_url: base_url.into().trim_end_matches('/').to_owned() })
+        Ok(Self {
+            client,
+            api_key,
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            rate_limits: None,
+        })
     }
 
     pub fn from_env() -> Result<Self, ProviderError> {
@@ -46,6 +52,13 @@ impl OpenAiResponsesProvider {
         let base_url =
             std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
         Self::new(SecretString::from(api_key), base_url)
+    }
+
+    /// Records the rate-limit headers of every response into `rate_limits`.
+    #[must_use]
+    pub fn with_rate_limits(mut self, rate_limits: RateLimitTracker) -> Self {
+        self.rate_limits = Some(rate_limits);
+        self
     }
 
     fn endpoint(&self) -> String {
@@ -80,14 +93,22 @@ impl ModelProvider for OpenAiResponsesProvider {
                 .send() => response
                     .map_err(|error| ProviderError::new(ProviderErrorKind::Network, error.to_string()))?,
         };
+        http::record_rate_limits(
+            self.rate_limits.as_ref(),
+            http::RateLimitHeaders::OpenAi,
+            self.id(),
+            &request.model,
+            response.headers(),
+        );
         let status = response.status();
         if !status.is_success() {
+            let retry_after = http::retry_after(response.headers());
             let message = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
-                message = response.text() => message.unwrap_or_else(|_| "unknown API error".into()),
+                message = http::read_error_body(response) => message,
             };
-            return Err(api_error(status, &message));
+            return Err(api_error(status, &message, retry_after));
         }
         Ok(Box::pin(responses_stream(response, cancellation)))
     }
@@ -579,14 +600,19 @@ fn responses_stream(
     }
 }
 
+/// Converts provider usage into Harness usage, whose categories are disjoint:
+/// `input_tokens` excludes the tokens also counted as cache reads.
 fn parse_usage(value: &Value) -> Usage {
+    let prompt_tokens = value.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read_tokens = value
+        .pointer("/input_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(prompt_tokens);
     Usage {
-        input_tokens: value.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+        input_tokens: prompt_tokens - cache_read_tokens,
         output_tokens: value.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
-        cache_read_tokens: value
-            .pointer("/input_tokens_details/cached_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        cache_read_tokens,
         cache_write_tokens: 0,
     }
 }
@@ -607,18 +633,13 @@ fn stream_api_error(value: &Value) -> ProviderError {
     ProviderError::new(kind, format!("OpenAI Responses {code}: {message}"))
 }
 
-fn api_error(status: StatusCode, body: &str) -> ProviderError {
-    let kind = match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ProviderErrorKind::Authentication,
-        StatusCode::TOO_MANY_REQUESTS => ProviderErrorKind::RateLimited,
-        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
-            ProviderErrorKind::InvalidRequest
-        }
-        _ if status.is_server_error() => ProviderErrorKind::Server,
-        _ => ProviderErrorKind::Network,
-    };
-    let excerpt = body.chars().take(4096).collect::<String>();
-    ProviderError::new(kind, format!("OpenAI Responses HTTP {status}: {excerpt}"))
+fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> ProviderError {
+    let mut error = ProviderError::new(
+        http::kind_for_status(status),
+        format!("OpenAI Responses HTTP {}: {}", status.as_u16(), http::excerpt(body.trim())),
+    );
+    error.retry_after = retry_after;
+    error
 }
 
 #[cfg(test)]
@@ -747,7 +768,7 @@ mod tests {
                     arguments: json!({"path": "a.rs"}),
                 }),
                 StreamEvent::Usage(Usage {
-                    input_tokens: 20,
+                    input_tokens: 15,
                     output_tokens: 8,
                     cache_read_tokens: 5,
                     cache_write_tokens: 0,
