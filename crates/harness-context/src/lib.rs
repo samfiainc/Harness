@@ -9,6 +9,7 @@ mod budget;
 mod compact;
 mod cut;
 mod files;
+mod manager;
 mod overflow;
 mod prune;
 mod render;
@@ -32,6 +33,7 @@ pub use cut::{CutPoint, choose_cut};
 pub use files::{
     FileOp, FileOpKind, FileRecord, FileTracker, RestorationPlan, RestoreFile, file_ops,
 };
+pub use manager::{CompactionReport, ContextConfig, ContextManager};
 pub use overflow::is_context_overflow;
 pub use prune::{PRUNED_PREFIX, PruneConfig, PruneReport, is_pruned, prune_tool_results};
 pub use summary::{
