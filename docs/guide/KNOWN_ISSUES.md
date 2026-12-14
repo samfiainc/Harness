@@ -335,3 +335,15 @@ Workaround: with `--json`, a limit leaves a report on standard output and a usag
 The route table in `crates/harness-server/README.md` describes `DELETE /v1/sessions/{session_id}` as "Delete a session". With the wiring `harness serve` uses, the session is only hidden for the lifetime of that server process. Its files stay under the data directory, `harness sessions` keeps listing it, and a restarted server serves it again. (The crate README does say this under "Integration seams"; the route description and the `204` do not.)
 
 Reproduce: start `harness serve --provider mock`, create a session with `POST /v1/sessions`, `DELETE` it (`204`), then run `harness sessions` with the same data directory.
+
+## The terminal UI queues typed input until the run ends; it does not steer
+
+`docs/ARCHITECTURE.md` says, under "Steering": "Input typed while a run is in progress is queued and delivered at the next step boundary. … The TUI queues prompts, and the server delivers `POST …/runs/{id}/steer` the same way." In the terminal UI a prompt typed during a run is held until that run has **finished** and is then sent as a new run. Only the server's `steer` route delivers guidance at a step boundary inside the run.
+
+Reproduce: script a run that calls `bash` with `sleep 3` and then answers, start `harness tui --provider mock --mode auto`, send a prompt, and type a second prompt while `sleep` is running. The transcript shows the first run's final answer, then the second prompt, then a second run.
+
+## The terminal UI has no way to change the permission mode
+
+`harness chat` has `/mode`; the terminal UI has no equivalent command or key, although `PermissionMode::next` is documented as "the next mode in the cycle a UI offers on a mode-switch key". Typing `/mode` and pressing `Enter` completes to `/model `.
+
+The UI also lists `/model [name]` and `/compact [focus]`, which answer `… is not available: this build's runtime does not support it yet`.
