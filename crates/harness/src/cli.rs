@@ -82,6 +82,17 @@ pub enum Command {
     /// Inspect and trust Model Context Protocol servers.
     #[command(subcommand)]
     Mcp(McpCommand),
+    /// Show the configuration that would be used here, and where each part
+    /// comes from, without starting anything.
+    Config(ConfigArgs),
+    /// Create a starter `.harness/settings.json` and `AGENTS.md` in the workspace.
+    Init {
+        /// Overwrite files that already exist.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print a shell completion script, e.g. `harness completions zsh`.
+    Completions { shell: clap_complete::Shell },
 }
 
 /// How tightly shell commands are confined.
@@ -191,6 +202,12 @@ pub struct RunArgs {
     /// progress, ending with a `result` line. For programmatic consumers.
     #[arg(long, conflicts_with = "json")]
     pub stream_json: bool,
+    #[command(flatten)]
+    pub agent: AgentArgs,
+}
+
+#[derive(Clone, Debug, Default, Args)]
+pub struct ConfigArgs {
     #[command(flatten)]
     pub agent: AgentArgs,
 }

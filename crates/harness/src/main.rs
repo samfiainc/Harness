@@ -13,6 +13,7 @@ mod provider;
 mod render;
 mod sandbox;
 mod serve;
+mod setup;
 mod tui;
 
 use std::{
@@ -108,6 +109,13 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Doctor => manage::doctor(workspace, &data_dir, cli.json).await,
         Command::Models => manage::models(cli.json),
         Command::Mcp(command) => manage::mcp(workspace, &data_dir, command, cli.json).await,
+        Command::Config(args) => setup::show_config(workspace, &data_dir, &args.agent, cli.json),
+        Command::Init { force } => setup::init(workspace, force),
+        Command::Completions { shell } => {
+            let mut command = <Cli as clap::CommandFactory>::command();
+            clap_complete::generate(shell, &mut command, "harness", &mut std::io::stdout());
+            Ok(())
+        }
     }
     .map(|()| ExitCode::SUCCESS)
 }
