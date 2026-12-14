@@ -167,8 +167,8 @@ impl FileIndex {
 
     /// Refresh the index and return a sorted snapshot capped at `max_entries`.
     ///
-    /// Ignore files are evaluated on every call. Files which cannot be read or
-    /// inspected are omitted from this snapshot rather than retained stale data.
+    /// Ignore files are evaluated on every call. Entries which cannot be traversed
+    /// or inspected are omitted from this snapshot rather than retained as stale data.
     pub fn snapshot(&self) -> Result<FileIndexSnapshot, ToolError> {
         let mut state = self.state();
         let scan = self.scan(&state.entries);
@@ -184,10 +184,11 @@ impl FileIndex {
         self.state().entries.clear();
     }
 
-    /// Forget a file or directory subtree without following symbolic links.
+    /// Forget a cached file or directory subtree.
     ///
     /// Returns the number of cached entries removed. Paths must be relative to
-    /// the workspace and may not escape it. Invalidating the root clears the index.
+    /// the workspace and may not escape it, including through symbolic links.
+    /// Invalidating the root clears the index.
     pub fn invalidate_path(&self, path: impl AsRef<Path>) -> Result<usize, ToolError> {
         let resolved = self.workspace.resolve(path)?;
         let relative = resolved
@@ -313,5 +314,59 @@ mod tests {
         let empty = FileIndex::new(temp.path(), 0).unwrap().snapshot().unwrap();
         assert!(empty.is_empty());
         assert!(empty.is_truncated());
+    }
+
+    #[test]
+    fn invalidates_only_the_requested_subtree() {
+        let temp = tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("src/nested")).unwrap();
+        fs::create_dir(temp.path().join("src-other")).unwrap();
+        fs::write(temp.path().join("src/a.rs"), "a").unwrap();
+        fs::write(temp.path().join("src/nested/b.rs"), "b").unwrap();
+        fs::write(temp.path().join("src-other/c.rs"), "c").unwrap();
+        fs::write(temp.path().join("root.rs"), "root").unwrap();
+        let index = FileIndex::new(temp.path(), 10).unwrap();
+        let initial = index.snapshot().unwrap();
+
+        assert_eq!(index.invalidate_path("src").unwrap(), 2);
+        assert_eq!(index.invalidate_path("missing.rs").unwrap(), 0);
+        assert_eq!(index.snapshot().unwrap(), initial);
+        assert_eq!(index.invalidate_path("").unwrap(), 4);
+        assert_eq!(index.snapshot().unwrap(), initial);
+
+        index.invalidate();
+        assert_eq!(index.snapshot().unwrap(), initial);
+    }
+
+    #[test]
+    fn rejects_invalid_paths_before_invalidation() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("a.txt"), "a").unwrap();
+        let index = FileIndex::new(temp.path(), 10).unwrap();
+        index.snapshot().unwrap();
+
+        assert!(index.invalidate_path("../outside.txt").is_err());
+        assert!(index.invalidate_path(temp.path().join("a.txt")).is_err());
+        assert!(index.invalidate_path("src/../../outside.txt").is_err());
+        assert_eq!(index.invalidate_path("a.txt").unwrap(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn excludes_symlinks_and_rejects_escaping_invalidation() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+        fs::write(temp.path().join("visible.txt"), "visible").unwrap();
+        symlink(outside.path().join("secret.txt"), temp.path().join("file-link")).unwrap();
+        symlink(outside.path(), temp.path().join("directory-link")).unwrap();
+        symlink(temp.path().join("visible.txt"), temp.path().join("internal-link")).unwrap();
+        let index = FileIndex::new(temp.path(), 10).unwrap();
+
+        assert_eq!(paths(&index.snapshot().unwrap()), [Path::new("visible.txt")]);
+        assert!(index.invalidate_path("file-link").is_err());
+        assert!(index.invalidate_path("directory-link/secret.txt").is_err());
     }
 }
