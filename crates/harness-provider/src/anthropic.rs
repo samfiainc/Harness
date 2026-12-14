@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     CompletionRequest, ModelCatalog, ModelOption, ModelProvider, ModelSpec, ProviderError,
-    ProviderErrorKind, ProviderId, ProviderStream, RateLimitTracker, ReasoningControl, StopReason,
-    StreamEvent, TopEffort, http,
+    ProviderErrorKind, ProviderId, ProviderStateSink, ProviderStream, RateLimitTracker,
+    ReasoningControl, StopReason, StreamEvent, TopEffort, http, provider_state,
     tool_args::{MAX_TOOL_ARGUMENT_BYTES, parse_tool_arguments},
 };
 
@@ -20,6 +20,9 @@ use crate::{
 /// Adaptive thinking interleaves without it.
 /// <https://platform.claude.com/docs/en/build-with-claude/extended-thinking#interleaved-thinking>
 const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+
+/// Key of this adapter's entry in a message's provider state.
+const STATE_API: &str = "anthropic";
 
 /// Smallest `thinking.budget_tokens` the API accepts.
 const MIN_THINKING_BUDGET: u32 = 1_024;
@@ -166,7 +169,8 @@ impl ModelProvider for AnthropicProvider {
             };
             return Err(api_error(status, &body, retry_after));
         }
-        Ok(Box::pin(anthropic_stream(response.bytes_stream(), cancellation)))
+        let capture = request.provider_state.map(|sink| StateCapture::new(sink, &request.model));
+        Ok(Box::pin(anthropic_stream(response.bytes_stream(), cancellation, capture)))
     }
 }
 
@@ -287,7 +291,13 @@ fn prepare(
         if let Some(block) = system.last_mut() {
             block["cache_control"] = cache_control.clone();
         }
-        if let Some(block) = messages.last_mut().and_then(|(_, blocks)| blocks.last_mut()) {
+        // Thinking blocks cannot carry `cache_control`; they are cached as
+        // part of the prefix that ends at a later block.
+        // <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>
+        if let Some(block) = messages
+            .last_mut()
+            .and_then(|(_, blocks)| blocks.iter_mut().rev().find(|block| !is_thinking_block(block)))
+        {
             block["cache_control"] = cache_control;
         }
     }
@@ -350,6 +360,9 @@ fn message_blocks(message: &Message) -> Result<(&'static str, Vec<Value>), Provi
         )),
         Role::User => Ok(("user", message.content.iter().filter_map(content_json).collect())),
         Role::Assistant => {
+            if let Some(content) = replayed_assistant_blocks(message) {
+                return Ok(("assistant", content));
+            }
             let mut content = Vec::new();
             let text = message.text();
             if !text.trim().is_empty() {
@@ -387,6 +400,75 @@ fn message_blocks(message: &Message) -> Result<(&'static str, Vec<Value>), Provi
     }
 }
 
+fn block_type(block: &Value) -> Option<&str> {
+    block.get("type").and_then(Value::as_str)
+}
+
+fn is_thinking_block(block: &Value) -> bool {
+    matches!(block_type(block), Some("thinking" | "redacted_thinking"))
+}
+
+/// Rebuilds an assistant turn in the block order the model produced, with its
+/// thinking blocks, from the state [`StateCapture`] recorded.
+///
+/// The API requires the thinking blocks of a tool-use turn to come back
+/// complete, unmodified and in their original positions.
+/// <https://platform.claude.com/docs/en/build-with-claude/thinking#preserving-thinking-blocks>
+///
+/// Text and tool calls are taken from the message, which stays the source of
+/// truth; the state contributes the thinking blocks and the order. If the
+/// message no longer matches what the state describes (its text was edited,
+/// a tool call was removed), the order cannot be trusted and `None` sends the
+/// turn without thinking blocks.
+fn replayed_assistant_blocks(message: &Message) -> Option<Vec<Value>> {
+    let blocks = provider_state::for_api(message, STATE_API)?.get("content")?.as_array()?;
+    let mut calls = message.tool_calls.iter();
+    let mut text = String::new();
+    let mut content = Vec::with_capacity(blocks.len());
+    let mut consistent = true;
+    for block in blocks {
+        match block_type(block) {
+            Some("thinking") if block.get("signature").is_some_and(Value::is_string) => {
+                content.push(block.clone());
+            }
+            Some("redacted_thinking") if block.get("data").is_some_and(Value::is_string) => {
+                content.push(block.clone());
+            }
+            Some("text") => {
+                let part = block.get("text").and_then(Value::as_str).unwrap_or_default();
+                text.push_str(part);
+                // The API rejects text blocks without visible characters.
+                if !part.trim().is_empty() {
+                    content.push(json!({"type": "text", "text": part}));
+                }
+            }
+            Some("tool_use") => match calls.next() {
+                Some(call)
+                    if block.get("id").and_then(Value::as_str) == Some(call.id.0.as_str()) =>
+                {
+                    content.push(json!({
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.name,
+                        "input": call.arguments,
+                    }));
+                }
+                _ => consistent = false,
+            },
+            _ => consistent = false,
+        }
+    }
+    if !consistent || calls.next().is_some() || text != message.text() {
+        tracing::debug!(
+            message = %message.id,
+            "assistant message no longer matches its recorded thinking state; \
+             sending it without thinking blocks"
+        );
+        return None;
+    }
+    Some(content)
+}
+
 /// Serializes a content part, dropping empty text blocks the API rejects.
 fn content_json(part: &ContentPart) -> Option<Value> {
     match part {
@@ -414,6 +496,7 @@ fn tool_json(tool: &ToolSpec) -> Value {
 fn anthropic_stream<S, B, E>(
     bytes: S,
     cancellation: CancellationToken,
+    mut capture: Option<StateCapture>,
 ) -> impl Stream<Item = Result<StreamEvent, ProviderError>> + Send
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
@@ -477,6 +560,9 @@ where
                 }
                 "content_block_start" => {
                     let block = value.get("content_block").unwrap_or(&Value::Null);
+                    if let (Some(capture), Some(index)) = (capture.as_mut(), block_index(&value)) {
+                        capture.start(index, block);
+                    }
                     if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                         let Some(index) = block_index(&value) else {
                             yield Err(ProviderError::new(ProviderErrorKind::Protocol, "content block has no valid index"));
@@ -498,6 +584,9 @@ where
                 }
                 "content_block_delta" => {
                     let delta = value.get("delta").unwrap_or(&Value::Null);
+                    if let (Some(capture), Some(index)) = (capture.as_mut(), block_index(&value)) {
+                        capture.delta(index, delta);
+                    }
                     match delta.get("type").and_then(Value::as_str) {
                         Some("text_delta") => {
                             if let Some(text) = delta.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
@@ -588,10 +677,123 @@ where
             yield Ok(StreamEvent::Usage(usage));
         }
         match stop {
-            Stop::Reason(reason) => yield Ok(StreamEvent::Done(reason)),
+            Stop::Reason(reason) => {
+                // Only a turn that completed has state worth sending back.
+                if let Some(capture) = capture.take() {
+                    capture.finish();
+                }
+                yield Ok(StreamEvent::Done(reason));
+            }
             Stop::Refusal(message) => {
                 yield Err(ProviderError::new(ProviderErrorKind::InvalidRequest, message));
             }
+        }
+    }
+}
+
+/// Records the content blocks of the streamed turn so that its thinking
+/// blocks can be sent back unmodified.
+///
+/// A `thinking` block arrives as `thinking_delta` events followed by one
+/// `signature_delta`; with the default `display: "omitted"` the text is empty
+/// and the signature alone carries the reasoning. A `redacted_thinking` block
+/// arrives whole in `content_block_start`.
+/// <https://platform.claude.com/docs/en/build-with-claude/thinking#streaming-thinking>
+struct StateCapture {
+    sink: ProviderStateSink,
+    model: String,
+    blocks: BTreeMap<usize, CapturedBlock>,
+}
+
+enum CapturedBlock {
+    Thinking { thinking: String, signature: String },
+    Redacted(Value),
+    Text(String),
+    ToolUse { id: String },
+}
+
+impl StateCapture {
+    fn new(sink: ProviderStateSink, model: &str) -> Self {
+        Self { sink, model: model.to_owned(), blocks: BTreeMap::new() }
+    }
+
+    fn start(&mut self, index: usize, block: &Value) {
+        let field =
+            |name: &str| block.get(name).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let captured = match block_type(block) {
+            Some("thinking") => CapturedBlock::Thinking {
+                thinking: field("thinking"),
+                signature: field("signature"),
+            },
+            Some("redacted_thinking") => CapturedBlock::Redacted(block.clone()),
+            Some("text") => CapturedBlock::Text(field("text")),
+            Some("tool_use") => CapturedBlock::ToolUse { id: field("id") },
+            // Blocks this adapter does not send back (server tools) are not
+            // part of the state.
+            _ => return,
+        };
+        self.blocks.insert(index, captured);
+    }
+
+    fn delta(&mut self, index: usize, delta: &Value) {
+        let field = |name: &str| delta.get(name).and_then(Value::as_str).unwrap_or_default();
+        match delta.get("type").and_then(Value::as_str) {
+            Some("text_delta") => {
+                // Tolerate a server that sends text without opening a block.
+                let block =
+                    self.blocks.entry(index).or_insert_with(|| CapturedBlock::Text(String::new()));
+                if let CapturedBlock::Text(text) = block {
+                    text.push_str(field("text"));
+                }
+            }
+            Some("thinking_delta") => {
+                if let Some(CapturedBlock::Thinking { thinking, .. }) = self.blocks.get_mut(&index)
+                {
+                    thinking.push_str(field("thinking"));
+                }
+            }
+            Some("signature_delta") => {
+                if let Some(CapturedBlock::Thinking { signature, .. }) = self.blocks.get_mut(&index)
+                {
+                    signature.push_str(field("signature"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Writes the state to the sink when the turn contained thinking.
+    fn finish(self) {
+        let mut has_thinking = false;
+        let mut content = Vec::with_capacity(self.blocks.len());
+        for block in self.blocks.into_values() {
+            content.push(match block {
+                CapturedBlock::Thinking { thinking, signature } => {
+                    if signature.is_empty() {
+                        // Without its signature the block would be rejected,
+                        // and dropping one block out of a sequence is not
+                        // allowed either: keep no state for this turn.
+                        tracing::debug!("thinking block arrived without a signature; not recorded");
+                        return;
+                    }
+                    has_thinking = true;
+                    json!({"type": "thinking", "thinking": thinking, "signature": signature})
+                }
+                CapturedBlock::Redacted(block) => {
+                    has_thinking = true;
+                    block
+                }
+                CapturedBlock::Text(text) => json!({"type": "text", "text": text}),
+                // The call itself lives in the message; the state only marks
+                // its position among the other blocks.
+                CapturedBlock::ToolUse { id } => json!({"type": "tool_use", "id": id}),
+            });
+        }
+        if has_thinking {
+            self.sink.set(provider_state::wrap(
+                STATE_API,
+                json!({"model": self.model, "content": content}),
+            ));
         }
     }
 }
@@ -770,6 +972,359 @@ fn stream_error(value: &Value) -> ProviderError {
         kind,
         format!("Anthropic stream error: {}", error_text(error_type, message, request_id)),
     )
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    const CACHED_TOOL_TURN: &str = include_str!("../tests/fixtures/anthropic/cached_tool_turn.sse");
+
+    fn event(value: Value) -> String {
+        format!("data: {value}\n\n")
+    }
+
+    /// Replays an SSE transcript and returns its events and captured state.
+    async fn capture(sse: &str) -> (Vec<Result<StreamEvent, ProviderError>>, Option<Value>) {
+        let sink = ProviderStateSink::new();
+        let chunks = vec![Ok::<_, std::convert::Infallible>(sse.as_bytes().to_vec())];
+        let events = anthropic_stream(
+            futures::stream::iter(chunks),
+            CancellationToken::new(),
+            Some(StateCapture::new(sink.clone(), "claude-test")),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        (events, sink.take())
+    }
+
+    fn start(index: usize, block: Value) -> Value {
+        json!({"type": "content_block_start", "index": index, "content_block": block})
+    }
+
+    fn delta(index: usize, delta: Value) -> Value {
+        json!({"type": "content_block_delta", "index": index, "delta": delta})
+    }
+
+    fn finished(events: Vec<Value>, stop_reason: &str) -> String {
+        events
+            .into_iter()
+            .chain([
+                json!({"type": "message_delta", "delta": {"stop_reason": stop_reason}}),
+                json!({"type": "message_stop"}),
+            ])
+            .map(event)
+            .collect()
+    }
+
+    fn tool_turn_state() -> Value {
+        json!({"anthropic": {
+            "model": "claude-test",
+            "content": [
+                {"type": "thinking", "thinking": "Need the file.", "signature": "c2lnbmF0dXJl"},
+                {"type": "text", "text": "I'll read the file."},
+                {"type": "tool_use", "id": "toolu_01A"},
+            ],
+        }})
+    }
+
+    fn tool_turn_message() -> Message {
+        Message::assistant("I'll read the file.")
+            .with_tool_calls(vec![ToolCall {
+                id: "toolu_01A".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "src/main.rs"}),
+            }])
+            .with_provider_state(tool_turn_state())
+    }
+
+    #[tokio::test]
+    async fn a_thinking_turn_leaves_its_blocks_in_the_sink() {
+        let (events, state) = capture(CACHED_TOOL_TURN).await;
+        assert_eq!(
+            events.last().unwrap().as_ref().unwrap(),
+            &StreamEvent::Done(StopReason::ToolUse)
+        );
+        assert_eq!(state, Some(tool_turn_state()));
+    }
+
+    #[test]
+    fn a_tool_turn_is_sent_back_with_its_thinking_block_first() {
+        let request = CompletionRequest::new(
+            "claude-test",
+            vec![
+                Message::user("Fix the bug"),
+                tool_turn_message(),
+                Message::tool("toolu_01A".into(), "read_file", "fn main() {}"),
+            ],
+        );
+        let body = request_body(&request, PromptCaching::FiveMinutes).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": [{"type": "text", "text": "Fix the bug"}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Need the file.", "signature": "c2lnbmF0dXJl"},
+                    {"type": "text", "text": "I'll read the file."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_01A",
+                        "name": "read_file",
+                        "input": {"path": "src/main.rs"},
+                    },
+                ]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_01A",
+                    "content": "fn main() {}",
+                    "is_error": false,
+                    "cache_control": {"type": "ephemeral"},
+                }]},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn interleaved_redacted_and_omitted_blocks_keep_their_order_and_content() {
+        let sse = finished(
+            vec![
+                // Omitted display: empty text, the signature carries the reasoning.
+                start(0, json!({"type": "thinking", "thinking": "", "signature": ""})),
+                delta(0, json!({"type": "thinking_delta", "thinking": ""})),
+                delta(0, json!({"type": "signature_delta", "signature": "sig-a"})),
+                start(1, json!({"type": "tool_use", "id": "toolu_1", "name": "list", "input": {}})),
+                start(2, json!({"type": "redacted_thinking", "data": "opaque"})),
+                start(3, json!({"type": "text", "text": ""})),
+                delta(3, json!({"type": "text_delta", "text": "Then "})),
+                delta(3, json!({"type": "text_delta", "text": "this."})),
+                start(4, json!({"type": "tool_use", "id": "toolu_2", "name": "read", "input": {}})),
+                delta(4, json!({"type": "input_json_delta", "partial_json": "{\"p\":1}"})),
+                // A server-tool block is not ours to send back.
+                start(5, json!({"type": "server_tool_use", "id": "srv_1", "name": "web_search"})),
+            ],
+            "tool_use",
+        );
+        let (events, state) = capture(&sse).await;
+        assert!(events.iter().all(Result::is_ok));
+        let state = state.unwrap();
+        assert_eq!(
+            state["anthropic"]["content"],
+            json!([
+                {"type": "thinking", "thinking": "", "signature": "sig-a"},
+                {"type": "tool_use", "id": "toolu_1"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "text", "text": "Then this."},
+                {"type": "tool_use", "id": "toolu_2"},
+            ])
+        );
+
+        let message = Message::assistant("Then this.")
+            .with_tool_calls(vec![
+                ToolCall { id: "toolu_1".into(), name: "list".into(), arguments: json!({}) },
+                ToolCall { id: "toolu_2".into(), name: "read".into(), arguments: json!({"p": 1}) },
+            ])
+            .with_provider_state(state);
+        let (role, blocks) = message_blocks(&message).unwrap();
+        assert_eq!(role, "assistant");
+        assert_eq!(
+            json!(blocks),
+            json!([
+                {"type": "thinking", "thinking": "", "signature": "sig-a"},
+                {"type": "tool_use", "id": "toolu_1", "name": "list", "input": {}},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "text", "text": "Then this."},
+                {"type": "tool_use", "id": "toolu_2", "name": "read", "input": {"p": 1}},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn turns_without_thinking_or_without_an_ending_leave_no_state() {
+        let plain = finished(
+            vec![
+                start(0, json!({"type": "text", "text": ""})),
+                delta(0, json!({"type": "text_delta", "text": "hello"})),
+            ],
+            "end_turn",
+        );
+        assert_eq!(capture(&plain).await.1, None);
+
+        let thinking = vec![
+            start(0, json!({"type": "thinking", "thinking": "", "signature": ""})),
+            delta(0, json!({"type": "signature_delta", "signature": "sig"})),
+        ];
+        // Cut off before message_stop.
+        let truncated: String = thinking.iter().cloned().map(event).collect();
+        let (events, state) = capture(&truncated).await;
+        assert!(events.last().unwrap().is_err());
+        assert_eq!(state, None);
+
+        // A refusal ends in an error, and its blocks must not be reused.
+        let (events, state) = capture(&finished(thinking.clone(), "refusal")).await;
+        assert!(events.last().unwrap().is_err());
+        assert_eq!(state, None);
+
+        // The same blocks in a completed turn are recorded.
+        assert!(capture(&finished(thinking, "end_turn")).await.1.is_some());
+
+        // A thinking block that never got its signature cannot be replayed.
+        let unsigned = finished(
+            vec![
+                start(0, json!({"type": "thinking", "thinking": "", "signature": ""})),
+                delta(0, json!({"type": "thinking_delta", "thinking": "hm"})),
+                start(1, json!({"type": "redacted_thinking", "data": "opaque"})),
+            ],
+            "end_turn",
+        );
+        assert_eq!(capture(&unsigned).await.1, None);
+    }
+
+    #[test]
+    fn a_message_that_no_longer_matches_its_state_is_sent_without_thinking() {
+        let without_thinking = json!([
+            {"type": "text", "text": "I'll read the file."},
+            {"type": "tool_use", "id": "toolu_01A", "name": "read_file", "input": {"path": "src/main.rs"}},
+        ]);
+        let blocks = |message: &Message| json!(message_blocks(message).unwrap().1);
+
+        let mut edited = tool_turn_message();
+        edited.content = vec![ContentPart::text("I'll read the file. [truncated]")];
+        assert_eq!(blocks(&edited)[0]["type"], "text");
+        assert!(blocks(&edited).as_array().unwrap().iter().all(|block| !is_thinking_block(block)));
+
+        let mut dropped_call = tool_turn_message();
+        dropped_call.tool_calls.clear();
+        assert_eq!(blocks(&dropped_call), json!([{"type": "text", "text": "I'll read the file."}]));
+
+        let mut extra_call = tool_turn_message();
+        extra_call.tool_calls.push(ToolCall::new("other", json!({})));
+        assert_eq!(blocks(&extra_call).as_array().unwrap().len(), 3);
+        assert!(!is_thinking_block(&blocks(&extra_call)[0]));
+
+        let mut other_id = tool_turn_message();
+        other_id.tool_calls[0].id = "toolu_other".into();
+        assert!(!is_thinking_block(&blocks(&other_id)[0]));
+
+        for broken in [
+            json!({"anthropic": {"content": [{"type": "mystery"}]}}),
+            json!({"anthropic": {"content": [{"type": "thinking", "thinking": "no signature"}]}}),
+            json!({"anthropic": {"content": "not an array"}}),
+            json!({"anthropic": null}),
+            json!({"openai_responses": {"output": []}}),
+            json!("garbage"),
+        ] {
+            let mut message = tool_turn_message();
+            message.set_provider_state(broken.clone());
+            assert_eq!(blocks(&message), without_thinking, "{broken}");
+        }
+    }
+
+    #[test]
+    fn whitespace_only_text_from_the_state_is_not_sent() {
+        let message = Message::assistant("\n")
+            .with_tool_calls(vec![ToolCall {
+                id: "toolu_1".into(),
+                name: "list".into(),
+                arguments: json!({}),
+            }])
+            .with_provider_state(json!({"anthropic": {"content": [
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+                {"type": "text", "text": "\n"},
+                {"type": "tool_use", "id": "toolu_1"},
+            ]}}));
+        let blocks = json!(message_blocks(&message).unwrap().1);
+        assert_eq!(
+            blocks,
+            json!([
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+                {"type": "tool_use", "id": "toolu_1", "name": "list", "input": {}},
+            ])
+        );
+    }
+
+    #[test]
+    fn the_cache_breakpoint_never_lands_on_a_thinking_block() {
+        let trailing_thinking = Message::assistant("Done.").with_provider_state(json!({
+            "anthropic": {"content": [
+                {"type": "text", "text": "Done."},
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+            ]},
+        }));
+        let request =
+            CompletionRequest::new("claude-test", vec![Message::user("go"), trailing_thinking]);
+        let body = request_body(&request, PromptCaching::FiveMinutes).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type": "text", "text": "Done.", "cache_control": {"type": "ephemeral"}},
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+            ])
+        );
+
+        // A message of thinking blocks only gets no marker at all.
+        let only_thinking = Message::assistant("").with_provider_state(json!({
+            "anthropic": {"content": [{"type": "redacted_thinking", "data": "x"}]},
+        }));
+        let request =
+            CompletionRequest::new("claude-test", vec![Message::user("go"), only_thinking]);
+        let body = request_body(&request, PromptCaching::FiveMinutes).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([{"type": "redacted_thinking", "data": "x"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn state_travels_from_the_wire_through_the_sink_into_the_next_request() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 8192];
+            let _ = socket.read(&mut request).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{CACHED_TOOL_TURN}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let provider =
+            AnthropicProvider::new(SecretString::from("secret"), format!("http://{address}"))
+                .unwrap();
+        let sink = ProviderStateSink::new();
+        let request = CompletionRequest::new("claude-test", vec![Message::user("Fix the bug")])
+            .with_provider_state(sink.clone());
+        let events = provider
+            .complete(request, CancellationToken::new())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        server.await.unwrap();
+
+        // Build the assistant message the way an agent loop does.
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        for event in events {
+            match event.unwrap() {
+                StreamEvent::TextDelta(delta) => text.push_str(&delta),
+                StreamEvent::ToolCall(call) => calls.push(call),
+                _ => {}
+            }
+        }
+        let mut assistant = Message::assistant(text).with_tool_calls(calls);
+        assert!(sink.attach(&mut assistant));
+
+        let (_, blocks) = message_blocks(&assistant).unwrap();
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["signature"], "c2lnbmF0dXJl");
+        assert_eq!(blocks[1]["text"], "I'll read the file.");
+        assert_eq!(blocks[2]["id"], "toolu_01A");
+    }
 }
 
 #[cfg(test)]
@@ -1223,7 +1778,9 @@ mod tests {
             .chunks(chunk)
             .map(|bytes| Ok::<_, std::convert::Infallible>(bytes.to_vec()))
             .collect::<Vec<_>>();
-        anthropic_stream(futures::stream::iter(chunks), CancellationToken::new()).collect().await
+        anthropic_stream(futures::stream::iter(chunks), CancellationToken::new(), None)
+            .collect()
+            .await
     }
 
     async fn replay(sse: &str) -> Vec<Result<StreamEvent, ProviderError>> {
@@ -1413,9 +1970,10 @@ mod tests {
         }));
         let chunks: Vec<Result<Vec<u8>, &str>> =
             vec![Ok(first.into_bytes()), Err("connection reset by peer")];
-        let events = anthropic_stream(futures::stream::iter(chunks), CancellationToken::new())
-            .collect::<Vec<_>>()
-            .await;
+        let events =
+            anthropic_stream(futures::stream::iter(chunks), CancellationToken::new(), None)
+                .collect::<Vec<_>>()
+                .await;
         assert_eq!(events[0].as_ref().unwrap(), &StreamEvent::TextDelta("partial".into()));
         let error = events[1].as_ref().unwrap_err();
         assert_eq!(error.kind, ProviderErrorKind::Network);

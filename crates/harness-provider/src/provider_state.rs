@@ -102,7 +102,6 @@ fn bounded(state: Value) -> Option<Value> {
 }
 
 /// Wraps one API's state as `{api: state}`, the shape stored in a message.
-#[allow(dead_code, reason = "used by the adapters that follow")]
 pub(crate) fn wrap(api: &str, state: Value) -> Value {
     let mut object = Map::with_capacity(1);
     object.insert(api.to_owned(), state);
@@ -110,7 +109,6 @@ pub(crate) fn wrap(api: &str, state: Value) -> Value {
 }
 
 /// The state `api` stored with `message`, if any.
-#[allow(dead_code, reason = "used by the adapters that follow")]
 pub(crate) fn for_api<'a>(message: &'a Message, api: &str) -> Option<&'a Value> {
     message.provider_state()?.get(api).filter(|state| !state.is_null())
 }
