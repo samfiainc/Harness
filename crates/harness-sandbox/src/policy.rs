@@ -3,8 +3,9 @@
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::env::EnvPolicy;
+use crate::env::{EnvInherit, EnvPolicy};
 use crate::error::PolicyError;
 use crate::network::NetworkPolicy;
 
@@ -275,6 +276,110 @@ pub(crate) fn resolve(
             }
             Err(error) => return Err(unresolvable(error)),
         }
+    }
+}
+
+impl SandboxPolicy {
+    /// A stable identifier for what this policy permits, for keying remembered approvals.
+    ///
+    /// The value is the lowercase hex SHA-256 of a versioned, length-prefixed encoding of every
+    /// field. It does not depend on the order or duplication of list entries, on the process, or
+    /// on the platform's hasher, so it can be persisted. Two policies that differ in any
+    /// enforceable way have different fingerprints.
+    ///
+    /// The fingerprint covers the policy as written. Fingerprint the result of
+    /// [`canonicalize`](Self::canonicalize) to treat symlinked spellings of a path as equal.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        let mut encoder = Encoder(Sha256::new());
+        encoder.field(b"harness-sandbox-policy", b"v1");
+        encoder.field(
+            b"mode",
+            match self.mode {
+                SandboxMode::ReadOnly => b"read-only",
+                SandboxMode::WorkspaceWrite => b"workspace-write",
+                SandboxMode::DangerFullAccess => b"danger-full-access",
+            },
+        );
+        encoder.paths(b"writable_roots", &self.writable_roots);
+        match &self.readable_roots {
+            Some(roots) => encoder.paths(b"readable_roots", roots),
+            None => encoder.field(b"readable_roots", b"all"),
+        }
+        encoder.paths(b"read_only_paths", &self.read_only_paths);
+        encoder.paths(b"denied_paths", &self.denied_paths);
+        match &self.network {
+            NetworkPolicy::Denied => encoder.field(b"network", b"denied"),
+            NetworkPolicy::Allowed => encoder.field(b"network", b"allowed"),
+            NetworkPolicy::AllowHosts(hosts) => {
+                let hosts = hosts.iter().map(|host| host.trim().to_ascii_lowercase());
+                encoder.set(b"network_hosts", hosts.map(String::into_bytes).collect());
+            }
+        }
+        encoder.field(b"allow_git_dir_write", &[u8::from(self.allow_git_dir_write)]);
+        encoder.field(
+            b"tmp",
+            match self.tmp {
+                TmpDirPolicy::Private => b"private",
+                TmpDirPolicy::Shared => b"shared",
+                TmpDirPolicy::None => b"none",
+            },
+        );
+        encoder.field(
+            b"env_inherit",
+            match self.env.inherit {
+                EnvInherit::All => b"all",
+                EnvInherit::Core => b"core",
+                EnvInherit::None => b"none",
+            },
+        );
+        let patterns = |patterns: &[String]| {
+            patterns.iter().map(|pattern| pattern.to_uppercase().into_bytes()).collect()
+        };
+        encoder.set(b"env_include", patterns(&self.env.include));
+        encoder.set(b"env_exclude", patterns(&self.env.exclude));
+        encoder.field(b"env_scrub_secrets", &[u8::from(self.env.scrub_secrets)]);
+        encoder.count(b"env_set", self.env.set.len());
+        for (name, value) in &self.env.set {
+            encoder.field(name.as_bytes(), value.as_bytes());
+        }
+        encoder.0.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+/// Length-prefixed encoding so that no two distinct policies share a byte stream.
+struct Encoder(Sha256);
+
+impl Encoder {
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.0.update((bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+    }
+
+    fn field(&mut self, name: &[u8], value: &[u8]) {
+        self.bytes(name);
+        self.bytes(value);
+    }
+
+    fn count(&mut self, name: &[u8], count: usize) {
+        self.field(name, &(count as u64).to_le_bytes());
+    }
+
+    fn set(&mut self, name: &[u8], mut values: Vec<Vec<u8>>) {
+        values.sort();
+        values.dedup();
+        self.count(name, values.len());
+        for value in &values {
+            self.bytes(value);
+        }
+    }
+
+    fn paths(&mut self, name: &[u8], paths: &[PathBuf]) {
+        // `components()` drops redundant separators and `.` so equivalent spellings agree.
+        let normalized = |path: &PathBuf| {
+            path.components().collect::<PathBuf>().into_os_string().into_encoded_bytes()
+        };
+        self.set(name, paths.iter().map(normalized).collect());
     }
 }
 
@@ -607,6 +712,91 @@ mod tests {
         assert_eq!(policy.validate(), Ok(()));
         policy.env.exclude.push(String::new());
         assert!(policy.validate().is_err());
+    }
+
+    #[test]
+    fn fingerprint_is_stable_across_releases() {
+        // Persisted approvals are keyed on these values: changing them invalidates every stored
+        // approval, so a change here must be deliberate (bump the `v1` tag).
+        assert_eq!(
+            SandboxPolicy::read_only().fingerprint(),
+            "35f099a7f6dc15448c3e491f45c5a2307baad860b918947689a44d97c7a26891"
+        );
+        assert_eq!(
+            SandboxPolicy::workspace_write("/work").fingerprint(),
+            "06509078a93cc089cff1c6adb86943704e6f3400015cba034a879f078a25c69a"
+        );
+    }
+
+    #[test]
+    fn fingerprint_ignores_order_duplicates_and_spelling() {
+        let a = SandboxPolicy::builder(SandboxMode::WorkspaceWrite)
+            .writable_roots(["/a", "/b"])
+            .network(NetworkPolicy::AllowHosts(vec!["Localhost:1".into(), "b.test".into()]))
+            .build_unchecked();
+        let b = SandboxPolicy::builder(SandboxMode::WorkspaceWrite)
+            .writable_roots(["/b/", "/a/.", "/a"])
+            .network(NetworkPolicy::AllowHosts(vec!["b.test".into(), " localhost:1".into()]))
+            .build_unchecked();
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_eq!(a.fingerprint().len(), 64);
+        assert!(a.fingerprint().chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn fingerprint_changes_with_every_enforceable_field() {
+        let base = SandboxPolicy::workspace_write("/a");
+        let mut variants = vec![
+            SandboxPolicy { mode: SandboxMode::DangerFullAccess, ..base.clone() },
+            SandboxPolicy { writable_roots: vec!["/b".into()], ..base.clone() },
+            SandboxPolicy { writable_roots: vec!["/a".into(), "/b".into()], ..base.clone() },
+            SandboxPolicy { readable_roots: Some(vec![]), ..base.clone() },
+            SandboxPolicy { readable_roots: Some(vec!["/a".into()]), ..base.clone() },
+            SandboxPolicy { read_only_paths: vec!["/a/x".into()], ..base.clone() },
+            SandboxPolicy { denied_paths: vec!["/a/x".into()], ..base.clone() },
+            SandboxPolicy { network: NetworkPolicy::Allowed, ..base.clone() },
+            SandboxPolicy { network: NetworkPolicy::AllowHosts(vec![]), ..base.clone() },
+            SandboxPolicy { network: NetworkPolicy::AllowHosts(vec!["a".into()]), ..base.clone() },
+            SandboxPolicy { allow_git_dir_write: true, ..base.clone() },
+            SandboxPolicy { tmp: TmpDirPolicy::Shared, ..base.clone() },
+            SandboxPolicy { tmp: TmpDirPolicy::None, ..base.clone() },
+            SandboxPolicy { env: EnvPolicy::inherit_all(), ..base.clone() },
+            SandboxPolicy { env: EnvPolicy::empty(), ..base.clone() },
+        ];
+        for edit in [
+            |env: &mut EnvPolicy| env.include.push("A".into()),
+            |env: &mut EnvPolicy| env.exclude.push("A".into()),
+            |env: &mut EnvPolicy| env.scrub_secrets = false,
+            |env: &mut EnvPolicy| drop(env.set.insert("A".into(), "1".into())),
+            |env: &mut EnvPolicy| drop(env.set.insert("A".into(), "2".into())),
+            |env: &mut EnvPolicy| drop(env.set.insert("A1".into(), String::new())),
+        ] {
+            let mut policy = base.clone();
+            edit(&mut policy.env);
+            variants.push(policy);
+        }
+        let mut seen = std::collections::BTreeSet::from([base.fingerprint()]);
+        for variant in &variants {
+            assert!(seen.insert(variant.fingerprint()), "collision for {variant:?}");
+        }
+    }
+
+    #[test]
+    fn fingerprint_encoding_is_not_ambiguous_across_fields() {
+        // The same path moved between lists, or split differently, must not collide.
+        let a = SandboxPolicy { read_only_paths: vec!["/x".into()], ..SandboxPolicy::read_only() };
+        let b = SandboxPolicy { denied_paths: vec!["/x".into()], ..SandboxPolicy::read_only() };
+        assert_ne!(a.fingerprint(), b.fingerprint());
+        let c = SandboxPolicy {
+            read_only_paths: vec!["/x".into(), "/y".into()],
+            ..SandboxPolicy::read_only()
+        };
+        let d = SandboxPolicy {
+            read_only_paths: vec!["/x".into()],
+            denied_paths: vec!["/y".into()],
+            ..SandboxPolicy::read_only()
+        };
+        assert_ne!(c.fingerprint(), d.fingerprint());
     }
 
     #[cfg(unix)]
