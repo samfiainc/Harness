@@ -18,7 +18,6 @@ Each reproduction below was run against the binary as written. The first two gro
 | Issue | Consequence |
 | --- | --- |
 | [`verify` cannot detect a consistent rewrite](#harness-verify-cannot-detect-a-consistent-rewrite) | "Valid" means consistent, not original. |
-| [The API's session delete only hides](#delete-v1sessionsid-does-not-delete) | The session is still on disk. |
 
 **Features documented or listed that do nothing**
 
@@ -166,14 +165,6 @@ Workaround: with `--json`, a limit leaves a report on standard output and a usag
 ## `run_cancelled` and `checkpoint` events are documented but never emitted
 
 `crates/harness-server/README.md` lists `run_cancelled` and `checkpoint` among the event kinds, and both exist in `EventKind`. No code path in the runtime, the binary, or the server emits either. A cancelled run ends with `run_finished` and `"reason":"cancelled"`.
-
-## `DELETE /v1/sessions/{id}` does not delete
-
-The route table in `crates/harness-server/README.md` describes `DELETE /v1/sessions/{session_id}` as "Delete a session". With the wiring `harness serve` uses, the session is only hidden for the lifetime of that server process. Its files stay under the data directory, `harness sessions` keeps listing it, and a restarted server serves it again. (The crate README does say this under "Integration seams"; the route description and the `204` do not.)
-
-Reproduce: start `harness serve --provider mock`, create a session with `POST /v1/sessions`, `DELETE` it (`204`), then run `harness sessions` with the same data directory.
-
-Workaround: `harness delete SESSION` removes the session from disk.
 
 ## The terminal UI queues typed input until the run ends; it does not steer
 
