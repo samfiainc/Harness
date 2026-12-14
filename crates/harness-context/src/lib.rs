@@ -5,8 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+mod budget;
 mod tokens;
 
+pub use budget::{ContextBudget, ContextStatus};
 pub use tokens::{
     ContentKind, IMAGE_TOKENS, MESSAGE_OVERHEAD_TOKENS, TokenLedger, UsageAccounting,
     classify_text, estimate_message, estimate_messages, estimate_text, estimate_tools,
