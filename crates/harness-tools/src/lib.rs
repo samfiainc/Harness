@@ -8,6 +8,7 @@ mod edit_file;
 mod error;
 mod file_index;
 mod fs;
+mod instructions;
 mod list_files;
 mod process_policy;
 mod read_file;
@@ -29,6 +30,10 @@ pub use background::{
 pub use edit_file::EditFile;
 pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
+pub use instructions::{
+    InstructionFile, MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_FILES,
+    MAX_INSTRUCTION_TOTAL_BYTES, RepositoryInstructions, discover_instructions,
+};
 pub use list_files::ListFiles;
 pub use process_policy::{
     DangerousOption, ProcessPolicy, ProcessPolicyError, find_dangerous_option,
