@@ -319,7 +319,11 @@ fn layered_instructions_and_skills_reach_the_model_and_untrusted_hooks_stay_off(
     let shown = stdout(&sandbox.harness(None, &["show", &id]));
     assert!(shown.contains("Bump the version, then tag."), "{shown}");
 
-    // Once trusted, the project's hook blocks the write.
+    // Once trusted, the project's hook blocks the write. The hook itself is
+    // written in POSIX shell, so this half only runs where `sh` exists.
+    if !cfg!(unix) {
+        return;
+    }
     std::fs::remove_file(sandbox.path("out.txt")).unwrap();
     let workspace = std::fs::canonicalize(sandbox.workspace.path()).unwrap();
     std::fs::write(
