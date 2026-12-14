@@ -33,6 +33,14 @@ pub enum LspError {
     Config(String),
     #[error("the language server does not support {method}")]
     Unsupported { method: String },
+    #[error("language server unavailable: {0}")]
+    Unavailable(String),
+    #[error("path is outside the workspace: {0}")]
+    OutsideWorkspace(PathBuf),
+    #[error("cannot use {path}: {reason}")]
+    File { path: PathBuf, reason: String },
+    #[error("invalid position: {0}")]
+    InvalidPosition(String),
     #[error("document is not open: {0}")]
     DocumentNotOpen(String),
     #[error("workspace root is not an absolute file path: {0}")]

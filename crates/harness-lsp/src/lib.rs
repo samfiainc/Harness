@@ -5,6 +5,8 @@
 mod client;
 mod error;
 mod framing;
+mod manager;
+mod model;
 mod position;
 mod roots;
 mod servers;
@@ -15,6 +17,14 @@ pub use client::{ClientOptions, DocumentSync, InitializeConfig, LspClient};
 pub use error::LspError;
 pub use framing::{FramingError, FramingLimits, read_frame, write_frame};
 pub use lsp_types;
+pub use manager::{
+    FileReport, Listing, LspManager, ManagerOptions, ProcessLauncher, RestartPolicy,
+    ServerLauncher, ServerState, ServerStatus, locate_symbol,
+};
+pub use model::{
+    CodeActionSummary, EditPreview, FileDiagnostic, FileEdits, FileLocation, FilePosition,
+    RenamePreview, Severity, SymbolEntry, display_path,
+};
 pub use position::{PositionEncoding, line_at};
 pub use roots::{RootStrategy, find_root};
 pub use servers::{

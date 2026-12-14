@@ -7,6 +7,7 @@
 
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, Ordering},
@@ -21,7 +22,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{ClientOptions, FramingLimits, LspClient, read_frame, write_frame};
+use crate::{
+    ClientOptions, CommandResolver, FramingLimits, LspClient, LspError, ResolvedServer,
+    ServerLauncher, read_frame, write_frame,
+};
 
 const LIMITS: FramingLimits =
     FramingLimits { max_header_bytes: 8 * 1024, max_message_bytes: 16 * 1024 * 1024 };
@@ -335,4 +339,81 @@ fn dispatch(server: &FakeServer, peer: &Peer, message: &Value) -> bool {
         Reply::Crash => return false,
     }
     true
+}
+
+/// A resolver that "finds" exactly the commands it lists.
+pub(crate) struct Installed(pub(crate) Vec<&'static str>);
+
+impl CommandResolver for Installed {
+    fn resolve(&self, command: &str) -> Option<PathBuf> {
+        self.0.contains(&command).then(|| PathBuf::from("/fake/bin").join(command))
+    }
+}
+
+/// One server start requested from a [`FakeLauncher`].
+#[derive(Clone)]
+pub(crate) struct Launch {
+    pub(crate) id: String,
+    pub(crate) root: PathBuf,
+    pub(crate) program: PathBuf,
+    pub(crate) peer: Peer,
+}
+
+type Factory = dyn Fn(&str, usize) -> Result<FakeServer, LspError> + Send + Sync;
+
+/// Launches in-process fake servers instead of child processes.
+///
+/// The factory receives the server id and how many times that id has been
+/// launched before, so tests can script "crash the first time, work the second".
+pub(crate) struct FakeLauncher {
+    factory: Box<Factory>,
+    launches: Mutex<Vec<Launch>>,
+}
+
+impl FakeLauncher {
+    pub(crate) fn new(
+        factory: impl Fn(&str, usize) -> Result<FakeServer, LspError> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self { factory: Box::new(factory), launches: Mutex::default() })
+    }
+
+    pub(crate) fn launches(&self) -> Vec<Launch> {
+        self.launches.lock().unwrap().clone()
+    }
+
+    /// How many times `id` was launched.
+    pub(crate) fn count(&self, id: &str) -> usize {
+        self.launches().iter().filter(|launch| launch.id == id).count()
+    }
+
+    /// The most recently launched instance of `id`.
+    pub(crate) fn peer(&self, id: &str) -> Peer {
+        self.launches()
+            .into_iter()
+            .rev()
+            .find(|launch| launch.id == id)
+            .unwrap_or_else(|| panic!("{id} was never launched"))
+            .peer
+    }
+}
+
+#[async_trait::async_trait]
+impl ServerLauncher for FakeLauncher {
+    async fn launch(
+        &self,
+        server: &ResolvedServer,
+        root: &Path,
+        options: &ClientOptions,
+    ) -> Result<LspClient, LspError> {
+        let id = server.definition.id.clone();
+        let server_fake = (self.factory)(&id, self.count(&id))?;
+        let (reader, writer, peer) = server_fake.start();
+        self.launches.lock().unwrap().push(Launch {
+            id,
+            root: root.to_path_buf(),
+            program: server.program.clone(),
+            peer,
+        });
+        LspClient::connect(reader, writer, options.clone())
+    }
 }

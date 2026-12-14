@@ -9,6 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 lsp-types = "0.94.1"
 serde.workspace = true
 serde_json.workspace = true
