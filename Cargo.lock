@@ -507,6 +507,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "eventsource-stream",
+ "fastrand",
  "futures",
  "harness-core",
  "reqwest",

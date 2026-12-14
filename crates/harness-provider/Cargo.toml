@@ -13,6 +13,7 @@ harness-core = { path = "../harness-core" }
 async-stream.workspace = true
 async-trait.workspace = true
 eventsource-stream.workspace = true
+fastrand.workspace = true
 futures.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true
@@ -20,3 +21,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
