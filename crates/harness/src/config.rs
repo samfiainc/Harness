@@ -32,7 +32,7 @@ use anyhow::{Context, Result};
 use harness_runtime::PermissionMode;
 use serde::Deserialize;
 
-use crate::cli::{AgentArgs, SandboxLevel};
+use crate::cli::{AgentArgs, Reasoning, SandboxLevel};
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
@@ -50,6 +50,7 @@ pub struct FileSettings {
     pub max_output_tokens: Option<u32>,
     pub subagents: Option<bool>,
     pub mcp: Option<bool>,
+    pub reasoning: Option<Reasoning>,
     pub sandbox: Option<SandboxLevel>,
     #[serde(default)]
     pub sandbox_writable: Vec<PathBuf>,
@@ -176,6 +177,7 @@ pub fn resolve(
         args.max_output_tokens = args.max_output_tokens.or(layer.max_output_tokens);
         args.no_subagents |= layer.subagents == Some(false);
         args.no_mcp |= layer.mcp == Some(false);
+        args.reasoning = args.reasoning.or(layer.reasoning);
         args.sandbox = args.sandbox.or(layer.sandbox);
         args.sandbox_writable.extend(layer.sandbox_writable);
         args.lsp |= layer.lsp == Some(true);
@@ -295,11 +297,12 @@ mod tests {
 
     #[test]
     fn switches_turn_features_off_from_any_layer() {
-        let user = parse(r#"{"subagents": false, "mcp": false, "lsp": true}"#);
+        let user = parse(r#"{"subagents": false, "mcp": false, "lsp": true, "reasoning": "high"}"#);
         let project = parse(r#"{"checkpoints": false, "append_system_prompt": "Be brief."}"#);
         let resolved = resolve(AgentArgs::default(), Some(user), Some(project), Path::new("/w"));
         assert!(resolved.args.no_subagents);
         assert!(resolved.args.no_mcp);
+        assert_eq!(resolved.args.reasoning, Some(Reasoning::High));
         assert!(resolved.args.lsp);
         assert!(resolved.args.no_checkpoint);
         assert_eq!(resolved.args.append_system_prompt.as_deref(), Some("Be brief."));

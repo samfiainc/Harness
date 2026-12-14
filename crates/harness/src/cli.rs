@@ -95,6 +95,27 @@ pub enum Command {
     Completions { shell: clap_complete::Shell },
 }
 
+/// How much reasoning to request from the model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reasoning {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl From<Reasoning> for harness_provider::ReasoningEffort {
+    fn from(level: Reasoning) -> Self {
+        match level {
+            Reasoning::Low => Self::Low,
+            Reasoning::Medium => Self::Medium,
+            Reasoning::High => Self::High,
+            Reasoning::Max => Self::Max,
+        }
+    }
+}
+
 /// How tightly shell commands are confined.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -164,6 +185,10 @@ pub struct AgentArgs {
     /// Disable the automatic per-run file checkpoint.
     #[arg(long)]
     pub no_checkpoint: bool,
+    /// Ask the model to reason before answering: low, medium, high, or max.
+    /// Models that cannot reason ignore it.
+    #[arg(long, value_enum, value_name = "EFFORT", env = "HARNESS_REASONING")]
+    pub reasoning: Option<Reasoning>,
     /// Size of the model's context window in tokens, for models the built-in
     /// catalog does not know.
     #[arg(long, value_name = "TOKENS")]

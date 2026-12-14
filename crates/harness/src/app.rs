@@ -10,7 +10,7 @@ use harness_core::{RuntimeConfig, Session, ToolKind};
 use harness_ext::CommandCatalog;
 use harness_lsp::{LspManager, lsp_tools};
 use harness_mcp::{McpManager, McpServerState};
-use harness_provider::ProviderRegistry;
+use harness_provider::{ProviderRegistry, ReasoningConfig};
 use harness_runtime::{
     Agent, ApprovalHandler, ContextSettings, FileSessionStore, PermissionMode, Permissions,
     RuleAction, RunOptions, RunReport, RuntimeError, SessionStore, Steering, builtin_subagents,
@@ -240,6 +240,9 @@ impl App {
         }
         if let Some(manager) = &lsp {
             agent = agent.with_hooks(LspDiagnostics::new(manager.clone(), &workspace));
+        }
+        if let Some(level) = args.reasoning {
+            agent = agent.with_reasoning(ReasoningConfig::new(level.into()));
         }
         if !mcp_instructions.is_empty() {
             agent = agent.with_prompt_section("MCP servers", mcp_instructions);
