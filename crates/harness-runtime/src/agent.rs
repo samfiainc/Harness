@@ -13,7 +13,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, instrument, warn};
 
-use crate::{RuntimeError, SessionStore};
+use crate::{Permissions, PromptContext, RuntimeError, SessionStore, build_system_prompt};
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
@@ -35,6 +35,8 @@ pub struct Agent {
     config: RuntimeConfig,
     events: broadcast::Sender<Event>,
     checkpoint_root: Option<PathBuf>,
+    permissions: Permissions,
+    prompt_sections: Arc<Vec<(String, String)>>,
 }
 
 impl Agent {
@@ -46,13 +48,50 @@ impl Agent {
         config: RuntimeConfig,
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        Self { provider, store, tools: Arc::new(tools), config, events, checkpoint_root: None }
+        Self {
+            provider,
+            store,
+            tools: Arc::new(tools),
+            config,
+            events,
+            checkpoint_root: None,
+            permissions: Permissions::allow_all(),
+            prompt_sections: Arc::new(Vec::new()),
+        }
     }
 
     #[must_use]
     pub fn with_checkpoint_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.checkpoint_root = Some(root.into());
         self
+    }
+
+    /// Append a named section (skills, memory, project facts) to the system
+    /// prompt of every run.
+    #[must_use]
+    pub fn with_prompt_section(
+        mut self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Arc::make_mut(&mut self.prompt_sections).push((title.into(), body.into()));
+        self
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &RuntimeConfig {
+        &self.config
+    }
+
+    /// The exact system prompt a run in `workspace` would send.
+    #[must_use]
+    pub fn system_prompt(&self, workspace: &Workspace) -> String {
+        let mut context =
+            PromptContext::gather(workspace, &self.config.model, self.permissions.mode());
+        for (title, body) in self.prompt_sections.iter() {
+            context = context.with_section(title.clone(), body.clone());
+        }
+        build_system_prompt(&self.config.system_prompt, &context)
     }
 
     #[must_use]
@@ -112,6 +151,8 @@ impl Agent {
         .await?;
         self.emit(session, Some(run_id), EventKind::Message(Message::user(prompt))).await?;
 
+        // Assembled once so every step of the run shares a cacheable prefix.
+        let system = Message::system(self.system_prompt(&workspace));
         let mut usage = Usage::default();
         let mut response = String::new();
         let mut steps = 0;
@@ -123,7 +164,7 @@ impl Agent {
             debug!(step, "starting model completion");
             let request = CompletionRequest {
                 model: self.config.model.clone(),
-                messages: std::iter::once(Message::system(self.config.system_prompt.clone()))
+                messages: std::iter::once(system.clone())
                     .chain(session.messages.iter().cloned())
                     .collect(),
                 tools: self.tools.specs(),
