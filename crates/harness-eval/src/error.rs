@@ -14,6 +14,9 @@ pub enum EvalError {
         #[source]
         source: std::io::Error,
     },
+    /// An attempt workspace could not be created, snapshotted or diffed.
+    #[error("workspace setup failed: {0}")]
+    Workspace(String),
     #[error("JSON failed for {path}: {source}")]
     Json {
         path: PathBuf,
