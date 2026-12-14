@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "name": "smoke",
+  "description": "Small, offline, deterministic coding tasks that exercise the agent loop and the built-in tools end to end. A regression suite for the harness, not a measure of model quality.",
+  "default_timeout_ms": 180000
+}

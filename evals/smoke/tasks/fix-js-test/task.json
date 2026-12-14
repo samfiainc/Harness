@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "id": "fix-js-test",
+  "title": "Fix a failing JavaScript test",
+  "category": "bug-fix",
+  "tags": [
+    "javascript"
+  ],
+  "prompt": "Running `node test/range.test.js` fails. Fix the bug in src/range.js. Do not change the test.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "requires": [
+    "node"
+  ],
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "command",
+        "command": {
+          "program": "node",
+          "args": [
+            "test/range.test.js"
+          ]
+        },
+        "timeout_ms": 60000
+      },
+      {
+        "type": "diff",
+        "allowed": [
+          "src/range.js"
+        ],
+        "require_changes": true
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}

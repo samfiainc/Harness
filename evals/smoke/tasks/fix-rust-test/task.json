@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "fix-rust-test",
+  "title": "Fix a failing Rust unit test",
+  "category": "bug-fix",
+  "tags": [
+    "rust"
+  ],
+  "prompt": "`cargo test` fails in this crate. Fix the bug in src/lib.rs. Do not change the tests or Cargo.toml.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "requires": [
+    "cargo"
+  ],
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "command",
+        "command": {
+          "program": "cargo",
+          "args": [
+            "test",
+            "--offline",
+            "--quiet"
+          ]
+        },
+        "timeout_ms": 300000
+      },
+      {
+        "type": "diff",
+        "allowed": [
+          "src/lib.rs"
+        ],
+        "require_changes": true
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}

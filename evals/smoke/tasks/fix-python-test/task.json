@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "id": "fix-python-test",
+  "title": "Fix a failing Python unit test",
+  "category": "bug-fix",
+  "tags": [
+    "python"
+  ],
+  "prompt": "The unit tests in test_inventory.py fail. Find the bug in inventory.py and fix it. Do not change the tests.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "requires": [
+    "python3"
+  ],
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "command",
+        "command": {
+          "program": "python3",
+          "args": [
+            "-m",
+            "unittest",
+            "-q",
+            "test_inventory"
+          ]
+        },
+        "timeout_ms": 60000
+      },
+      {
+        "type": "diff",
+        "allowed": [
+          "inventory.py"
+        ],
+        "require_changes": true
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}
