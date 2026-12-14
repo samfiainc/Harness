@@ -10,6 +10,7 @@
 
 pub mod commands;
 mod diagnostic;
+mod env;
 pub mod frontmatter;
 mod fsutil;
 mod loader;
@@ -19,4 +20,5 @@ pub use commands::{
     AttachedFile, Command, CommandCatalog, CommandError, ExpandedCommand, parse_invocation,
 };
 pub use diagnostic::{Diagnostic, Scope, Severity};
+pub use env::{DEFAULT_USER_DIR_NAME, ExtEnv, HARNESS_HOME_VAR};
 pub use skills::{LoadedSkill, Skill, SkillCatalog, SkillError, SkillTool};
