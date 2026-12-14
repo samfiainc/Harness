@@ -13,6 +13,7 @@ mod diagnostic;
 mod env;
 pub mod frontmatter;
 mod fsutil;
+pub mod hooks;
 mod loader;
 pub mod skills;
 
