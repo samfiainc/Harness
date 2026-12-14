@@ -13,6 +13,7 @@ mod api;
 mod config;
 mod error;
 mod feed;
+mod openapi;
 mod routes;
 mod runs;
 mod seams;
@@ -27,6 +28,7 @@ pub use config::{
     ServerConfig, ServerConfigError,
 };
 pub use error::{ApiError, PROBLEM_CONTENT_TYPE, ProblemDetails};
+pub use openapi::OPENAPI_JSON;
 pub use routes::{RouteInfo, RouteTimeout};
 pub use runs::{RunStatus, RunView};
 pub use seams::{
