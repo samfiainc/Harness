@@ -20,6 +20,7 @@ mod replay;
 mod scheduler;
 mod steering;
 mod store;
+mod subagent;
 mod verify;
 
 pub use agent::{Agent, RunOptions, RunReport};
@@ -68,6 +69,7 @@ pub use scheduler::{
 };
 pub use steering::Steering;
 pub use store::{SessionStore, SessionSummary, StoreError};
+pub use subagent::{SubagentType, TASK_TOOL, TaskTool, ToolAccess, builtin_subagents};
 pub use verify::{
     EventHash, IssueCode, SnapshotDivergence, SnapshotField, VerificationError, VerificationIssue,
     VerificationReport, event_hash, transcript_hash, verify_session, verify_session_with_hash,
