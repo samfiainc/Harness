@@ -447,32 +447,49 @@ fn argument_error_body(kind: ProviderKind, arguments: &str, close_call: bool) ->
     }
 }
 
+fn assert_invalid_tool_call(events: Vec<Result<StreamEvent, ProviderError>>, context: &str) {
+    let events = events.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+    let calls = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::ToolCall(call) => Some(call),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 1, "{context}: {events:?}");
+    assert_eq!(calls[0].name, "read_file", "{context}");
+    assert!(
+        harness_provider::invalid_tool_arguments(&calls[0].arguments).is_some(),
+        "{context}: arguments were not marked invalid: {}",
+        calls[0].arguments
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Done(_))), "{context}: {events:?}");
+}
+
 #[tokio::test]
-async fn malformed_and_truncated_tool_arguments_are_protocol_errors() {
-    for kind in [ProviderKind::OpenAi, ProviderKind::Anthropic] {
-        for (seed, arguments) in [(17, r#"{"path":]"#), (18, r#"{"path":"雪"#)] {
-            let events =
-                collect_fragmented(kind, argument_error_body(kind, arguments, true), seed).await;
-            assert_eq!(events.len(), 1, "unexpected events for seed {seed}: {events:?}");
-            let error = events.into_iter().next().unwrap().unwrap_err();
-            assert_eq!(error.kind, ProviderErrorKind::Protocol);
-            assert!(
-                error.message.contains("malformed tool arguments"),
-                "unexpected error for seed {seed}: {error}"
-            );
-        }
+async fn malformed_and_truncated_tool_arguments_surface_as_invalid_tool_calls() {
+    for (seed, arguments) in [(17, r#"{"path":]"#), (18, r#"{"path":"雪"#)] {
+        let kind = ProviderKind::Anthropic;
+        let events =
+            collect_fragmented(kind, argument_error_body(kind, arguments, true), seed).await;
+        assert_invalid_tool_call(events, &format!("anthropic seed {seed}"));
+
+        let kind = ProviderKind::OpenAi;
+        let events =
+            collect_fragmented(kind, argument_error_body(kind, arguments, true), seed).await;
+        assert_eq!(events.len(), 1, "unexpected events for seed {seed}: {events:?}");
+        let error = events.into_iter().next().unwrap().unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::Protocol);
     }
 
+    // A tool block the server never closed is still handed back to the model.
     let events = collect_fragmented(
         ProviderKind::Anthropic,
         argument_error_body(ProviderKind::Anthropic, r#"{"path":"雪"#, false),
         19,
     )
     .await;
-    assert_eq!(events.len(), 1, "unexpected events: {events:?}");
-    let error = events.into_iter().next().unwrap().unwrap_err();
-    assert_eq!(error.kind, ProviderErrorKind::Protocol);
-    assert!(error.message.contains("incomplete tool call"), "unexpected error: {error}");
+    assert_invalid_tool_call(events, "anthropic unclosed block");
 }
 
 fn spawn_cancellation_server(kind: ProviderKind) -> TestServer {
