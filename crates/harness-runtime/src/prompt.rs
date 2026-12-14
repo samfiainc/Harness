@@ -161,7 +161,9 @@ fn git_head(workspace: &Path) -> Option<String> {
     let mut directory = Some(workspace);
     while let Some(current) = directory {
         let dot_git = current.join(".git");
-        if let Ok(metadata) = std::fs::symlink_metadata(&dot_git) {
+        // Follows links: some checkouts keep `.git` as a symlink to the
+        // repository's real location.
+        if let Ok(metadata) = std::fs::metadata(&dot_git) {
             let git_dir = if metadata.is_dir() {
                 dot_git
             } else {
@@ -285,6 +287,19 @@ mod tests {
         std::fs::write(temp.path().join("gitdirs/wt/HEAD"), "ref: refs/heads/wt\n").unwrap();
         std::fs::write(worktree.join(".git"), "gitdir: ../gitdirs/wt\n").unwrap();
         assert_eq!(git_head(&worktree).as_deref(), Some("wt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_head_follows_a_symlinked_git_directory() {
+        let temp = tempdir().unwrap();
+        let real = temp.path().join("storage/repo.git");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let checkout = temp.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::os::unix::fs::symlink(&real, checkout.join(".git")).unwrap();
+        assert_eq!(git_head(&checkout).as_deref(), Some("main"));
     }
 
     #[test]
