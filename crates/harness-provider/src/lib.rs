@@ -2,12 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+mod anthropic;
 mod error;
 mod mock;
 mod openai;
 mod provider;
 mod types;
 
+pub use anthropic::AnthropicProvider;
 pub use error::{ProviderError, ProviderErrorKind};
 pub use mock::{ScriptedProvider, text_response};
 pub use openai::OpenAiProvider;

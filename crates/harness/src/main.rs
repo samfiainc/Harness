@@ -3,7 +3,7 @@ use std::{io::Write, path::PathBuf, process::ExitCode, sync::Arc};
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use harness_core::{Event, EventKind, RuntimeConfig, SessionId};
-use harness_provider::{ModelProvider, OpenAiProvider, ScriptedProvider};
+use harness_provider::{AnthropicProvider, ModelProvider, OpenAiProvider, ScriptedProvider};
 use harness_runtime::{Agent, FileSessionStore, RunReport, SessionStore};
 use harness_tools::standard_registry;
 use serde_json::json;
@@ -67,6 +67,7 @@ struct RunArgs {
 enum ProviderKind {
     Mock,
     Openai,
+    Anthropic,
 }
 
 #[tokio::main]
@@ -101,6 +102,7 @@ async fn run(cli: &Cli, store: Arc<FileSessionStore>, args: RunArgs) -> Result<(
     let model = args.model.unwrap_or_else(|| match args.provider {
         ProviderKind::Mock => "mock".into(),
         ProviderKind::Openai => "gpt-4.1-mini".into(),
+        ProviderKind::Anthropic => "claude-sonnet-4-5".into(),
     });
     let config = RuntimeConfig {
         model,
@@ -166,6 +168,9 @@ fn make_provider(kind: ProviderKind) -> Result<Arc<dyn ModelProvider>> {
         ))),
         ProviderKind::Openai => {
             Ok(Arc::new(OpenAiProvider::from_env().map_err(|error| anyhow!(error))?))
+        }
+        ProviderKind::Anthropic => {
+            Ok(Arc::new(AnthropicProvider::from_env().map_err(|error| anyhow!(error))?))
         }
     }
 }
@@ -234,6 +239,7 @@ async fn doctor(cli: &Cli, data_dir: &PathBuf) -> Result<()> {
         "data_dir_is_directory": metadata.is_dir(),
         "openai_key_configured": std::env::var_os("OPENAI_API_KEY").is_some(),
         "openai_base_url": std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into()),
+        "anthropic_key_configured": std::env::var_os("ANTHROPIC_API_KEY").is_some(),
         "version": env!("CARGO_PKG_VERSION"),
     });
     if cli.json {
@@ -244,6 +250,14 @@ async fn doctor(cli: &Cli, data_dir: &PathBuf) -> Result<()> {
         println!(
             "OpenAI credentials: {}",
             if report["openai_key_configured"] == true { "configured" } else { "not configured" }
+        );
+        println!(
+            "Anthropic credentials: {}",
+            if report["anthropic_key_configured"] == true {
+                "configured"
+            } else {
+                "not configured"
+            }
         );
         println!("Harness: {}", env!("CARGO_PKG_VERSION"));
     }
