@@ -1,0 +1,358 @@
+//! The sandbox policy: what a command may read, write and connect to.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::env::EnvPolicy;
+use crate::network::NetworkPolicy;
+
+/// Overall strictness of a [`SandboxPolicy`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxMode {
+    /// No writes outside the temporary directory selected by [`TmpDirPolicy`].
+    ReadOnly,
+    /// Writes only below [`SandboxPolicy::writable_roots`] and the temporary directory.
+    #[default]
+    WorkspaceWrite,
+    /// No sandbox at all. Every other field except [`SandboxPolicy::env`] is ignored.
+    DangerFullAccess,
+}
+
+/// How temporary directories are exposed to the command.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TmpDirPolicy {
+    /// A fresh, private, writable directory exported as `TMPDIR` and removed afterwards. The
+    /// host's shared temporary directories stay read-only (Seatbelt) or hidden (bubblewrap).
+    #[default]
+    Private,
+    /// The host's shared temporary directories (`/tmp`, `/var/tmp`, `$TMPDIR`) are writable.
+    Shared,
+    /// No writable temporary directory.
+    None,
+}
+
+/// What a sandboxed command may do.
+///
+/// Construct one with [`SandboxPolicy::builder`] or one of the shortcuts, then hand it to a
+/// [`SandboxBackend`](crate::SandboxBackend). Backends call [`canonicalize`](Self::canonicalize)
+/// themselves, so a deserialized policy is validated before it is enforced.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxPolicy {
+    /// Overall strictness.
+    pub mode: SandboxMode,
+    /// Directories the command may write below (only with [`SandboxMode::WorkspaceWrite`]).
+    pub writable_roots: Vec<PathBuf>,
+    /// `None` lets the command read the whole filesystem. `Some` denies reads by default and
+    /// allows only these roots, the writable roots, the temporary directory and the platform's
+    /// system directories needed to start programs.
+    pub readable_roots: Option<Vec<PathBuf>>,
+    /// Paths that stay read-only even when they are inside a writable root.
+    pub read_only_paths: Vec<PathBuf>,
+    /// Paths that can be neither read nor written, whatever the other fields say.
+    pub denied_paths: Vec<PathBuf>,
+    /// Network access.
+    pub network: NetworkPolicy,
+    /// When `false` (the default) the top-level `.git` of every writable root stays read-only, so
+    /// a command cannot rewrite history, hooks or repository configuration.
+    pub allow_git_dir_write: bool,
+    /// Environment passthrough rules.
+    pub env: EnvPolicy,
+    /// Temporary directory handling.
+    pub tmp: TmpDirPolicy,
+}
+
+impl Default for SandboxPolicy {
+    /// The most restrictive policy: read-only, no network.
+    fn default() -> Self {
+        Self::read_only()
+    }
+}
+
+impl SandboxPolicy {
+    /// Read-only filesystem, no network, private temporary directory.
+    #[must_use]
+    pub fn read_only() -> Self {
+        Self {
+            mode: SandboxMode::ReadOnly,
+            writable_roots: Vec::new(),
+            readable_roots: None,
+            read_only_paths: Vec::new(),
+            denied_paths: Vec::new(),
+            network: NetworkPolicy::Denied,
+            allow_git_dir_write: false,
+            env: EnvPolicy::default(),
+            tmp: TmpDirPolicy::Private,
+        }
+    }
+
+    /// Writes below `root` only, no network, private temporary directory.
+    #[must_use]
+    pub fn workspace_write(root: impl Into<PathBuf>) -> Self {
+        Self {
+            mode: SandboxMode::WorkspaceWrite,
+            writable_roots: vec![root.into()],
+            ..Self::read_only()
+        }
+    }
+
+    /// No sandbox. Only use after explicit user approval.
+    #[must_use]
+    pub fn danger_full_access() -> Self {
+        Self {
+            mode: SandboxMode::DangerFullAccess,
+            network: NetworkPolicy::Allowed,
+            tmp: TmpDirPolicy::Shared,
+            ..Self::read_only()
+        }
+    }
+
+    /// Start building a policy with the given mode.
+    #[must_use]
+    pub fn builder(mode: SandboxMode) -> SandboxPolicyBuilder {
+        let policy = match mode {
+            SandboxMode::ReadOnly => Self::read_only(),
+            SandboxMode::WorkspaceWrite => {
+                Self { mode: SandboxMode::WorkspaceWrite, ..Self::read_only() }
+            }
+            SandboxMode::DangerFullAccess => Self::danger_full_access(),
+        };
+        SandboxPolicyBuilder { policy }
+    }
+
+    /// Whether this policy asks for any confinement.
+    #[must_use]
+    pub fn is_sandboxed(&self) -> bool {
+        self.mode != SandboxMode::DangerFullAccess
+    }
+
+    /// Writable roots that apply in the current mode.
+    #[must_use]
+    pub fn effective_writable_roots(&self) -> &[PathBuf] {
+        match self.mode {
+            SandboxMode::WorkspaceWrite => &self.writable_roots,
+            SandboxMode::ReadOnly | SandboxMode::DangerFullAccess => &[],
+        }
+    }
+
+    /// Paths that must stay read-only inside writable locations: [`Self::read_only_paths`] plus,
+    /// unless [`Self::allow_git_dir_write`] is set, `<root>/.git` for every writable root.
+    #[must_use]
+    pub fn protected_paths(&self) -> Vec<PathBuf> {
+        let mut protected = self.read_only_paths.clone();
+        if !self.allow_git_dir_write {
+            protected.extend(self.effective_writable_roots().iter().map(|root| root.join(".git")));
+        }
+        protected.sort();
+        protected.dedup();
+        protected
+    }
+}
+
+/// Builder for [`SandboxPolicy`].
+#[derive(Clone, Debug)]
+pub struct SandboxPolicyBuilder {
+    policy: SandboxPolicy,
+}
+
+impl SandboxPolicyBuilder {
+    /// Add a directory the command may write below.
+    #[must_use]
+    pub fn writable_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.policy.writable_roots.push(root.into());
+        self
+    }
+
+    /// Add several writable roots.
+    #[must_use]
+    pub fn writable_roots<I, P>(mut self, roots: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.policy.writable_roots.extend(roots.into_iter().map(Into::into));
+        self
+    }
+
+    /// Deny reads by default and allow `root`. May be called repeatedly.
+    #[must_use]
+    pub fn readable_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.policy.readable_roots.get_or_insert_with(Vec::new).push(root.into());
+        self
+    }
+
+    /// Deny reads by default without adding a root (system directories and writable roots stay
+    /// readable).
+    #[must_use]
+    pub fn restrict_reads(mut self) -> Self {
+        self.policy.readable_roots.get_or_insert_with(Vec::new);
+        self
+    }
+
+    /// Keep `path` read-only even inside a writable root.
+    #[must_use]
+    pub fn read_only_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.policy.read_only_paths.push(path.into());
+        self
+    }
+
+    /// Make `path` unreadable and unwritable.
+    #[must_use]
+    pub fn deny_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.policy.denied_paths.push(path.into());
+        self
+    }
+
+    /// Set the network policy.
+    #[must_use]
+    pub fn network(mut self, network: NetworkPolicy) -> Self {
+        self.policy.network = network;
+        self
+    }
+
+    /// Allow outbound connections only to a filtering proxy listening on loopback `port`, and
+    /// point the conventional proxy variables at it.
+    ///
+    /// This is the supported way to get host-name filtering: the kernel confines the command to
+    /// the proxy and the proxy decides which hosts are reachable. Running the proxy is the
+    /// caller's job.
+    #[must_use]
+    pub fn loopback_proxy(mut self, port: u16) -> Self {
+        self.policy.network = NetworkPolicy::AllowHosts(vec![format!("127.0.0.1:{port}")]);
+        let url = format!("http://127.0.0.1:{port}");
+        for name in
+            ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
+        {
+            self.policy.env.set.insert(name.to_owned(), url.clone());
+        }
+        self.policy.env.exclude.extend(["NO_PROXY".to_owned(), "no_proxy".to_owned()]);
+        self
+    }
+
+    /// Allow or forbid writes to the top-level `.git` of writable roots.
+    #[must_use]
+    pub fn allow_git_dir_write(mut self, allow: bool) -> Self {
+        self.policy.allow_git_dir_write = allow;
+        self
+    }
+
+    /// Set the environment passthrough rules.
+    #[must_use]
+    pub fn env(mut self, env: EnvPolicy) -> Self {
+        self.policy.env = env;
+        self
+    }
+
+    /// Set the temporary directory handling.
+    #[must_use]
+    pub fn tmp(mut self, tmp: TmpDirPolicy) -> Self {
+        self.policy.tmp = tmp;
+        self
+    }
+
+    /// Return the policy exactly as written, without validation.
+    #[must_use]
+    pub fn build_unchecked(self) -> SandboxPolicy {
+        self.policy
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_is_the_most_restrictive_policy() {
+        let policy = SandboxPolicy::default();
+        assert_eq!(policy.mode, SandboxMode::ReadOnly);
+        assert_eq!(policy.network, NetworkPolicy::Denied);
+        assert_eq!(policy.tmp, TmpDirPolicy::Private);
+        assert!(!policy.allow_git_dir_write);
+        assert!(policy.is_sandboxed());
+        assert!(!SandboxPolicy::danger_full_access().is_sandboxed());
+    }
+
+    #[test]
+    fn writable_roots_only_apply_in_workspace_write() {
+        let mut policy = SandboxPolicy::workspace_write("/work");
+        assert_eq!(policy.effective_writable_roots(), [PathBuf::from("/work")]);
+        policy.mode = SandboxMode::ReadOnly;
+        assert!(policy.effective_writable_roots().is_empty());
+        policy.mode = SandboxMode::DangerFullAccess;
+        assert!(policy.effective_writable_roots().is_empty());
+    }
+
+    #[test]
+    fn git_directories_are_protected_by_default() {
+        let policy = SandboxPolicy::builder(SandboxMode::WorkspaceWrite)
+            .writable_roots(["/b", "/a"])
+            .read_only_path("/a/secrets")
+            .read_only_path("/a/.git")
+            .build_unchecked();
+        assert_eq!(
+            policy.protected_paths(),
+            ["/a/.git", "/a/secrets", "/b/.git"].map(PathBuf::from)
+        );
+        let open = SandboxPolicy { allow_git_dir_write: true, ..policy };
+        assert_eq!(open.protected_paths(), ["/a/.git", "/a/secrets"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn builder_sets_every_field() {
+        let policy = SandboxPolicy::builder(SandboxMode::WorkspaceWrite)
+            .writable_root("/w")
+            .restrict_reads()
+            .readable_root("/r")
+            .deny_path("/home/u/.ssh")
+            .network(NetworkPolicy::Allowed)
+            .allow_git_dir_write(true)
+            .env(EnvPolicy::inherit_all())
+            .tmp(TmpDirPolicy::Shared)
+            .build_unchecked();
+        assert_eq!(policy.writable_roots, [PathBuf::from("/w")]);
+        assert_eq!(policy.readable_roots, Some(vec![PathBuf::from("/r")]));
+        assert_eq!(policy.denied_paths, [PathBuf::from("/home/u/.ssh")]);
+        assert_eq!(policy.network, NetworkPolicy::Allowed);
+        assert!(policy.allow_git_dir_write);
+        assert_eq!(policy.env, EnvPolicy::inherit_all());
+        assert_eq!(policy.tmp, TmpDirPolicy::Shared);
+    }
+
+    #[test]
+    fn loopback_proxy_confines_network_and_exports_proxy_variables() {
+        let policy =
+            SandboxPolicy::builder(SandboxMode::ReadOnly).loopback_proxy(3128).build_unchecked();
+        assert_eq!(policy.network, NetworkPolicy::AllowHosts(vec!["127.0.0.1:3128".into()]));
+        assert_eq!(policy.env.set["HTTPS_PROXY"], "http://127.0.0.1:3128");
+        assert_eq!(policy.env.set["all_proxy"], "http://127.0.0.1:3128");
+        assert!(policy.env.exclude.contains(&"NO_PROXY".to_owned()));
+    }
+
+    #[test]
+    fn serde_round_trips_and_uses_kebab_case() {
+        let policy = SandboxPolicy::builder(SandboxMode::WorkspaceWrite)
+            .writable_root("/w")
+            .readable_root("/r")
+            .network(NetworkPolicy::AllowHosts(vec!["localhost:1".into()]))
+            .build_unchecked();
+        let json = serde_json::to_value(&policy).unwrap();
+        assert_eq!(json["mode"], "workspace-write");
+        assert_eq!(json["tmp"], "private");
+        assert_eq!(json["network"]["allow-hosts"][0], "localhost:1");
+        assert_eq!(serde_json::from_value::<SandboxPolicy>(json).unwrap(), policy);
+    }
+
+    #[test]
+    fn deserialization_defaults_to_restrictive_and_rejects_unknown_fields() {
+        let policy: SandboxPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(policy, SandboxPolicy::read_only());
+        let partial: SandboxPolicy =
+            serde_json::from_str(r#"{"mode":"workspace-write","network":"allowed"}"#).unwrap();
+        assert_eq!(partial.mode, SandboxMode::WorkspaceWrite);
+        assert_eq!(partial.network, NetworkPolicy::Allowed);
+        assert!(serde_json::from_str::<SandboxPolicy>(r#"{"writeable_roots":[]}"#).is_err());
+    }
+}

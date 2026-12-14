@@ -5,6 +5,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod env;
 mod error;
+mod network;
+mod policy;
 
+pub use env::{CORE_ENV_VARS, EnvInherit, EnvPolicy, SECRET_ENV_PATTERNS};
 pub use error::{PolicyError, SandboxError};
+pub use network::{HostRule, NetworkPolicy};
+pub use policy::{SandboxMode, SandboxPolicy, SandboxPolicyBuilder, TmpDirPolicy};
