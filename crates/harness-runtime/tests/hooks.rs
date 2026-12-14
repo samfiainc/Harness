@@ -312,3 +312,96 @@ async fn unobserved_tools_never_invoke_tool_hooks() {
     assert_eq!(hooks.before_calls.load(Ordering::SeqCst), 0);
     assert!(temp.path().join("a.txt").exists());
 }
+
+#[tokio::test]
+async fn a_rewrite_survives_another_hook_set_asking_or_approving() {
+    let into_sandbox = || {
+        Arc::new(TestHooks {
+            tool_gate: Some(Box::new(|call| {
+                let mut arguments = call.arguments.clone();
+                arguments["path"] =
+                    json!(format!("sandbox/{}", call.arguments["path"].as_str().unwrap()));
+                ToolGate::Rewrite(arguments)
+            })),
+            ..TestHooks::default()
+        })
+    };
+    let seen_by_second = Arc::new(Mutex::new(Vec::new()));
+    let second = |gate: fn() -> ToolGate| {
+        let seen = seen_by_second.clone();
+        Arc::new(TestHooks {
+            tool_gate: Some(Box::new(move |call| {
+                seen.lock().unwrap().push(call.arguments["path"].as_str().unwrap().to_owned());
+                gate()
+            })),
+            ..TestHooks::default()
+        })
+    };
+
+    // Rewrite, then a later hook set forces a prompt: the user is asked about
+    // the rewritten call, and that is the call that runs.
+    let approvals = Arc::new(AllowOnce(AtomicUsize::new(0)));
+    let temp = tempdir().unwrap();
+    let agent = Agent::new(
+        Arc::new(ScriptedProvider::new([
+            write("a.txt", "x"),
+            text_response("done", Usage::default()),
+        ])),
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    )
+    .with_hooks(into_sandbox())
+    .with_hooks(second(|| ToolGate::Ask("please confirm".into())))
+    .with_approval_handler(approvals.clone());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    agent.run(&mut session, "go", CancellationToken::new()).await.unwrap();
+    assert_eq!(approvals.0.load(Ordering::SeqCst), 1);
+    assert!(temp.path().join("sandbox/a.txt").exists(), "the rewrite must not be dropped");
+    assert!(!temp.path().join("a.txt").exists());
+    assert_eq!(*seen_by_second.lock().unwrap(), ["sandbox/a.txt"], "later hooks judge the rewrite");
+
+    // Rewrite, then a later hook set approves what it saw: no prompt in ask
+    // mode, and still the rewritten call.
+    let approvals = Arc::new(AllowOnce(AtomicUsize::new(0)));
+    let temp = tempdir().unwrap();
+    let agent = Agent::new(
+        Arc::new(ScriptedProvider::new([
+            write("b.txt", "x"),
+            text_response("done", Usage::default()),
+        ])),
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    )
+    .with_permissions(Permissions::new(PermissionMode::Ask))
+    .with_hooks(into_sandbox())
+    .with_hooks(second(|| ToolGate::Approve))
+    .with_approval_handler(approvals.clone());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    agent.run(&mut session, "go", CancellationToken::new()).await.unwrap();
+    assert_eq!(approvals.0.load(Ordering::SeqCst), 0);
+    assert!(temp.path().join("sandbox/b.txt").exists());
+
+    // Approve, then a later hook set rewrites: the approval was for a call
+    // that no longer exists, so the user is asked.
+    let approvals = Arc::new(AllowOnce(AtomicUsize::new(0)));
+    let temp = tempdir().unwrap();
+    let agent = Agent::new(
+        Arc::new(ScriptedProvider::new([
+            write("c.txt", "x"),
+            text_response("done", Usage::default()),
+        ])),
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    )
+    .with_permissions(Permissions::new(PermissionMode::Ask))
+    .with_hooks(second(|| ToolGate::Approve))
+    .with_hooks(into_sandbox())
+    .with_approval_handler(approvals.clone());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    agent.run(&mut session, "go", CancellationToken::new()).await.unwrap();
+    assert_eq!(approvals.0.load(Ordering::SeqCst), 1);
+    assert!(temp.path().join("sandbox/c.txt").exists());
+}

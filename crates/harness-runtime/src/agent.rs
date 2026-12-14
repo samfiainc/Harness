@@ -25,9 +25,9 @@ use tracing::{debug, instrument, warn};
 use crate::{
     ApprovalHandler, ApprovalRequest, ApprovalResponse, ContextSettings, PermissionMode,
     PermissionOutcome, Permissions, PromptContext, PromptGate, RunHooks, RuntimeError,
-    SessionStore, Steering, SubagentType, ToolGate, build_system_prompt, call_subject,
+    SessionStore, Steering, SubagentType, build_system_prompt, call_subject,
     context::{Maintenance, ModelView},
-    hooks::ChainedHooks,
+    hooks::{ChainedHooks, GateDecision},
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -64,7 +64,7 @@ pub struct Agent {
     checkpoint_root: Option<PathBuf>,
     permissions: Permissions,
     approvals: Option<Arc<dyn ApprovalHandler>>,
-    hooks: Option<Arc<dyn RunHooks>>,
+    hooks: Option<Arc<ChainedHooks>>,
     prompt_sections: Arc<Vec<(String, String)>>,
     /// Whether to read `AGENTS.md`-style files into the system prompt.
     repository_instructions: bool,
@@ -130,13 +130,14 @@ impl Agent {
     }
 
     /// Run `hooks` at the lifecycle points of every run. Calling this more
-    /// than once adds hook sets; earlier ones take precedence on ties.
+    /// than once adds hook sets, consulted in the order they were added: each
+    /// sees a tool call as the earlier ones rewrote it, any of them can block
+    /// it or force a prompt, and the first stop feedback wins.
     #[must_use]
     pub fn with_hooks(mut self, hooks: Arc<dyn RunHooks>) -> Self {
-        self.hooks = Some(match self.hooks.take() {
-            Some(existing) => Arc::new(ChainedHooks(vec![existing, hooks])),
-            None => hooks,
-        });
+        let mut all = self.hooks.take().map(|existing| existing.0.clone()).unwrap_or_default();
+        all.push(hooks);
+        self.hooks = Some(Arc::new(ChainedHooks(all)));
         self.refresh_subagents()
     }
 
@@ -733,7 +734,7 @@ impl Agent {
     }
 
     /// The hooks, if any of them care about `tool`.
-    fn observing_hooks(&self, tool: &str) -> Option<&Arc<dyn RunHooks>> {
+    fn observing_hooks(&self, tool: &str) -> Option<&Arc<ChainedHooks>> {
         self.hooks.as_ref().filter(|hooks| hooks.observes_tool(tool))
     }
 
@@ -780,23 +781,14 @@ impl Agent {
         }
         let kind = self.tools.kind(&call.name);
         let gate = match self.observing_hooks(&call.name) {
-            Some(hooks) => hooks.before_tool(session.id, call, environment.cancellation).await,
-            None => ToolGate::Proceed,
+            Some(hooks) => hooks.gate(session.id, call, environment.cancellation).await,
+            None => GateDecision::default(),
         };
-        let mut rewritten = None;
-        let mut hook_approved = false;
-        let mut hook_asks = None;
-        match gate {
-            ToolGate::Proceed => {}
-            ToolGate::Rewrite(arguments) => {
-                rewritten = Some(ToolCall { arguments, ..call.clone() });
-            }
-            ToolGate::Approve => hook_approved = true,
-            ToolGate::Ask(reason) => hook_asks = Some(reason),
-            ToolGate::Block(reason) => {
-                return Ok(Authorization::Refused(format!("Blocked by a hook: {reason}")));
-            }
+        if let Some(reason) = gate.block {
+            return Ok(Authorization::Refused(format!("Blocked by a hook: {reason}")));
         }
+        let rewritten = gate.rewritten.map(|arguments| ToolCall { arguments, ..call.clone() });
+        let (hook_approved, hook_asks) = (gate.approved, gate.ask);
         let call = rewritten.as_ref().unwrap_or(call);
         let outcome = match (self.permissions.evaluate(call, kind), hook_asks) {
             (PermissionOutcome::Deny { reason }, _) => PermissionOutcome::Deny { reason },
