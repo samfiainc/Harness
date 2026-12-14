@@ -858,6 +858,7 @@ dependencies = [
  "harness-provider",
  "harness-runtime",
  "harness-sandbox",
+ "harness-server",
  "harness-tools",
  "harness-tui",
  "serde",

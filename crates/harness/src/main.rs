@@ -12,6 +12,7 @@ mod manage;
 mod provider;
 mod render;
 mod sandbox;
+mod serve;
 mod tui;
 
 use std::{
@@ -84,6 +85,12 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
             let outcome = chat::run(&app, &args.agent, args.prompt).await;
             app.shutdown().await;
             outcome
+        }
+        Command::Serve(args) => {
+            if cli.json {
+                return Err(anyhow!("--json does not apply to `harness serve`"));
+            }
+            serve::run(workspace, data_dir, args).await
         }
         Command::Sessions { all } => manage::sessions(&data_dir, all, cli.json).await,
         Command::Show { session } => manage::show(&data_dir, session, cli.json).await,

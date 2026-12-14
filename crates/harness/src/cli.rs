@@ -39,6 +39,8 @@ pub enum Command {
     Tui(TuiArgs),
     /// Start a line-oriented interactive session.
     Chat(ChatArgs),
+    /// Serve the HTTP, SSE, and WebSocket API for IDEs, web UIs, and scripts.
+    Serve(ServeArgs),
     /// List saved sessions, most recently updated first.
     Sessions {
         /// Include the sessions of sub-agents.
@@ -204,6 +206,17 @@ pub struct TuiArgs {
     /// Do not capture the mouse (keeps the terminal's own text selection).
     #[arg(long)]
     pub no_mouse: bool,
+}
+
+#[derive(Clone, Debug, Default, Args)]
+pub struct ServeArgs {
+    #[command(flatten)]
+    pub agent: AgentArgs,
+    /// Address to listen on. Defaults to HARNESS_SERVER_BIND, then
+    /// 127.0.0.1:4096. Binding a non-loopback address requires
+    /// HARNESS_SERVER_TOKEN.
+    #[arg(long, value_name = "ADDR")]
+    pub bind: Option<std::net::SocketAddr>,
 }
 
 #[derive(Clone, Debug, Default, Args)]

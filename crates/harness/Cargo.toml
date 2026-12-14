@@ -16,6 +16,7 @@ harness-mcp = { path = "../harness-mcp" }
 harness-provider = { path = "../harness-provider" }
 harness-runtime = { path = "../harness-runtime" }
 harness-sandbox = { path = "../harness-sandbox" }
+harness-server = { path = "../harness-server" }
 harness-tools = { path = "../harness-tools" }
 harness-tui = { path = "../harness-tui" }
 anyhow.workspace = true
