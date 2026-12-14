@@ -962,6 +962,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

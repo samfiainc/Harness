@@ -5,11 +5,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod command;
 mod env;
 mod error;
 mod network;
 mod policy;
 
+pub use command::{Cleanup, SandboxCommand, WrappedCommand};
 pub use env::{CORE_ENV_VARS, EnvInherit, EnvPolicy, SECRET_ENV_PATTERNS};
 pub use error::{PolicyError, SandboxError};
 pub use network::{HostRule, NetworkPolicy};
