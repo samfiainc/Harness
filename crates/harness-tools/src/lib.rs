@@ -7,6 +7,7 @@ mod background;
 mod edit_file;
 mod error;
 mod file_index;
+mod file_ops;
 mod fs;
 mod instructions;
 mod git;
@@ -37,6 +38,7 @@ pub use instructions::{
     MAX_INSTRUCTION_TOTAL_BYTES, RepositoryInstructions, discover_instructions,
 };
 pub use git::{GitDiff, GitStatus};
+pub use file_ops::{DeleteFile, MoveFile};
 pub use list_files::ListFiles;
 pub use process_policy::{
     DangerousOption, ProcessPolicy, ProcessPolicyError, find_dangerous_option,
@@ -60,6 +62,8 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(ReadFiles).expect("read_files registration");
     registry.register(WriteFile).expect("write_file registration");
     registry.register(EditFile).expect("edit_file registration");
+    registry.register(DeleteFile).expect("delete_file registration");
+    registry.register(MoveFile).expect("move_file registration");
     registry.register(RunCommand).expect("run_command registration");
     registry.register(SearchContent).expect("search_content registration");
     registry.register(RepositoryMap).expect("repository_map registration");
