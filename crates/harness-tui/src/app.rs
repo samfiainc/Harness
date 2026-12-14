@@ -224,7 +224,7 @@ impl Shell {
         state.set_pricing(options.pricing);
         state.set_context_window(options.context_window);
         state.set_permission_mode(agent.permissions().mode());
-        let shell = Self {
+        let mut shell = Self {
             agent,
             options,
             state,
@@ -235,8 +235,19 @@ impl Shell {
             history_writer: None,
             terminal_output: Vec::new(),
         };
+        shell.measure_context();
         shell.refresh_workspace();
         shell
+    }
+
+    /// Measures what would be sent to the model now: the session's model view (the
+    /// transcript after compaction), not the whole transcript and not a run's
+    /// cumulative usage. Only possible while the shell holds the session.
+    fn measure_context(&mut self) {
+        if let Some(session) = &self.session {
+            let view = harness_runtime::context_view(&session.messages);
+            self.state.set_context_view_tokens(harness_context::estimate_messages(&view));
+        }
     }
 
     /// Starts the task that appends prompts to the history file, one at a time and in
@@ -339,6 +350,7 @@ impl Shell {
                 self.state.sync_session(&session);
                 self.session = Some(*session);
                 self.active = None;
+                self.measure_context();
                 match result {
                     Ok(_) | Err(RuntimeError::Cancelled) => {}
                     // Provider and protocol failures are already shown from durable
@@ -387,6 +399,8 @@ impl Shell {
                             .push_notice(NoticeLevel::Error, format!("{command} failed: {error}"));
                     }
                 }
+                // A command may have rewritten the conversation (/compact, /undo).
+                self.measure_context();
                 if let Some(prompt) = self.state.next_queued() {
                     self.start_run(prompt);
                 }
@@ -649,6 +663,7 @@ impl Shell {
     fn adopt(&mut self, session: Session, events: Vec<Event>) {
         self.state.switch_session(&session, events);
         self.session = Some(session);
+        self.measure_context();
         self.refresh_workspace();
     }
 }
@@ -938,6 +953,10 @@ mod tests {
                             message,
                             Background::RunFinished { .. } | Background::CommandFinished { .. } | Background::Diff(_)
                         );
+                        // As in the event loop: a finished run's events come first.
+                        while let Ok(event) = self.events.try_recv() {
+                            self.shell.on_runtime_event(event);
+                        }
                         self.shell.on_background(message).await;
                         if finished && self.shell.active.is_none() {
                             while let Ok(event) = self.events.try_recv() {
@@ -1168,6 +1187,59 @@ mod tests {
         harness.settle().await;
         assert_eq!(harness.notices().pop().unwrap(), "/undo failed: no checkpoint exists");
         assert_eq!(handler.seen.lock().unwrap().len(), 3);
+    }
+
+    /// Stands in for the runtime's compaction: appends a summary marker that keeps
+    /// only the last message verbatim, the way a real compaction persists itself.
+    struct CompactingHandler;
+
+    #[async_trait]
+    impl CommandHandler for CompactingHandler {
+        async fn execute(&self, _command: &Command, session: &mut Session) -> CommandOutcome {
+            let kept = session.messages.last().map(|message| message.id);
+            let mut marker = harness_context::summary_message("The user asked a question.", 1, "t");
+            marker.metadata[harness_runtime::COMPACTION_METADATA_KEY] =
+                serde_json::json!({ "kept_from": kept });
+            session.messages.push(marker);
+            CommandOutcome::Completed { message: None, reload: false }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_context_estimate_is_measured_from_the_model_view() {
+        let options = TuiOptions::default()
+            .with_context_window(Some(100_000))
+            .with_command_handler(Arc::new(CompactingHandler));
+        let answer = "A long answer. ".repeat(2_000);
+        let mut harness = harness(ScriptedProvider::text(answer), options).await;
+        assert!(
+            harness.shell.state.context_is_measured(),
+            "measured as soon as there is a session"
+        );
+        assert_eq!(harness.shell.state.context_tokens(), 0);
+
+        harness.submit(&"A long question. ".repeat(2_000)).await;
+        harness.settle().await;
+        let session = harness.shell.session.as_ref().unwrap();
+        let whole = harness_context::estimate_messages(&session.messages);
+        assert_eq!(harness.shell.state.context_tokens(), whole, "uncompacted: view == transcript");
+        assert!(whole > 10_000);
+
+        // After a compaction the transcript still holds everything, but the model is
+        // sent the summary and the kept tail: the percentage must follow the view.
+        harness.submit("/compact").await;
+        harness.settle().await;
+        let session = harness.shell.session.as_ref().unwrap();
+        let view = harness_runtime::context_view(&session.messages);
+        assert_eq!(view.len(), 2, "summary + the kept answer");
+        let sent = harness_context::estimate_messages(&view);
+        assert_eq!(harness.shell.state.context_tokens(), sent);
+        assert!(sent < whole * 2 / 3, "{sent} vs {whole}");
+        assert!(harness_context::estimate_messages(&session.messages) > whole);
+        assert_eq!(
+            harness.shell.state.context_percent(),
+            Some(u8::try_from(sent * 100 / 100_000).unwrap())
+        );
     }
 
     #[tokio::test]
