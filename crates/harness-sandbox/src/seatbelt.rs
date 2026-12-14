@@ -161,6 +161,7 @@ pub(crate) fn create_private_tmp_dir() -> Result<PathBuf, SandboxError> {
     for _ in 0..16 {
         let unique = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = base.join(format!("harness-sandbox-{}-{nanos:x}-{unique}", std::process::id()));
+        #[cfg_attr(not(unix), expect(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
