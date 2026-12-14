@@ -463,6 +463,9 @@ struct OpenLog {
     identity: FileIdentity,
     /// Length of the log counting only bytes of accepted records.
     committed_len: u64,
+    /// Length the file has if this handle is its only writer: `committed_len`
+    /// plus whatever a failed durable append left behind.
+    disk_len: u64,
     /// A durable append failed after writing some of its record; the log is
     /// cut back to `committed_len` before anything else is written.
     needs_rollback: bool,
@@ -475,6 +478,7 @@ impl OpenLog {
     fn rollback(&mut self, path: &Path) -> Result<(), StoreError> {
         if self.needs_rollback {
             self.file.set_len(self.committed_len).map_err(|error| StoreError::io(path, error))?;
+            self.disk_len = self.committed_len;
             self.needs_rollback = false;
         }
         Ok(())
@@ -490,6 +494,7 @@ impl OpenLog {
         let (written, result) = write_tracked(self.file.as_mut(), pending);
         pending.drain(..written);
         self.committed_len += written as u64;
+        self.disk_len += written as u64;
         result.map_err(|error| StoreError::io(path, error))
     }
 
@@ -499,6 +504,7 @@ impl OpenLog {
     fn write_durable(&mut self, line: &[u8], path: &Path) -> Result<(), StoreError> {
         self.rollback(path)?;
         let (written, result) = write_tracked(self.file.as_mut(), line);
+        self.disk_len += written as u64;
         if let Err(error) = result {
             self.needs_rollback = written > 0;
             return Err(StoreError::io(path, error));
@@ -611,6 +617,7 @@ impl SessionLog {
             file,
             identity,
             committed_len: tail.valid_len,
+            disk_len: tail.valid_len,
             needs_rollback: false,
             last_sequence,
         })
@@ -628,24 +635,32 @@ impl SessionLog {
         StoreError::CorruptJournal { session: self.session, path: self.path.clone(), issue }
     }
 
-    /// Confirms the open handle still is the file at the log's path.
+    /// Confirms the log on disk is still the one this state describes.
     ///
-    /// Writes to a handle whose file was unlinked succeed and vanish, so this
-    /// runs before every write to disk. A deleted session reports
-    /// [`StoreError::NotFound`]; a replaced log is reopened.
+    /// Runs before every write to disk and catches two things a cached handle
+    /// cannot see on its own. A session directory that was deleted: writes to
+    /// an unlinked file succeed and vanish, so this reports
+    /// [`StoreError::NotFound`] instead. And another writer, usually another
+    /// process, that appended to the log: the file is then longer than this
+    /// state expects, and the state is rebuilt from the log's tail so that
+    /// the sequence check sees the other writer's events.
     fn verify_present(&mut self) -> Result<(), StoreError> {
         let Some(open) = &self.open else { return Ok(()) };
-        match fs::metadata(&self.path) {
-            Ok(metadata) if FileIdentity::of(&metadata) == open.identity => return Ok(()),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        let reason = match fs::metadata(&self.path) {
+            Ok(metadata) if FileIdentity::of(&metadata) != open.identity => "replaced",
+            Ok(metadata) if metadata.len() != open.disk_len => "changed by another writer",
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => "removed",
             Err(error) => return Err(StoreError::io(&self.path, error)),
-        }
+        };
         if !self.pending.is_empty() {
+            // Their sequence numbers were assigned against a log that no
+            // longer exists in that form; writing them would corrupt it.
             tracing::warn!(
                 session = %self.session,
                 bytes = self.pending.len(),
-                "discarding buffered stream deltas for an event log that was removed"
+                reason,
+                "discarding buffered stream deltas: the event log was {reason}"
             );
             self.pending.clear();
         }

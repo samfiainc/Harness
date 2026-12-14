@@ -132,6 +132,51 @@ async fn two_stores_over_one_directory_cannot_both_append_the_same_sequence() {
 }
 
 #[tokio::test]
+async fn a_store_with_the_log_open_notices_another_writers_append() {
+    let temp = tempdir().unwrap();
+    let first = FileSessionStore::with_options(temp.path(), never_flush()).await.unwrap();
+    let second = FileSessionStore::new(temp.path()).await.unwrap();
+    let session = saved_session(&first).await;
+    // `first` now has the log open and expects sequence 2 next.
+    first.append(&durable(&session, 1)).await.unwrap();
+    let theirs = durable(&session, 2);
+    second.append(&theirs).await.unwrap();
+
+    assert_eq!(conflict(first.append(&durable(&session, 2)).await), (3, 2));
+
+    let ours = durable(&session, 3);
+    first.append(&ours).await.unwrap();
+    let stored = second.events(session.id).await.unwrap();
+    assert_eq!(stored[1..], [theirs, ours]);
+    assert!(first.journal(session.id).await.unwrap().is_complete());
+}
+
+#[tokio::test]
+async fn deltas_buffered_against_a_log_another_writer_extended_are_not_written() {
+    let temp = tempdir().unwrap();
+    let first = FileSessionStore::with_options(temp.path(), never_flush()).await.unwrap();
+    let second = FileSessionStore::new(temp.path()).await.unwrap();
+    let session = saved_session(&first).await;
+    first.append(&durable(&session, 1)).await.unwrap();
+    // Accepted into memory as sequences 2 and 3 ...
+    first.append(&delta(&session, 2)).await.unwrap();
+    first.append(&delta(&session, 3)).await.unwrap();
+    // ... while another writer stores a different event 2.
+    let theirs = durable(&session, 2);
+    second.append(&theirs).await.unwrap();
+
+    assert_eq!(conflict(first.append(&durable(&session, 4)).await), (3, 4));
+
+    // The log holds no duplicate sequence and no orphaned delta.
+    let journal = second.journal(session.id).await.unwrap();
+    assert!(journal.is_complete(), "{:?}", journal.recovery);
+    assert_eq!(journal.events.len(), 2);
+    assert_eq!(journal.events[1], theirs);
+    first.flush().await.unwrap();
+    assert_eq!(second.events(session.id).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn a_log_ending_in_an_unparseable_record_refuses_appends() {
     let temp = tempdir().unwrap();
     let store = FileSessionStore::new(temp.path()).await.unwrap();
