@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
-use harness_core::{ToolCall, ToolResult, ToolSpec};
+use harness_core::{ToolCall, ToolKind, ToolResult, ToolSpec};
 use tokio::time;
 
 use crate::{SharedTool, Tool, ToolContext, ToolError, tool::result_from};
@@ -8,6 +8,7 @@ use crate::{SharedTool, Tool, ToolContext, ToolError, tool::result_from};
 #[derive(Default)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, SharedTool>,
+    kinds: BTreeMap<String, ToolKind>,
 }
 
 impl ToolRegistry {
@@ -27,6 +28,64 @@ impl ToolRegistry {
         }
         self.tools.insert(spec.name, tool);
         Ok(self)
+    }
+
+    /// Register every tool in `tools`, failing on the first duplicate name.
+    pub fn register_all(
+        &mut self,
+        tools: impl IntoIterator<Item = SharedTool>,
+    ) -> Result<&mut Self, ToolError> {
+        for tool in tools {
+            self.register_shared(tool)?;
+        }
+        Ok(self)
+    }
+
+    /// Classify registered tools. Names that are not registered are ignored so
+    /// optional tools can be classified unconditionally.
+    pub fn classify(&mut self, kind: ToolKind, names: &[&str]) -> &mut Self {
+        for name in names {
+            if self.tools.contains_key(*name) {
+                self.kinds.insert((*name).to_owned(), kind);
+            }
+        }
+        self
+    }
+
+    /// The side-effect class of `name`; unclassified and unknown tools are
+    /// [`ToolKind::Other`].
+    #[must_use]
+    pub fn kind(&self, name: &str) -> ToolKind {
+        self.kinds.get(name).copied().unwrap_or_default()
+    }
+
+    /// Remove a tool, returning whether it was registered.
+    pub fn remove(&mut self, name: &str) -> bool {
+        self.kinds.remove(name);
+        self.tools.remove(name).is_some()
+    }
+
+    /// Keep only the tools for which `keep` returns true.
+    pub fn retain(&mut self, mut keep: impl FnMut(&str, ToolKind) -> bool) {
+        let kinds = &self.kinds;
+        self.tools.retain(|name, _| keep(name, kinds.get(name).copied().unwrap_or_default()));
+        let tools = &self.tools;
+        self.kinds.retain(|name, _| tools.contains_key(name));
+    }
+
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        self.tools.keys().map(String::as_str).collect()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
     }
 
     #[must_use]
@@ -105,6 +164,31 @@ mod tests {
         let result = registry.execute(ToolCall::new("slow", json!({})), context).await;
         assert!(result.is_error);
         assert!(result.output.contains("timed out"));
+    }
+
+    #[test]
+    fn classification_defaults_to_other_and_follows_removal() {
+        let mut registry = ToolRegistry::new();
+        registry.register(SlowTool).unwrap();
+        assert_eq!(registry.kind("slow"), ToolKind::Other);
+        registry.classify(ToolKind::Read, &["slow", "not_registered"]);
+        assert_eq!(registry.kind("slow"), ToolKind::Read);
+        assert_eq!(registry.kind("not_registered"), ToolKind::Other);
+        assert_eq!(registry.names(), vec!["slow"]);
+        assert!(registry.remove("slow"));
+        assert!(!registry.remove("slow"));
+        assert_eq!(registry.kind("slow"), ToolKind::Other);
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn retain_filters_by_name_and_kind() {
+        let mut registry = ToolRegistry::new();
+        registry.register(SlowTool).unwrap();
+        registry.classify(ToolKind::Execute, &["slow"]);
+        registry.retain(|_, kind| kind.is_read_only());
+        assert_eq!(registry.len(), 0);
+        assert_eq!(registry.kind("slow"), ToolKind::Other);
     }
 
     #[tokio::test]
