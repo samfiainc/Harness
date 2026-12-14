@@ -19,14 +19,15 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream, StopReason,
-    StreamEvent, http,
+    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream,
+    RateLimitTracker, StopReason, StreamEvent, http,
 };
 
 pub struct OpenAiResponsesProvider {
     client: Client,
     api_key: SecretString,
     base_url: String,
+    rate_limits: Option<RateLimitTracker>,
 }
 
 impl OpenAiResponsesProvider {
@@ -36,7 +37,12 @@ impl OpenAiResponsesProvider {
             .user_agent(concat!("harness/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| ProviderError::new(ProviderErrorKind::Network, error.to_string()))?;
-        Ok(Self { client, api_key, base_url: base_url.into().trim_end_matches('/').to_owned() })
+        Ok(Self {
+            client,
+            api_key,
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            rate_limits: None,
+        })
     }
 
     pub fn from_env() -> Result<Self, ProviderError> {
@@ -46,6 +52,13 @@ impl OpenAiResponsesProvider {
         let base_url =
             std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
         Self::new(SecretString::from(api_key), base_url)
+    }
+
+    /// Records the rate-limit headers of every response into `rate_limits`.
+    #[must_use]
+    pub fn with_rate_limits(mut self, rate_limits: RateLimitTracker) -> Self {
+        self.rate_limits = Some(rate_limits);
+        self
     }
 
     fn endpoint(&self) -> String {
@@ -80,6 +93,13 @@ impl ModelProvider for OpenAiResponsesProvider {
                 .send() => response
                     .map_err(|error| ProviderError::new(ProviderErrorKind::Network, error.to_string()))?,
         };
+        http::record_rate_limits(
+            self.rate_limits.as_ref(),
+            http::RateLimitHeaders::OpenAi,
+            self.id(),
+            &request.model,
+            response.headers(),
+        );
         let status = response.status();
         if !status.is_success() {
             let retry_after = http::retry_after(response.headers());

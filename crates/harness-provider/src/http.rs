@@ -5,7 +5,10 @@ use std::time::Duration;
 use chrono::Utc;
 use reqwest::{StatusCode, header::HeaderMap};
 
-use crate::{ProviderError, ProviderErrorKind, rate_limit::parse_retry_after};
+use crate::{
+    ProviderError, ProviderErrorKind, RateLimitSnapshot, RateLimitTracker,
+    rate_limit::parse_retry_after,
+};
 
 /// Most bytes of an error response body that are read into memory.
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -57,6 +60,32 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         .filter(|millis| millis.is_finite() && *millis >= 0.0)
         .map(|millis| Duration::from_secs_f64(millis.min(86_400_000.0) / 1_000.0))
         .or_else(|| parse_retry_after(headers, Utc::now()))
+}
+
+/// Which vendor's rate-limit header names a response uses.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RateLimitHeaders {
+    Anthropic,
+    OpenAi,
+}
+
+/// Records a response's rate-limit headers, when a tracker is attached.
+pub(crate) fn record_rate_limits(
+    tracker: Option<&RateLimitTracker>,
+    format: RateLimitHeaders,
+    provider: &str,
+    model: &str,
+    headers: &HeaderMap,
+) {
+    let Some(tracker) = tracker else { return };
+    let now = Utc::now();
+    let snapshot = match format {
+        RateLimitHeaders::Anthropic => RateLimitSnapshot::from_anthropic_headers(headers, now),
+        RateLimitHeaders::OpenAi => RateLimitSnapshot::from_openai_headers(headers, now),
+    };
+    if let Some(snapshot) = snapshot {
+        tracker.record(provider, model, snapshot, now);
+    }
 }
 
 /// Maps a failed request send to a retryable network error.
@@ -112,6 +141,50 @@ mod tests {
         assert_eq!(retry_after(&invalid), Some(Duration::from_secs(2)));
         assert_eq!(retry_after(&headers(&[("retry-after-ms", "-5")])), None);
         assert_eq!(retry_after(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn records_vendor_rate_limit_headers_into_the_tracker() {
+        let tracker = RateLimitTracker::new();
+        record_rate_limits(
+            Some(&tracker),
+            RateLimitHeaders::Anthropic,
+            "anthropic",
+            "claude",
+            &headers(&[
+                ("anthropic-ratelimit-requests-limit", "50"),
+                ("anthropic-ratelimit-requests-remaining", "0"),
+                ("anthropic-ratelimit-requests-reset", "2999-01-01T00:00:00Z"),
+            ]),
+        );
+        let snapshot = tracker.snapshot("anthropic", "claude").unwrap();
+        assert_eq!(snapshot.requests.unwrap().remaining, Some(0));
+        assert!(tracker.blocked_for("anthropic", "claude", Utc::now()).is_some());
+
+        record_rate_limits(
+            Some(&tracker),
+            RateLimitHeaders::OpenAi,
+            "groq",
+            "llama",
+            &headers(&[("x-ratelimit-remaining-tokens", "1200"), ("retry-after", "30")]),
+        );
+        assert_eq!(
+            tracker.snapshot("groq", "llama").unwrap().tokens.unwrap().remaining,
+            Some(1200)
+        );
+        assert!(tracker.blocked_for("groq", "llama", Utc::now()).is_some());
+
+        // Headers in the other vendor's format, and a missing tracker, record nothing.
+        record_rate_limits(
+            Some(&tracker),
+            RateLimitHeaders::OpenAi,
+            "openai",
+            "gpt",
+            &headers(&[("anthropic-ratelimit-requests-remaining", "0")]),
+        );
+        assert!(tracker.snapshot("openai", "gpt").is_none());
+        record_rate_limits(None, RateLimitHeaders::OpenAi, "openai", "gpt", &HeaderMap::new());
+        assert_eq!(tracker.len(), 2);
     }
 
     #[test]

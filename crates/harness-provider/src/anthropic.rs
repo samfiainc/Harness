@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream, StopReason,
-    StreamEvent, http,
+    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream,
+    RateLimitTracker, StopReason, StreamEvent, http,
     tool_args::{MAX_TOOL_ARGUMENT_BYTES, parse_tool_arguments},
 };
 
@@ -48,6 +48,7 @@ pub struct AnthropicProvider {
     api_key: SecretString,
     base_url: String,
     caching: PromptCaching,
+    rate_limits: Option<RateLimitTracker>,
 }
 
 impl AnthropicProvider {
@@ -62,6 +63,7 @@ impl AnthropicProvider {
             api_key,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             caching: PromptCaching::default(),
+            rate_limits: None,
         })
     }
 
@@ -69,6 +71,13 @@ impl AnthropicProvider {
     #[must_use]
     pub fn with_prompt_caching(mut self, caching: PromptCaching) -> Self {
         self.caching = caching;
+        self
+    }
+
+    /// Records the rate-limit headers of every response into `rate_limits`.
+    #[must_use]
+    pub fn with_rate_limits(mut self, rate_limits: RateLimitTracker) -> Self {
+        self.rate_limits = Some(rate_limits);
         self
     }
 
@@ -114,6 +123,13 @@ impl ModelProvider for AnthropicProvider {
             () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
             response = send => response.map_err(|error| http::transport_error(&error))?,
         };
+        http::record_rate_limits(
+            self.rate_limits.as_ref(),
+            http::RateLimitHeaders::Anthropic,
+            self.id(),
+            &request.model,
+            response.headers(),
+        );
         let status = response.status();
         if !status.is_success() {
             let retry_after = http::retry_after(response.headers());
@@ -1188,14 +1204,16 @@ mod tests {
             let body =
                 r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
             let response = format!(
-                "HTTP/1.1 529 Overloaded\r\ncontent-type: application/json\r\nretry-after: 3\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                "HTTP/1.1 529 Overloaded\r\ncontent-type: application/json\r\nretry-after: 3\r\nanthropic-ratelimit-requests-remaining: 7\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(response.as_bytes()).await.unwrap();
         });
+        let tracker = RateLimitTracker::new();
         let provider =
             AnthropicProvider::new(SecretString::from("secret"), format!("http://{address}"))
-                .unwrap();
+                .unwrap()
+                .with_rate_limits(tracker.clone());
         let error = match provider
             .complete(CompletionRequest::new("test-model", vec![]), CancellationToken::new())
             .await
@@ -1204,6 +1222,9 @@ mod tests {
             Ok(_) => panic!("an overloaded response must not produce a stream"),
         };
         server.await.unwrap();
+        let snapshot = tracker.snapshot("anthropic", "test-model").unwrap();
+        assert_eq!(snapshot.requests.unwrap().remaining, Some(7));
+        assert_eq!(snapshot.retry_after, Some(Duration::from_secs(3)));
         assert_eq!(error.kind, ProviderErrorKind::Server);
         assert_eq!(error.retry_after, Some(Duration::from_secs(3)));
         assert!(error.message.contains("HTTP 529: overloaded_error: Overloaded"), "{error}");

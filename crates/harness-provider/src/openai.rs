@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream, StopReason,
-    StreamEvent, http,
+    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream,
+    RateLimitTracker, StopReason, StreamEvent, http,
     tool_args::{MAX_TOOL_ARGUMENT_BYTES, parse_tool_arguments},
 };
 
@@ -41,6 +41,7 @@ pub struct OpenAiProvider {
     id: String,
     max_tokens_param: MaxTokensParam,
     stream_usage: bool,
+    rate_limits: Option<RateLimitTracker>,
 }
 
 impl OpenAiProvider {
@@ -93,6 +94,7 @@ impl OpenAiProvider {
             id: id.to_owned(),
             max_tokens_param,
             stream_usage: true,
+            rate_limits: None,
         })
     }
 
@@ -128,6 +130,13 @@ impl OpenAiProvider {
         self
     }
 
+    /// Records the rate-limit headers of every response into `rate_limits`.
+    #[must_use]
+    pub fn with_rate_limits(mut self, rate_limits: RateLimitTracker) -> Self {
+        self.rate_limits = Some(rate_limits);
+        self
+    }
+
     fn endpoint(&self) -> String {
         format!("{}/chat/completions", self.base_url)
     }
@@ -159,6 +168,13 @@ impl ModelProvider for OpenAiProvider {
             () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
             response = send => response.map_err(|error| http::transport_error(&error))?,
         };
+        http::record_rate_limits(
+            self.rate_limits.as_ref(),
+            http::RateLimitHeaders::OpenAi,
+            self.id(),
+            &request.model,
+            response.headers(),
+        );
         let status = response.status();
         if !status.is_success() {
             let retry_after = http::retry_after(response.headers());
