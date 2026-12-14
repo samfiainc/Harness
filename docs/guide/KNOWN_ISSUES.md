@@ -25,8 +25,7 @@ Each reproduction below was run against the binary as written. The first two gro
 | Issue | Consequence |
 | --- | --- |
 | [Four hook events never fire](#four-hook-events-are-accepted-but-never-fire) | `SessionStart`, `SubagentStop`, `PreCompact`, `Notification` hooks never run. |
-| [Custom slash commands in the terminal UI](#custom-slash-commands-do-not-work-in-the-terminal-ui) | They work in `harness chat` only. |
-| [No mode switch in the terminal UI](#the-terminal-ui-has-no-way-to-change-the-permission-mode) | Also `/model NAME` and `/compact`. |
+| [`/model NAME` and `/compact` in the terminal UI](#the-terminal-ui-cannot-switch-model-or-compact-on-demand) | They answer "not available". |
 | [Typed input is queued, not steered](#the-terminal-ui-queues-typed-input-until-the-run-ends-it-does-not-steer) | The architecture document describes otherwise. |
 | [`serve` ignores `--resume` and `--continue`](#harness-serve-silently-ignores---resume-and---continue) | |
 | [`run_cancelled` and `checkpoint` events](#run_cancelled-and-checkpoint-events-are-documented-but-never-emitted) | Defined and documented, never emitted. |
@@ -123,19 +122,9 @@ Stop
 
 Cause: `ShellHooks` in `crates/harness/src/extensions.rs` implements only `before_tool`, `after_tool`, `on_prompt`, and `on_stop`, and nothing constructs the other `HookEvent` variants.
 
-## Custom slash commands do not work in the terminal UI
+## `allowed-tools` and `model` keys of skills and commands are not applied
 
-The README lists `.harness/commands/*.md` among the ways to extend Harness and describes the terminal UI as having slash commands. Custom commands are expanded by `harness chat` only. In the terminal UI, typing one gives:
-
-```text
-✗ unknown command /review — type /help to list commands
-```
-
-Reproduce: create `.harness/commands/review.md` containing `Review pull request #$1.`, run `harness tui --provider mock` in a terminal, and type `/review 42`. In `harness chat --provider mock` the same line is expanded and sent.
-
-Cause: `crates/harness/src/tui.rs` does not pass the loaded `CommandCatalog` to the UI; only `chat.rs` calls `expand_input`.
-
-Also not applied anywhere in the binary, although parsed and documented in the crate README: the `allowed-tools` and `model` keys of skills and commands, and the `model` key of agent files.
+The `allowed-tools` and `model` keys of skills and commands, and the `model` key of agent files, are parsed and documented in the crate README but nothing in the binary applies them.
 
 ## `harness verify` cannot detect a consistent rewrite
 
@@ -192,8 +181,6 @@ Workaround: `harness delete SESSION` removes the session from disk.
 
 Reproduce: script a run that calls `bash` with `sleep 3` and then answers, start `harness tui --provider mock --mode auto`, send a prompt, and type a second prompt while `sleep` is running. The transcript shows the first run's final answer, then the second prompt, then a second run.
 
-## The terminal UI has no way to change the permission mode
+## The terminal UI cannot switch model or compact on demand
 
-`harness chat` has `/mode`; the terminal UI has no equivalent command or key, although `PermissionMode::next` is documented as "the next mode in the cycle a UI offers on a mode-switch key". Typing `/mode` and pressing `Enter` completes to `/model `.
-
-The UI also lists `/model [name]` and `/compact [focus]`, which answer `… is not available: this build's runtime does not support it yet`.
+The UI lists `/model [name]` and `/compact [focus]`. A bare `/model` shows the model; `/model NAME` and `/compact` answer `… is not available: this build's runtime does not support it yet`. Quit and restart with `--model` and `--continue` to change model; compaction happens [automatically](sessions.md#long-sessions-pruning-and-compaction).
