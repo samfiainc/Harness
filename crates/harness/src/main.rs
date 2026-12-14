@@ -49,7 +49,10 @@ async fn main() -> ExitCode {
 }
 
 /// Exit status for a run that stopped at a limit instead of finishing.
-const EXIT_INCOMPLETE: u8 = 2;
+///
+/// Not 2: the argument parser exits 2 on usage errors, and a script that
+/// resumes on "stopped at a limit" must not mistake a typo for it.
+const EXIT_INCOMPLETE: u8 = 3;
 /// Exit status for a cancelled run, matching the shell convention for SIGINT.
 const EXIT_CANCELLED: u8 = 130;
 
@@ -97,6 +100,12 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Serve(args) => {
             if cli.json {
                 return Err(anyhow!("--json does not apply to `harness serve`"));
+            }
+            if args.agent.resume.is_some() || args.agent.continue_last {
+                return Err(anyhow!(
+                    "--resume and --continue do not apply to `harness serve`; clients choose \
+                     sessions through the API (`GET /v1/sessions`, `POST /v1/sessions/{{id}}/runs`)"
+                ));
             }
             serve::run(workspace, data_dir, args).await
         }
