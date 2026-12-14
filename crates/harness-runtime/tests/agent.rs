@@ -224,6 +224,46 @@ async fn a_message_queued_while_the_model_answers_extends_the_run() {
 }
 
 #[tokio::test]
+async fn interrupted_sessions_recover_and_dangling_tool_calls_are_closed() {
+    let temp = tempdir().unwrap();
+    let provider =
+        Arc::new(RecordingProvider::new([text_response("Recovered.", Usage::default())]));
+    let store = Arc::new(MemoryStore::new());
+    let agent =
+        Agent::new(provider.clone(), store.clone(), standard_registry(), RuntimeConfig::default());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    // Simulate a crash: an assistant turn with two calls, one result, status Running.
+    let first = ToolCall::new("read_file", json!({"path": "a"}));
+    let second = ToolCall::new("write_file", json!({"path": "b", "content": ""}));
+    session.push(Message::user("do it"));
+    session.push(Message::assistant("").with_tool_calls(vec![first.clone(), second.clone()]));
+    session.push(Message::tool(first.id.clone(), "read_file", "contents"));
+    session.status = SessionStatus::Running;
+    store.save(&session).await.unwrap();
+
+    let error = agent.run(&mut session, "continue", CancellationToken::new()).await.unwrap_err();
+    assert!(matches!(error, RuntimeError::InvalidState(SessionStatus::Running)));
+
+    assert!(agent.recover_interrupted(&mut session).await.unwrap());
+    assert!(!agent.recover_interrupted(&mut session).await.unwrap(), "recovery is idempotent");
+    assert_eq!(session.status, SessionStatus::Idle);
+
+    agent.run(&mut session, "continue", CancellationToken::new()).await.unwrap();
+    let sent = &provider.requests()[0].messages;
+    let repaired = sent
+        .iter()
+        .find(|message| message.tool_call_id.as_ref() == Some(&second.id))
+        .expect("the unanswered call must receive a synthetic result");
+    assert!(repaired.text().contains("interrupted"));
+    assert_eq!(repaired.metadata["synthetic"], true);
+    let results = sent.iter().filter(|message| message.role == Role::Tool).count();
+    assert_eq!(results, 2, "answered calls are not duplicated");
+    let position = |id| sent.iter().position(|m: &Message| m.tool_call_id.as_ref() == Some(id));
+    assert!(position(&second.id) < sent.iter().rposition(|m| m.role == Role::User));
+}
+
+#[tokio::test]
 async fn max_steps_has_a_terminal_report() {
     let temp = tempdir().unwrap();
     let provider = Arc::new(ScriptedProvider::new([vec![

@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 use chrono::Utc;
 use futures::StreamExt;
 use harness_core::{
-    Event, EventKind, FinishReason, Message, MessageId, RunId, RuntimeConfig, Session,
+    Event, EventKind, FinishReason, Message, MessageId, Role, RunId, RuntimeConfig, Session,
     SessionStatus, ToolCall, ToolResult, Usage,
 };
 use harness_provider::{CompletionRequest, ModelProvider, StopReason, StreamEvent};
@@ -158,6 +158,32 @@ impl Agent {
         Ok(session)
     }
 
+    /// Return a session whose last run never reached a terminal event (the
+    /// process crashed or was killed) to a runnable state.
+    ///
+    /// Returns whether anything needed recovering. Only call this when no
+    /// other process can still be running the session.
+    pub async fn recover_interrupted(&self, session: &mut Session) -> Result<bool, RuntimeError> {
+        if !matches!(session.status, SessionStatus::Running | SessionStatus::WaitingForApproval) {
+            return Ok(false);
+        }
+        self.emit(
+            session,
+            None,
+            EventKind::Warning {
+                message: "the previous run was interrupted before it finished; recovered".into(),
+            },
+        )
+        .await?;
+        self.emit(
+            session,
+            None,
+            EventKind::RunFinished { reason: FinishReason::Cancelled, usage: Usage::default() },
+        )
+        .await?;
+        Ok(true)
+    }
+
     /// Run the agent on `prompt` until it finishes, fails, or is cancelled.
     pub async fn run(
         &self,
@@ -200,6 +226,13 @@ impl Agent {
             EventKind::RunStarted { model: self.config.model.clone() },
         )
         .await?;
+        // A run that died between a tool call and its result leaves a
+        // transcript no provider accepts; close the gap before continuing.
+        for (call_id, name) in dangling_tool_calls(&session.messages) {
+            let mut message = Message::tool(call_id, name, INTERRUPTED_TOOL_RESULT);
+            message.metadata = json!({ "is_error": true, "synthetic": true });
+            self.emit(session, Some(run_id), EventKind::Message(message)).await?;
+        }
         self.emit(session, Some(run_id), EventKind::Message(Message::user(prompt))).await?;
 
         // Assembled once so every step of the run shares a cacheable prefix.
@@ -613,6 +646,30 @@ struct Completion {
     message: Message,
     usage: Usage,
     stop_reason: StopReason,
+}
+
+const INTERRUPTED_TOOL_RESULT: &str = "This tool call was interrupted before it produced a result \
+     (the previous run ended unexpectedly). Its effects are unknown: verify the current state \
+     before relying on it or repeating it.";
+
+/// Tool calls in the final assistant turn that have no result message yet.
+fn dangling_tool_calls(messages: &[Message]) -> Vec<(harness_core::ToolCallId, String)> {
+    let Some(position) = messages
+        .iter()
+        .rposition(|message| message.role == Role::Assistant && !message.tool_calls.is_empty())
+    else {
+        return Vec::new();
+    };
+    let answered: Vec<_> = messages[position + 1..]
+        .iter()
+        .filter_map(|message| message.tool_call_id.as_ref())
+        .collect();
+    messages[position]
+        .tool_calls
+        .iter()
+        .filter(|call| !answered.contains(&&call.id))
+        .map(|call| (call.id.clone(), call.name.clone()))
+        .collect()
 }
 
 fn tool_result_message(call: &ToolCall, result: &ToolResult) -> Message {
