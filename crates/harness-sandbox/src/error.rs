@@ -109,9 +109,3 @@ pub enum SandboxError {
         source: std::io::Error,
     },
 }
-
-impl SandboxError {
-    pub(crate) fn io(action: impl Into<String>, source: std::io::Error) -> Self {
-        Self::Io { action: action.into(), source }
-    }
-}

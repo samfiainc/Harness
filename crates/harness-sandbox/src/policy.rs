@@ -1,10 +1,11 @@
 //! The sandbox policy: what a command may read, write and connect to.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::env::EnvPolicy;
+use crate::error::PolicyError;
 use crate::network::NetworkPolicy;
 
 /// Overall strictness of a [`SandboxPolicy`].
@@ -150,6 +151,64 @@ impl SandboxPolicy {
         protected.dedup();
         protected
     }
+}
+
+impl SandboxPolicy {
+    /// Check the policy without touching the filesystem.
+    ///
+    /// Every path must be absolute, valid UTF-8, free of `..` components and control characters;
+    /// `/` may not be writable; a read-only policy may not list writable roots; host rules and
+    /// environment names must be well formed.
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        self.env.validate()?;
+        if !self.is_sandboxed() {
+            return Ok(());
+        }
+        for (field, paths) in self.path_fields() {
+            for path in paths {
+                check_path(field, path)?;
+            }
+        }
+        if self.mode == SandboxMode::ReadOnly && !self.writable_roots.is_empty() {
+            return Err(PolicyError::WritableRootsInReadOnly);
+        }
+        if self.writable_roots.iter().any(|root| is_filesystem_root(root)) {
+            return Err(PolicyError::RootWritable);
+        }
+        self.network.host_rules()?;
+        Ok(())
+    }
+
+    fn path_fields(&self) -> [(&'static str, &[PathBuf]); 4] {
+        [
+            ("writable_roots", self.writable_roots.as_slice()),
+            ("readable_roots", self.readable_roots.as_deref().unwrap_or_default()),
+            ("read_only_paths", self.read_only_paths.as_slice()),
+            ("denied_paths", self.denied_paths.as_slice()),
+        ]
+    }
+}
+
+/// Lexical checks shared by every path in a policy and by command working directories.
+pub(crate) fn check_path(field: &'static str, path: &Path) -> Result<(), PolicyError> {
+    let owned = || path.to_path_buf();
+    let Some(text) = path.to_str() else {
+        return Err(PolicyError::NotUtf8 { field, path: owned() });
+    };
+    if text.chars().any(char::is_control) {
+        return Err(PolicyError::ControlCharacter { field, path: owned() });
+    }
+    if !path.is_absolute() {
+        return Err(PolicyError::NotAbsolute { field, path: owned() });
+    }
+    if path.components().any(|component| component == Component::ParentDir) {
+        return Err(PolicyError::ParentTraversal { field, path: owned() });
+    }
+    Ok(())
+}
+
+fn is_filesystem_root(path: &Path) -> bool {
+    path.components().all(|component| matches!(component, Component::RootDir | Component::CurDir))
 }
 
 /// Builder for [`SandboxPolicy`].
@@ -354,5 +413,105 @@ mod tests {
         assert_eq!(partial.mode, SandboxMode::WorkspaceWrite);
         assert_eq!(partial.network, NetworkPolicy::Allowed);
         assert!(serde_json::from_str::<SandboxPolicy>(r#"{"writeable_roots":[]}"#).is_err());
+    }
+
+    fn workspace(root: &str) -> SandboxPolicy {
+        SandboxPolicy::workspace_write(root)
+    }
+
+    #[test]
+    fn validation_accepts_well_formed_policies() {
+        assert_eq!(SandboxPolicy::read_only().validate(), Ok(()));
+        assert_eq!(workspace("/work/space dir/üñí").validate(), Ok(()));
+        assert_eq!(SandboxPolicy::danger_full_access().validate(), Ok(()));
+    }
+
+    #[test]
+    fn validation_rejects_relative_and_traversing_paths() {
+        assert_eq!(
+            workspace("work").validate(),
+            Err(PolicyError::NotAbsolute { field: "writable_roots", path: "work".into() })
+        );
+        assert_eq!(
+            workspace("/work/../etc").validate(),
+            Err(PolicyError::ParentTraversal {
+                field: "writable_roots",
+                path: "/work/../etc".into()
+            })
+        );
+        let denied = SandboxPolicy { denied_paths: vec!["~/.ssh".into()], ..workspace("/w") };
+        assert!(matches!(
+            denied.validate(),
+            Err(PolicyError::NotAbsolute { field: "denied_paths", .. })
+        ));
+        let readable =
+            SandboxPolicy { readable_roots: Some(vec!["rel".into()]), ..workspace("/w") };
+        assert!(matches!(
+            readable.validate(),
+            Err(PolicyError::NotAbsolute { field: "readable_roots", .. })
+        ));
+        let read_only =
+            SandboxPolicy { read_only_paths: vec!["/w/../x".into()], ..workspace("/w") };
+        assert!(matches!(
+            read_only.validate(),
+            Err(PolicyError::ParentTraversal { field: "read_only_paths", .. })
+        ));
+    }
+
+    #[test]
+    fn validation_rejects_control_characters() {
+        for bad in ["/work/a\nb", "/work/a\0b", "/work/\u{1b}[0m"] {
+            assert!(
+                matches!(workspace(bad).validate(), Err(PolicyError::ControlCharacter { .. })),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validation_rejects_non_utf8_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let policy = workspace("/w");
+        let policy = SandboxPolicy {
+            writable_roots: vec![PathBuf::from(OsStr::from_bytes(b"/w/\xff"))],
+            ..policy
+        };
+        assert!(matches!(policy.validate(), Err(PolicyError::NotUtf8 { .. })));
+    }
+
+    #[test]
+    fn validation_rejects_a_writable_filesystem_root() {
+        for root in ["/", "//", "/."] {
+            assert_eq!(workspace(root).validate(), Err(PolicyError::RootWritable), "{root}");
+        }
+    }
+
+    #[test]
+    fn validation_rejects_writable_roots_in_read_only_mode() {
+        let policy = SandboxPolicy { mode: SandboxMode::ReadOnly, ..workspace("/w") };
+        assert_eq!(policy.validate(), Err(PolicyError::WritableRootsInReadOnly));
+    }
+
+    #[test]
+    fn validation_checks_hosts_and_environment() {
+        let hosts = SandboxPolicy {
+            network: NetworkPolicy::AllowHosts(vec!["bad host".into()]),
+            ..workspace("/w")
+        };
+        assert!(matches!(hosts.validate(), Err(PolicyError::InvalidHost { .. })));
+        let mut env = workspace("/w");
+        env.env.include.push("A=B".into());
+        assert!(matches!(env.validate(), Err(PolicyError::InvalidEnvName(_))));
+    }
+
+    #[test]
+    fn full_access_skips_path_checks_but_not_environment_checks() {
+        let mut policy = SandboxPolicy::danger_full_access();
+        policy.writable_roots.push("relative".into());
+        assert_eq!(policy.validate(), Ok(()));
+        policy.env.exclude.push(String::new());
+        assert!(policy.validate().is_err());
     }
 }
