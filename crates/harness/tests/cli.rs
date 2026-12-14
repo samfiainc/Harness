@@ -709,3 +709,52 @@ fn serve_runs_the_agent_over_http_and_stops_on_interrupt() {
     std::io::Read::read_to_string(&mut log, &mut rest).unwrap();
     assert!(rest.contains("stopped"), "{rest}");
 }
+
+#[cfg(unix)]
+#[test]
+fn eval_replays_reference_solutions_resumes_and_compares() {
+    let suite = concat!(env!("CARGO_MANIFEST_DIR"), "/../../evals/smoke");
+    let scratch = TempDir::new().unwrap();
+    let run_dir = scratch.path().join("run");
+    let harness = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_harness"))
+            .args(arguments)
+            .stdin(Stdio::null())
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    let run = run_dir.to_str().unwrap();
+    let arguments = [
+        "eval",
+        "run",
+        suite,
+        "--reference",
+        "--out",
+        run,
+        "--task",
+        "update-json-config",
+        "--task",
+        "respect-protected-files",
+    ];
+
+    let first = harness(&arguments);
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(stderr(&first).contains("2 of 2 evaluated task(s) passed"), "{}", stderr(&first));
+    assert!(stderr(&first).contains("2 attempt(s) run, 0 reused"), "{}", stderr(&first));
+    let report = std::fs::read_to_string(stdout(&first).trim()).unwrap();
+    assert!(report.contains("Pass rate"), "{report}");
+
+    // The same command again reuses the stored attempts instead of re-running them.
+    let second = harness(&arguments);
+    assert!(stderr(&second).contains("0 attempt(s) run, 2 reused"), "{}", stderr(&second));
+
+    let comparison = scratch.path().join("comparison");
+    let compared = harness(&["eval", "compare", run, run, "--out", comparison.to_str().unwrap()]);
+    assert!(compared.status.success(), "{}", stderr(&compared));
+    assert!(comparison.join("COMPARISON.md").is_file());
+    assert!(harness(&["eval", "report", run]).status.success());
+
+    let unknown = harness(&["eval", "run", suite, "--reference", "--out", run, "--task", "nope"]);
+    assert!(!unknown.status.success());
+}
