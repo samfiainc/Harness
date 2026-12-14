@@ -12,6 +12,7 @@ mod event;
 mod id;
 mod message;
 mod session;
+mod settings;
 mod tool;
 mod usage;
 
@@ -26,5 +27,11 @@ pub use event::{Event, EventKind, FinishReason};
 pub use id::{EventId, MessageId, RunId, SessionId, TaskId, ToolCallId};
 pub use message::{ContentPart, Message, Role};
 pub use session::{Session, SessionStatus};
+pub use settings::{
+    DEFAULT_PROFILE_NAME, ENVIRONMENT_OVERRIDES, EnvironmentOverride, EnvironmentValue,
+    MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_TIMEOUT_SECS, MIN_TOOL_OUTPUT_BYTES, MIN_TOOL_TIMEOUT_SECS,
+    Profile, ProfileError, SETTINGS_VERSION, SettingField, Settings, SettingsError,
+    environment_override,
+};
 pub use tool::{ToolCall, ToolResult, ToolSpec};
 pub use usage::Usage;
