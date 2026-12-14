@@ -832,6 +832,23 @@ impl LspClient {
         self.cancellation.cancelled().await;
     }
 
+    /// Like [`LspClient::closed`], but not borrowing the client.
+    pub fn closed_owned(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.cancellation.clone().cancelled_owned()
+    }
+
+    /// Forget cached diagnostics for a document (for example a deleted file).
+    pub fn clear_diagnostics(&self, uri: &Url) {
+        lock_unpoison(&self.shared.diagnostics).remove(uri);
+    }
+
+    /// Whether any diagnostics, pushed or pulled, are cached for a document.
+    #[must_use]
+    pub fn has_diagnostics(&self, uri: &Url) -> bool {
+        let store = lock_unpoison(&self.shared.diagnostics);
+        store.pushed(uri).is_some() || store.pulled(uri).is_some()
+    }
+
     /// Why the transport stopped, when it stopped unexpectedly.
     #[must_use]
     pub fn terminal_error(&self) -> Option<String> {

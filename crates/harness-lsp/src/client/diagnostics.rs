@@ -33,6 +33,12 @@ impl<V> Lru<V> {
     fn get(&self, uri: &Url) -> Option<&V> {
         self.entries.get(uri)
     }
+
+    fn remove(&mut self, uri: &Url) {
+        if self.entries.remove(uri).is_some() {
+            self.recency.retain(|cached| cached != uri);
+        }
+    }
 }
 
 /// The most recent `publishDiagnostics` for one document.
@@ -83,6 +89,11 @@ impl DiagnosticStore {
 
     pub(super) fn pulled(&self, uri: &Url) -> Option<&Pulled> {
         self.pulled.get(uri)
+    }
+
+    pub(super) fn remove(&mut self, uri: &Url) {
+        self.pushed.remove(uri);
+        self.pulled.remove(uri);
     }
 
     /// Pushed and pulled diagnostics for `uri`, without duplicates.
