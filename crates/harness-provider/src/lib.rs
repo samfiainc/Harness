@@ -29,7 +29,7 @@ pub use ollama::OllamaProvider;
 pub use openai::{MaxTokensParam, OpenAiProvider};
 pub use openai_responses::OpenAiResponsesProvider;
 pub use provider::ModelProvider;
-pub use rate_limit::{RateLimitCache, RateLimitSnapshot, RateLimitWindow};
+pub use rate_limit::{RateLimitCache, RateLimitSnapshot, RateLimitTracker, RateLimitWindow};
 pub use retry::{RetryNotice, RetryPolicy, RetrySafety};
 pub use tool_args::{INVALID_TOOL_ARGUMENTS_KEY, invalid_tool_arguments};
 pub use types::{CompletionRequest, ProviderStream, StopReason, StreamEvent};
