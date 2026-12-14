@@ -28,6 +28,10 @@ pub enum JournalIssue {
     TruncatedFinalLine { line: usize, offset: usize },
     #[error("invalid JSON in journal line {line} at byte offset {offset}: {message}")]
     InvalidJson { line: usize, offset: usize, message: String },
+    #[error(
+        "event sequence conflict in journal line {line} at byte offset {offset}: expected {expected}, got {actual}"
+    )]
+    SequenceMismatch { line: usize, offset: usize, expected: u64, actual: u64 },
 }
 
 impl JournalIssue {
@@ -35,7 +39,9 @@ impl JournalIssue {
     #[must_use]
     pub fn offset(&self) -> usize {
         match *self {
-            Self::TruncatedFinalLine { offset, .. } | Self::InvalidJson { offset, .. } => offset,
+            Self::TruncatedFinalLine { offset, .. }
+            | Self::InvalidJson { offset, .. }
+            | Self::SequenceMismatch { offset, .. } => offset,
         }
     }
 
@@ -43,7 +49,9 @@ impl JournalIssue {
     #[must_use]
     pub fn line(&self) -> usize {
         match *self {
-            Self::TruncatedFinalLine { line, .. } | Self::InvalidJson { line, .. } => line,
+            Self::TruncatedFinalLine { line, .. }
+            | Self::InvalidJson { line, .. }
+            | Self::SequenceMismatch { line, .. } => line,
         }
     }
 }
@@ -53,11 +61,13 @@ impl JournalIssue {
 /// Records must end in a newline, including the last record. This makes an
 /// unterminated tail conservatively recoverable as an interrupted append, even
 /// when its bytes happen to contain valid JSON. Empty lines are not skipped.
+/// Event sequences must be contiguous and start at 1.
 #[must_use = "journal recovery information must be inspected"]
 pub fn read_journal(bytes: &[u8]) -> JournalRead {
     let mut events = Vec::new();
     let mut offset = 0;
     let mut line_number = 1;
+    let mut expected_sequence = 1;
     let mut recovery = None;
 
     while offset < bytes.len() {
@@ -69,7 +79,19 @@ pub fn read_journal(bytes: &[u8]) -> JournalRead {
         let line = &bytes[offset..newline];
 
         match serde_json::from_slice::<Event>(line) {
-            Ok(event) => events.push(event),
+            Ok(event) if event.sequence == expected_sequence => {
+                events.push(event);
+                expected_sequence += 1;
+            }
+            Ok(event) => {
+                recovery = Some(JournalIssue::SequenceMismatch {
+                    line: line_number,
+                    offset,
+                    expected: expected_sequence,
+                    actual: event.sequence,
+                });
+                break;
+            }
             Err(error) => {
                 recovery = Some(JournalIssue::InvalidJson {
                     line: line_number,
@@ -156,6 +178,54 @@ mod tests {
         assert!(journal.events.is_empty());
         assert_eq!(journal.valid_prefix_len, 0);
         assert_eq!(journal.recovery, Some(JournalIssue::TruncatedFinalLine { line: 1, offset: 0 }));
+    }
+
+    #[test]
+    fn recovers_only_the_prefix_before_a_sequence_gap() {
+        let first = event_line(1);
+        let mut bytes = first.clone();
+        bytes.extend(event_line(3));
+        bytes.extend(event_line(4));
+
+        let journal = read_journal(&bytes);
+
+        assert_eq!(journal.events.len(), 1);
+        assert_eq!(journal.valid_prefix_len, first.len());
+        let issue = journal.recovery.unwrap();
+        assert_eq!(
+            issue,
+            JournalIssue::SequenceMismatch { line: 2, offset: first.len(), expected: 2, actual: 3 }
+        );
+        assert_eq!(issue.line(), 2);
+        assert_eq!(issue.offset(), first.len());
+    }
+
+    #[test]
+    fn requires_the_first_event_sequence_to_be_one() {
+        let journal = read_journal(&event_line(2));
+
+        assert!(journal.events.is_empty());
+        assert_eq!(journal.valid_prefix_len, 0);
+        assert_eq!(
+            journal.recovery,
+            Some(JournalIssue::SequenceMismatch { line: 1, offset: 0, expected: 1, actual: 2 })
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_sequences() {
+        let first = event_line(1);
+        let mut bytes = first.clone();
+        bytes.extend(event_line(1));
+
+        let journal = read_journal(&bytes);
+
+        assert_eq!(journal.events.len(), 1);
+        assert_eq!(journal.valid_prefix_len, first.len());
+        assert!(matches!(
+            journal.recovery,
+            Some(JournalIssue::SequenceMismatch { expected: 2, actual: 1, .. })
+        ));
     }
 
     #[test]
