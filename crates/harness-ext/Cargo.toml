@@ -1,0 +1,28 @@
+[package]
+name = "harness-ext"
+description = "Extensibility layer for Harness: hooks, skills, commands, agents, and layered instructions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+harness-tools = { path = "../harness-tools" }
+async-trait.workspace = true
+regex = "1.12"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
+
+[dev-dependencies]
+tempfile = "3.23"
