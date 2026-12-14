@@ -3,6 +3,14 @@
 //! Legacy records without a `schema_version` field are version 0. Version 1 adds
 //! that field without changing the shape of the session or event payload. These
 //! functions must run while the corresponding store is not being written to.
+//!
+//! [`crate::FileSessionStore`] reads records of either version (it ignores the
+//! marker) but does not write the marker itself: everything it writes today,
+//! including snapshots with `parent_id`, compaction-marker metadata and
+//! approval events, is detected as version 0, and a snapshot it rewrites after
+//! a migration is version 0 again. `tests/store_migration.rs` pins the current
+//! on-disk shape with fixtures and checks that it survives these functions
+//! field for field.
 
 use std::{
     fs,

@@ -20,6 +20,8 @@ mod prompt;
 mod recovery;
 mod replay;
 mod scheduler;
+mod session_index;
+mod session_lock;
 mod steering;
 mod store;
 mod subagent;
@@ -37,14 +39,14 @@ pub use export::{
     NoRedaction, SecretRedactor, TRANSCRIPT_SCHEMA_VERSION, TranscriptExport, export_json,
     export_markdown,
 };
-pub use file_store::FileSessionStore;
+pub use file_store::{FileSessionStore, FileStoreOptions};
 pub use fork::{ForkedSession, fork_session};
 pub use hooks::{PromptGate, RunHooks, ToolGate};
 pub use isolation::{
     BaseRevision, IntegrationPlan, IsolationError, OwnedPath, WorktreePlan, WriterSpec,
     create_writer_worktree, plan_git_integration,
 };
-pub use journal::{JournalIssue, JournalRead, read_journal};
+pub use journal::{JournalIssue, JournalRead, read_journal, read_journal_records};
 pub use memory_store::MemoryStore;
 pub use migration::{
     CURRENT_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION, MigrationError, MigrationReport, VersionError,
@@ -72,6 +74,7 @@ pub use scheduler::{
     AttemptId, FailurePolicy, GraphError, SchedulerLimits, SchedulerReport, TaskContext,
     TaskFailure, TaskId, TaskOutcome, TaskScheduler, TaskSpec,
 };
+pub use session_lock::{LockHolder, LockTiming, SessionGuard};
 pub use steering::Steering;
 pub use store::{SessionStore, SessionSummary, StoreError};
 pub use subagent::{SubagentType, TASK_TOOL, TaskTool, ToolAccess, builtin_subagents};
