@@ -10,6 +10,7 @@ mod isolation;
 mod memory_store;
 mod scheduler;
 mod recovery;
+mod replay;
 mod store;
 mod verify;
 
@@ -28,6 +29,9 @@ pub use scheduler::{
 pub use recovery::{
     PendingApproval, RECOVERY_MARKER_VERSION, RecoveryAction, RecoveryError, RecoveryMarker,
     RecoveryMarkerStore, RecoveryPlan,
+pub use replay::{
+    InterruptionKind, RecoveredStream, Recovery, Replay, ReplayError, ReplayWarning, replay,
+    replay_json,
 };
 pub use store::{SessionStore, SessionSummary, StoreError};
 pub use verify::{
