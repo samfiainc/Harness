@@ -28,6 +28,7 @@ mod repo_map_ruby;
 mod run_command;
 mod search;
 mod shell;
+mod todo;
 mod tool;
 mod tree;
 mod workspace;
@@ -64,6 +65,10 @@ pub use repo_map_ruby::{RubySymbol, extract_ruby_symbols};
 pub use run_command::RunCommand;
 pub use search::SearchContent;
 pub use shell::{Bash, EnvPolicy, ShellConfig, is_sensitive_env_name};
+pub use todo::{
+    MAX_TODO_CONTENT_BYTES, MAX_TODO_ID_BYTES, MAX_TODO_ITEMS, TodoCounts, TodoError, TodoItem,
+    TodoList, TodoPriority, TodoRead, TodoStatus, TodoWrite, render_todos, todo_counts,
+};
 pub use tool::{SharedTool, Tool, ToolContext, ToolOutput};
 pub use tree::DirectoryTree;
 pub use workspace::Workspace;
