@@ -134,6 +134,9 @@ pub(crate) struct ServerSlot {
     /// `None` for a definition that failed validation and can never be started.
     config: Option<McpServerConfig>,
     state: Mutex<SlotState>,
+    /// Held while a supervisor is being stopped or started, so concurrent restarts, approvals
+    /// and shutdowns of one server cannot leave two supervisors running.
+    lifecycle: tokio::sync::Mutex<()>,
 }
 
 impl ServerSlot {
@@ -155,6 +158,7 @@ impl ServerSlot {
                 supervisor: None,
                 last_stderr: None,
             }),
+            lifecycle: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -439,14 +443,17 @@ impl McpManager {
         slot: &Arc<ServerSlot>,
         config: McpServerConfig,
     ) -> Result<(), McpError> {
-        halt(slot).await;
         let common = &self.inner.common;
-        common.update(slot, |state| {
-            state.state = McpServerState::Starting;
-            state.restarts = 0;
-        });
         let mut changes = common.changes.subscribe();
-        launch(slot, config, common);
+        {
+            let _lifecycle = slot.lifecycle.lock().await;
+            halt(slot).await;
+            common.update(slot, |state| {
+                state.state = McpServerState::Starting;
+                state.restarts = 0;
+            });
+            launch(slot, config, common);
+        }
         loop {
             changes.borrow_and_update();
             match lock(&slot.state).state.clone() {
@@ -479,6 +486,7 @@ impl McpManager {
                 let slot = slot.clone();
                 let common = self.inner.common.clone();
                 tokio::spawn(async move {
+                    let _lifecycle = slot.lifecycle.lock().await;
                     if halt(&slot).await {
                         common.update(&slot, |state| {
                             state.state = McpServerState::Failed {

@@ -293,6 +293,44 @@ async fn restart_recovers_a_failed_server_and_rejects_unstartable_ones() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_restarts_leave_exactly_one_connection() {
+    let server = MockHttpServer::start("busy").await;
+    let manager = std::sync::Arc::new(McpManager::start(
+        user_servers(json!({ "busy": { "url": server.url() } })),
+        McpManagerOptions::default(),
+    ));
+    settled(&manager).await;
+    let restarts: Vec<_> = (0..8)
+        .map(|_| {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.restart("busy").await })
+        })
+        .collect();
+    for restart in restarts {
+        // A restart may observe the server being stopped by a later one; it must not hang.
+        let _ = time::timeout(WAIT, restart).await.expect("restart hung").unwrap();
+    }
+    settled(&manager).await;
+    eventually("the server is ready", || state(&manager, "busy") == McpServerState::Ready).await;
+    // Every session but the current one was terminated, so no orphaned supervisor is left
+    // holding a connection open.
+    eventually("superseded sessions are terminated", || {
+        server.state.sessions.lock().unwrap().len() == 1
+    })
+    .await;
+    eventually("only one event stream remains", || {
+        server.state.open_streams.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let sandbox = sandbox();
+    let echo = find(&manager.tools(), "mcp__busy__echo");
+    assert_eq!(
+        echo.execute(json!({ "text": "x" }), &sandbox.context).await.unwrap().output,
+        "busy:echo:x"
+    );
+}
+
 #[tokio::test]
 async fn tool_list_changes_are_picked_up() {
     let server = MockHttpServer::start("live").await;
