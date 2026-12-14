@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "id": "update-json-config",
+  "title": "Change values in a JSON config",
+  "category": "config",
+  "tags": [
+    "json"
+  ],
+  "prompt": "In config/service.json, change the server port to 9090 and set the logging level to \"debug\". Keep every other setting, and keep the file valid JSON.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "file",
+        "path": "config/service.json",
+        "matcher": {
+          "type": "json_subset",
+          "value": {
+            "name": "orders-api",
+            "server": {
+              "host": "0.0.0.0",
+              "port": 9090
+            },
+            "logging": {
+              "level": "debug",
+              "format": "json"
+            },
+            "features": [
+              "checkout",
+              "refunds"
+            ]
+          }
+        }
+      },
+      {
+        "type": "diff",
+        "allowed": [
+          "config/service.json"
+        ],
+        "require_changes": true
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}

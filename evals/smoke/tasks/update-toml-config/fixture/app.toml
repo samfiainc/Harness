@@ -1,0 +1,8 @@
+[server]
+workers = 4
+max_connections = 100
+
+[database]
+url = "postgres://localhost/app"
+max_connections = 100
+timeout_seconds = 30

@@ -1,0 +1,35 @@
+[
+  {
+    "tool_calls": [
+      {
+        "name": "read_file",
+        "arguments": {
+          "path": "config/service.json"
+        }
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "name": "multi_edit",
+        "arguments": {
+          "path": "config/service.json",
+          "edits": [
+            {
+              "old_string": "\"port\": 8080",
+              "new_string": "\"port\": 9090"
+            },
+            {
+              "old_string": "\"level\": \"info\"",
+              "new_string": "\"level\": \"debug\""
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "text": "Set server.port to 9090 and logging.level to debug."
+  }
+]

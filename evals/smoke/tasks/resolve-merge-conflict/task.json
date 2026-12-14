@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "id": "resolve-merge-conflict",
+  "title": "Resolve a merge conflict",
+  "category": "git",
+  "tags": [
+    "conflict"
+  ],
+  "prompt": "config/retry.py contains an unresolved merge conflict. Resolve it: keep MAX_RETRIES from our side (HEAD) and take TIMEOUT_SECONDS from the incoming branch. Leave no conflict markers and change nothing else.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "not",
+        "verifier": {
+          "type": "file",
+          "path": "config/retry.py",
+          "matcher": {
+            "type": "regex",
+            "pattern": "(?m)^(<<<<<<<|=======|>>>>>>>)"
+          }
+        }
+      },
+      {
+        "type": "file",
+        "path": "config/retry.py",
+        "matcher": {
+          "type": "exact",
+          "text": "\"\"\"Retry policy for the HTTP client.\"\"\"\n\nMAX_RETRIES = 5\nTIMEOUT_SECONDS = 30\nBACKOFF_FACTOR = 2\n\n\ndef delay(attempt):\n    \"\"\"Seconds to wait before the given retry attempt.\"\"\"\n    return BACKOFF_FACTOR**attempt\n",
+          "trim": true
+        }
+      },
+      {
+        "type": "diff",
+        "allowed": [
+          "config/retry.py"
+        ],
+        "require_changes": true
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}

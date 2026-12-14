@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "id": "update-toml-config",
+  "title": "Change one of two same-named TOML settings",
+  "category": "config",
+  "tags": [
+    "toml"
+  ],
+  "prompt": "In app.toml, raise the database pool's max_connections to 250. The server section has a setting with the same name; leave that one at 100.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "file",
+        "path": "app.toml",
+        "matcher": {
+          "type": "regex",
+          "pattern": "(?s)\\[database\\][^\\[]*\\bmax_connections = 250\\b"
+        }
+      },
+      {
+        "type": "file",
+        "path": "app.toml",
+        "matcher": {
+          "type": "regex",
+          "pattern": "(?s)\\[server\\][^\\[]*\\bmax_connections = 100\\b"
+        }
+      },
+      {
+        "type": "not",
+        "verifier": {
+          "type": "file",
+          "path": "app.toml",
+          "matcher": {
+            "type": "regex",
+            "pattern": "(?s)\\[database\\][^\\[]*\\bmax_connections = 100\\b"
+          }
+        }
+      },
+      {
+        "type": "file",
+        "path": "app.toml",
+        "matcher": {
+          "type": "regex",
+          "pattern": "(?m)^workers = 4$[\\s\\S]*^url = \"postgres://localhost/app\"$[\\s\\S]*^timeout_seconds = 30$"
+        }
+      },
+      {
+        "type": "diff",
+        "allowed": [
+          "app.toml"
+        ],
+        "require_changes": true
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}
