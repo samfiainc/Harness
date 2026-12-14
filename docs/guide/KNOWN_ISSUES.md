@@ -329,3 +329,9 @@ Workaround: with `--json`, a limit leaves a report on standard output and a usag
 ## `run_cancelled` and `checkpoint` events are documented but never emitted
 
 `crates/harness-server/README.md` lists `run_cancelled` and `checkpoint` among the event kinds, and both exist in `EventKind`. No code path in the runtime, the binary, or the server emits either. A cancelled run ends with `run_finished` and `"reason":"cancelled"`.
+
+## `DELETE /v1/sessions/{id}` does not delete
+
+The route table in `crates/harness-server/README.md` describes `DELETE /v1/sessions/{session_id}` as "Delete a session". With the wiring `harness serve` uses, the session is only hidden for the lifetime of that server process. Its files stay under the data directory, `harness sessions` keeps listing it, and a restarted server serves it again. (The crate README does say this under "Integration seams"; the route description and the `204` do not.)
+
+Reproduce: start `harness serve --provider mock`, create a session with `POST /v1/sessions`, `DELETE` it (`204`), then run `harness sessions` with the same data directory.
