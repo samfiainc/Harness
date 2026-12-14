@@ -11,6 +11,7 @@ mod env;
 mod error;
 mod network;
 mod policy;
+mod seatbelt;
 mod seatbelt_profile;
 
 pub use backend::{Availability, NoSandbox, SandboxBackend};
@@ -19,6 +20,7 @@ pub use env::{CORE_ENV_VARS, EnvInherit, EnvPolicy, SECRET_ENV_PATTERNS};
 pub use error::{PolicyError, SandboxError};
 pub use network::{HostRule, NetworkPolicy};
 pub use policy::{SandboxMode, SandboxPolicy, SandboxPolicyBuilder, TmpDirPolicy};
+pub use seatbelt::{SANDBOX_EXEC, Seatbelt};
 pub use seatbelt_profile::{
     MACOS_SYSTEM_READ_ROOTS, build_profile as seatbelt_profile, sbpl_string,
 };
