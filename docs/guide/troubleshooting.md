@@ -86,7 +86,7 @@ Commands classified as destructive ask in every mode. Add an explicit allow rule
 
 ### A deny rule is not stopping something
 
-A deny rule is a pattern that must match the whole command line or path: `bash(touch*)` does not stop `ls && touch x`, and `write_file(*.env)` does not stop `PROD.ENV`. `apply_patch` and the destination of `move_file` cannot be matched by path at all. See [limits of deny rules](permissions.md#limits-of-deny-rules) for what to use instead.
+A deny rule is a pattern that must match the whole command line or path: `bash(touch*)` does not stop `ls && touch x`, and `write_file(*.env)` does not stop `PROD.ENV`. See [limits of deny rules](permissions.md#limits-of-deny-rules) for what to use instead.
 
 ### `unknown tool: …`
 

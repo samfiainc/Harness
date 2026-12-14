@@ -264,6 +264,29 @@ fn unwrap_envelope<'a>(lines: &[&'a str]) -> Vec<&'a str> {
     lines.to_vec()
 }
 
+/// Every workspace path a patch touches, in patch order: the target of each
+/// `*** Add File:`, `*** Update File:`, and `*** Delete File:` operation, and
+/// each `*** Move to:` destination right after its source.
+///
+/// Paths are returned exactly as written in the patch (trimmed). `None` when
+/// the text does not parse as a patch: such a patch is rejected by the tool,
+/// and callers such as permission checks must not treat it as touching
+/// nothing.
+#[must_use]
+pub fn patch_paths(patch: &str) -> Option<Vec<String>> {
+    let operations = parse_patch(patch).ok()?;
+    let mut paths = Vec::with_capacity(operations.len());
+    for operation in operations {
+        let destination = match operation.kind {
+            OperationKind::Update { move_to, .. } => move_to,
+            OperationKind::Add { .. } | OperationKind::Delete => None,
+        };
+        paths.push(operation.path);
+        paths.extend(destination);
+    }
+    Some(paths)
+}
+
 fn parse_patch(patch: &str) -> Result<Vec<Operation>, ToolError> {
     let all_lines: Vec<&str> = patch.lines().collect();
     let lines = unwrap_envelope(&all_lines);
@@ -1069,6 +1092,40 @@ mod tests {
 
     use super::*;
     use crate::Workspace;
+
+    #[test]
+    fn patch_paths_lists_every_touched_path_including_move_destinations() {
+        let patch = "*** Begin Patch\n\
+*** Add File: new.txt\n\
++hello\n\
+*** Update File: src/lib.rs\n\
+*** Move to: src/renamed.rs\n\
+@@\n\
+-old\n\
++new\n\
+*** Delete File:  old.txt \n\
+*** End Patch";
+        assert_eq!(
+            patch_paths(patch),
+            Some(vec![
+                "new.txt".to_owned(),
+                "src/lib.rs".to_owned(),
+                "src/renamed.rs".to_owned(),
+                "old.txt".to_owned(),
+            ])
+        );
+        let fenced = format!("```\n{patch}\n```");
+        assert_eq!(patch_paths(&fenced).map(|paths| paths.len()), Some(4));
+    }
+
+    #[test]
+    fn patch_paths_rejects_text_that_is_not_a_patch() {
+        assert_eq!(patch_paths(""), None);
+        assert_eq!(patch_paths("*** Add File: a.txt\n+x"), None);
+        assert_eq!(patch_paths("*** Begin Patch\n*** Add File: a.txt\n+x"), None);
+        assert_eq!(patch_paths("*** Begin Patch\n*** End Patch"), None);
+        assert_eq!(patch_paths("*** Begin Patch\n*** Frobnicate: a.txt\n*** End Patch"), None);
+    }
 
     fn context(temp: &tempfile::TempDir) -> ToolContext {
         ToolContext::new(Workspace::new(temp.path()).unwrap())

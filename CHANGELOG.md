@@ -28,6 +28,7 @@ All notable changes to Harness are recorded here. The project has not made a tag
 
 ### Fixed
 - Runs emit the documented `checkpoint` event, naming their rollback point; `run_cancelled` is documented as reserved.
+- Path permission rules see every file an `apply_patch` patch adds, updates, deletes, or moves to, and both ends of a `move_file`: deny and ask rules apply if any path matches, allow rules only if all do, and a patch that cannot be parsed is never allowed by a path rule. Deny and ask path rules for any edit tool (such as `--deny 'write_file(*.env)'`) also cover patches and moves, and the terminal approval prompt lists a patch's files.
 - `DELETE /v1/sessions/{id}` removes the session from storage instead of hiding it until the server restarts.
 - Streaming no longer rewrites the session snapshot and fsyncs the event log on every token.
 - A cancelled or interrupted run always leaves a transcript that providers accept on resume: every tool call has a result.

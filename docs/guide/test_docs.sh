@@ -421,15 +421,31 @@ write_call "UPPER.ENV" --mode auto --deny 'write_file(*.env)'
 check "path rules are case-sensitive (known issue)" "└ done in"
 mkdir -p "$W/secrets"
 echo s > "$W/secrets/n.txt"
+echo f > "$W/free.txt"
 call '{"name":"move_file","arguments":{"source":"secrets/n.txt","destination":"moved.txt"}}' --mode auto --deny 'move_file(secrets/*)'
 check "move_file: the source as written is denied" 'denied by rule `move_file(secrets/*)`'
 call '{"name":"move_file","arguments":{"source":"./secrets/n.txt","destination":"moved.txt"}}' --mode auto --deny 'move_file(secrets/*)'
-check_file "move_file: the source is not normalised (known issue)" "$W/moved.txt"
-call '{"name":"move_file","arguments":{"source":"moved.txt","destination":"secrets/back.txt"}}' --mode auto --deny 'move_file(secrets/*)' --deny 'write_file(secrets/*)'
-check_file "move_file: the destination is not matched (known issue)" "$W/secrets/back.txt"
+check "move_file: the source is normalised" 'denied by rule `move_file(secrets/*)`'
+check_no_file "move_file: nothing moved out" "$W/moved.txt"
+call '{"name":"move_file","arguments":{"source":"free.txt","destination":"secrets/back.txt"}}' --mode auto --deny 'write_file(secrets/*)'
+check "move_file: the destination is matched, by any edit tool's path rule" 'denied by rule `write_file(secrets/*)`'
+check_no_file "move_file: nothing moved in" "$W/secrets/back.txt"
 call '{"name":"apply_patch","arguments":{"patch":"*** Begin Patch\n*** Add File: patched.env\n+S=1\n*** End Patch"}}' \
-    --mode auto --deny 'write_file(*.env)' --deny 'apply_patch(*.env)'
-check_file "apply_patch has no subject to match (known issue)" "$W/patched.env"
+    --mode auto --deny 'write_file(*.env)'
+check "apply_patch: a write_file path rule covers the files in a patch" 'denied by rule `write_file(*.env)`'
+check_no_file "apply_patch: the denied file is not written" "$W/patched.env"
+call '{"name":"apply_patch","arguments":{"patch":"*** Begin Patch\n*** Add File: patch-notes.txt\n+x\n*** Delete File: secrets/n.txt\n*** End Patch"}}' \
+    --mode auto --deny 'apply_patch(secrets/*)'
+check "apply_patch: one denied file refuses the whole patch" 'denied by rule `apply_patch(secrets/*)`'
+check_no_file "apply_patch: nothing in a refused patch is applied" "$W/patch-notes.txt"
+call '{"name":"apply_patch","arguments":{"patch":"*** Begin Patch\n*** Update File: free.txt\n*** Move to: secrets/z.txt\n*** End Patch"}}' \
+    --mode auto --deny 'apply_patch(secrets/*)'
+check "apply_patch: a move destination is matched" 'denied by rule `apply_patch(secrets/*)`'
+mkdir -p "$W/src"
+call '{"name":"apply_patch","arguments":{"patch":"*** Begin Patch\n*** Add File: src/p.txt\n+x\n*** End Patch"}}' --allow 'apply_patch(src/*)'
+check "apply_patch: an allow rule covering every file" "└ done in"
+call '{"name":"apply_patch","arguments":{"patch":"*** Begin Patch\n*** Add File: src/q.txt\n+x\n*** Add File: q.txt\n+x\n*** End Patch"}}' --allow 'apply_patch(src/*)'
+check "apply_patch: an allow rule must cover every file" "Permission denied: edit tool $REFUSED_ASK"
 write_call "src.txt" --allow 'write_file(src*)'
 check "path allow in ask mode" "└ done in"
 write_call "other.txt" --allow 'write_file(src*)'
