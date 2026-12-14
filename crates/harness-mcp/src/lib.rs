@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod adapter;
 mod client;
 mod config;
 mod config_file;
@@ -17,6 +18,7 @@ mod tool;
 mod transport;
 mod trust;
 
+pub use adapter::McpToolAdapter;
 pub use client::{McpClient, RequestOptions};
 pub use config::{McpConfig, PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 pub use config_file::{
