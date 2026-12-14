@@ -9,6 +9,7 @@ mod list_files;
 mod read_file;
 mod registry;
 mod repo_map;
+pub mod repo_map_go;
 mod run_command;
 mod search;
 mod tool;
