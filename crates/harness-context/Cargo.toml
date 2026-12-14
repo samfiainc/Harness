@@ -11,3 +11,7 @@ repository.workspace = true
 [dependencies]
 harness-core = { path = "../harness-core" }
 serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+fastrand.workspace = true

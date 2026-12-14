@@ -842,8 +842,10 @@ dependencies = [
 name = "harness-context"
 version = "0.1.0"
 dependencies = [
+ "fastrand",
  "harness-core",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
