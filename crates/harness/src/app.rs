@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use harness_core::{RuntimeConfig, Session};
+use harness_provider::ProviderRegistry;
 use harness_runtime::{
     Agent, FileSessionStore, PermissionMode, Permissions, RuleAction, RunOptions, RunReport,
     RuntimeError, SessionStore, Steering, builtin_subagents,
@@ -68,11 +69,10 @@ impl App {
                 .await
                 .with_context(|| format!("open session store at {}", data_dir.display()))?,
         );
+        let registry = ProviderRegistry::from_process_env();
         let selection =
-            provider::select(args.provider.as_deref(), args.model.as_deref(), &|name| {
-                std::env::var(name).ok()
-            })?;
-        let model_provider = provider::build(&selection)?;
+            provider::select(args.provider.as_deref(), args.model.as_deref(), &registry)?;
+        let model_provider = selection.provider.clone();
 
         let mut config =
             RuntimeConfig { model: selection.model.clone(), ..RuntimeConfig::default() };
