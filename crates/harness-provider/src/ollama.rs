@@ -49,6 +49,76 @@ impl OllamaProvider {
     fn endpoint(&self) -> String {
         format!("{}/api/chat", self.base_url)
     }
+
+    /// Sends one request; a non-success status is returned with its body.
+    async fn post(
+        &self,
+        body: &Value,
+        cancellation: &CancellationToken,
+    ) -> Result<Result<reqwest::Response, HttpFailure>, ProviderError> {
+        let response = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
+            response = self.client
+                .post(self.endpoint())
+                .header(header::ACCEPT, "application/x-ndjson")
+                .json(body)
+                .send() => {
+                    response.map_err(|error| ProviderError::new(ProviderErrorKind::Network, error.to_string()))?
+                }
+        };
+        let status = response.status();
+        if status.is_success() {
+            return Ok(Ok(response));
+        }
+        let retry_after = http::retry_after(response.headers());
+        let body = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
+            body = http::read_error_body(response) => body,
+        };
+        Ok(Err(HttpFailure { status, retry_after, body }))
+    }
+}
+
+/// A non-success HTTP response, before it is turned into an error.
+struct HttpFailure {
+    status: StatusCode,
+    retry_after: Option<Duration>,
+    body: String,
+}
+
+impl HttpFailure {
+    fn into_error(self) -> ProviderError {
+        api_error(self.status, &self.body, self.retry_after)
+    }
+}
+
+/// Whether an error body says the model has no thinking mode.
+///
+/// Ollama answers such a request with HTTP 400 and a message of the form
+/// `"<model>" does not support thinking`. The wording is taken from Ollama's
+/// server, not from its documentation, so the match is deliberately loose.
+fn rejects_thinking(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    body.contains("does not support thinking") || body.contains("doesn't support thinking")
+}
+
+/// The `think` value for a request.
+///
+/// `think` takes a boolean or one of the level names a model defines, and a
+/// name the model does not define falls back to the model's default, so the
+/// common names are safe to send to any thinking model.
+/// <https://docs.ollama.com/capabilities/thinking>
+fn think_value(request: &CompletionRequest) -> Option<Value> {
+    let reasoning = request.reasoning?;
+    if reasoning.budget_tokens.is_some() {
+        tracing::debug!(
+            model = %request.model,
+            "Ollama models are steered by a thinking level; the thinking budget is ignored"
+        );
+    }
+    Some(json!(crate::TopEffort::High.wire_name(reasoning.effort)))
 }
 
 #[async_trait]
@@ -65,28 +135,24 @@ impl ModelProvider for OllamaProvider {
         if cancellation.is_cancelled() {
             return Err(ProviderError::cancelled());
         }
-        let body = request_body(&request)?;
-        let response = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
-            response = self.client
-                .post(self.endpoint())
-                .header(header::ACCEPT, "application/x-ndjson")
-                .json(&body)
-                .send() => {
-                    response.map_err(|error| ProviderError::new(ProviderErrorKind::Network, error.to_string()))?
+        let mut body = request_body(&request)?;
+        let response = match self.post(&body, &cancellation).await? {
+            Ok(response) => response,
+            // A model without a thinking mode rejects the `think` field.
+            // Reasoning is a preference, so the request goes out again
+            // without it instead of failing the turn.
+            Err(failure) if body.get("think").is_some() && rejects_thinking(&failure.body) => {
+                tracing::debug!(
+                    model = %request.model,
+                    "model does not support thinking; the reasoning option is ignored"
+                );
+                if let Some(object) = body.as_object_mut() {
+                    object.remove("think");
                 }
+                self.post(&body, &cancellation).await?.map_err(HttpFailure::into_error)?
+            }
+            Err(failure) => return Err(failure.into_error()),
         };
-        let status = response.status();
-        if !status.is_success() {
-            let retry_after = http::retry_after(response.headers());
-            let message = tokio::select! {
-                biased;
-                () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
-                message = http::read_error_body(response) => message,
-            };
-            return Err(api_error(status, &message, retry_after));
-        }
         Ok(Box::pin(ollama_stream(response, cancellation)))
     }
 }
@@ -107,6 +173,9 @@ fn request_body(request: &CompletionRequest) -> Result<Value, ProviderError> {
     });
     if let Some(temperature) = request.temperature {
         body["options"]["temperature"] = json!(temperature);
+    }
+    if let Some(think) = think_value(request) {
+        body["think"] = think;
     }
     if !request.tools.is_empty() {
         body["tools"] = request.tools.iter().map(tool_json).collect();
@@ -410,6 +479,145 @@ fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> P
     );
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+    use crate::{ReasoningConfig, ReasoningEffort};
+
+    fn request(effort: Option<ReasoningEffort>) -> CompletionRequest {
+        let mut request = CompletionRequest::new("qwen3", vec![Message::user("hi")]);
+        request.reasoning = effort.map(Into::into);
+        request.max_output_tokens = 64;
+        request
+    }
+
+    #[test]
+    fn think_carries_the_level_and_is_absent_without_the_option() {
+        assert_eq!(
+            request_body(&request(Some(ReasoningEffort::Medium))).unwrap(),
+            json!({
+                "model": "qwen3",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true,
+                "options": {"num_predict": 64},
+                "think": "medium",
+            })
+        );
+        for (effort, level) in [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Max, "high"),
+        ] {
+            assert_eq!(request_body(&request(Some(effort))).unwrap()["think"], level);
+        }
+        assert!(request_body(&request(None)).unwrap().get("think").is_none());
+
+        let mut budget = request(None);
+        budget.reasoning = Some(ReasoningConfig::new(ReasoningEffort::Low).with_budget_tokens(9));
+        assert_eq!(request_body(&budget).unwrap()["think"], "low");
+    }
+
+    #[test]
+    fn recognises_the_no_thinking_error_and_nothing_else() {
+        assert!(rejects_thinking(r#"{"error":"\"llama3.2\" does not support thinking"}"#));
+        assert!(rejects_thinking("model DOES NOT SUPPORT THINKING"));
+        assert!(!rejects_thinking(r#"{"error":"model 'x' not found"}"#));
+        assert!(!rejects_thinking(""));
+    }
+
+    /// Serves `responses` to consecutive connections and returns each request.
+    async fn serve(responses: Vec<String>) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut received = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    received.extend_from_slice(&buffer[..read]);
+                    if read == 0 || String::from_utf8_lossy(&received).contains("\"num_predict\"") {
+                        break;
+                    }
+                }
+                socket.write_all(response.as_bytes()).await.unwrap();
+                requests.push(String::from_utf8_lossy(&received).into_owned());
+            }
+            requests
+        });
+        (format!("http://{address}"), server)
+    }
+
+    fn http(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn a_model_without_thinking_is_retried_without_the_field() {
+        let done = r#"{"message":{"content":"ok"},"done":true,"done_reason":"stop"}"#;
+        let (base_url, server) = serve(vec![
+            http("400 Bad Request", r#"{"error":"\"qwen3\" does not support thinking"}"#),
+            http("200 OK", &format!("{done}\n")),
+        ])
+        .await;
+        let provider = OllamaProvider::new(base_url).unwrap();
+        let events = provider
+            .complete(request(Some(ReasoningEffort::High)), CancellationToken::new())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![StreamEvent::TextDelta("ok".into()), StreamEvent::Done(StopReason::EndTurn)]
+        );
+        let requests = server.await.unwrap();
+        assert!(requests[0].contains("\"think\":\"high\""), "{}", requests[0]);
+        assert!(!requests[1].contains("\"think\""), "{}", requests[1]);
+    }
+
+    #[tokio::test]
+    async fn other_errors_are_not_retried() {
+        let (base_url, server) =
+            serve(vec![http("404 Not Found", r#"{"error":"model 'qwen3' not found"}"#)]).await;
+        let provider = OllamaProvider::new(base_url).unwrap();
+        let error = provider
+            .complete(request(Some(ReasoningEffort::High)), CancellationToken::new())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(error.message.contains("not found"), "{error}");
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_thinking_error_without_the_field_is_reported_as_is() {
+        let (base_url, server) = serve(vec![http(
+            "400 Bad Request",
+            r#"{"error":"\"qwen3\" does not support thinking"}"#,
+        )])
+        .await;
+        let provider = OllamaProvider::new(base_url).unwrap();
+        let error = provider.complete(request(None), CancellationToken::new()).await.err().unwrap();
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
 }
 
 #[cfg(test)]
