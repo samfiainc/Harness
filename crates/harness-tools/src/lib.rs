@@ -22,6 +22,7 @@ mod instructions;
 mod list_files;
 mod multi_edit;
 mod process_policy;
+mod program;
 mod read_file;
 mod read_files;
 mod redact;
@@ -72,6 +73,7 @@ pub use process_policy::{
     CommandClassification, CommandRisk, DangerousOption, ProcessPolicy, ProcessPolicyError,
     classify_argv, classify_command, find_dangerous_option, validate_working_directory,
 };
+pub use program::resolve_program;
 pub use read_file::ReadFile;
 pub use read_files::ReadFiles;
 pub use redact::{REDACTED, SecretRedactor, StreamingSecretRedactor};
