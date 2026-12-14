@@ -16,6 +16,7 @@ mod fuzzy;
 mod git;
 mod instructions;
 mod list_files;
+mod multi_edit;
 mod process_policy;
 mod read_file;
 mod read_files;
@@ -52,6 +53,7 @@ pub use instructions::{
     MAX_INSTRUCTION_TOTAL_BYTES, RepositoryInstructions, discover_instructions,
 };
 pub use list_files::ListFiles;
+pub use multi_edit::MultiEdit;
 pub use process_policy::{
     DangerousOption, ProcessPolicy, ProcessPolicyError, find_dangerous_option,
     validate_working_directory,
@@ -80,6 +82,7 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(ReadFiles).expect("read_files registration");
     registry.register(WriteFile).expect("write_file registration");
     registry.register(EditFile).expect("edit_file registration");
+    registry.register(MultiEdit).expect("multi_edit registration");
     registry.register(DeleteFile).expect("delete_file registration");
     registry.register(MoveFile).expect("move_file registration");
     registry.register(RunCommand).expect("run_command registration");
