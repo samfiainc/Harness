@@ -29,6 +29,11 @@ const PREVIEW_DIFF_LINES: usize = 14;
 const MAX_EXPANDED_LINES: usize = 400;
 /// Report lines shown on a collapsed sub-agent card.
 const PREVIEW_REPORT_LINES: usize = 8;
+/// Rows one logical line of tool output or diff may wrap to on a collapsed card and on
+/// an expanded one; the rest of the line is summarised. Without this a single
+/// megabyte-long line (minified JSON, a base64 blob) fills thousands of rows.
+const PREVIEW_ROWS_PER_LINE: usize = 3;
+const EXPANDED_ROWS_PER_LINE: usize = 40;
 /// Reasoning lines shown live while the model is still thinking.
 const THINKING_TAIL_LINES: usize = 4;
 /// Wrapped lines kept in memory for off-screen entries before they are dropped (their
@@ -349,16 +354,24 @@ fn diff_style(kind: DiffKind, theme: &Theme) -> Style {
 fn render_diff_lines(
     lines: &[DiffLine],
     limit: usize,
+    expanded: bool,
     context: &RenderContext<'_>,
 ) -> Vec<Line<'static>> {
     let theme = context.theme;
     let inner = context.width.saturating_sub(4).max(1);
     let mut output = Vec::new();
+    let rows_per_line = if expanded { EXPANDED_ROWS_PER_LINE } else { PREVIEW_ROWS_PER_LINE };
     for line in lines.iter().take(limit) {
         let style = diff_style(line.kind, theme);
-        let content = format!("{}{}", line.marker(), text::sanitize(&line.text));
+        // Clip before sanitising and wrapping, so a huge line costs what is shown.
+        // The marker takes the first cell of the first row.
+        let (shown, note) =
+            clip_source_line(&line.text, row_budget(inner, rows_per_line).saturating_sub(1));
+        let content = format!("{}{shown}", line.marker());
         let tinted = matches!(line.kind, DiffKind::Added | DiffKind::Removed);
-        for row in hard_wrap(&[Span::styled(content, style)], inner) {
+        let mut spans = vec![Span::styled(content, style)];
+        spans.extend(note.map(|note| Span::styled(note, theme.dim)));
+        for row in hard_wrap(&spans, inner) {
             let mut spans = vec![Span::raw("    ")];
             let mut row = row;
             if tinted {
@@ -369,6 +382,27 @@ fn render_diff_lines(
         }
     }
     output
+}
+
+/// Sanitises one logical line of untrusted output and clips it to `max_cells` cells
+/// (see [`text::clip_line`]). Only a bounded prefix of a huge line is ever sanitised.
+fn clip_source_line(line: &str, max_cells: usize) -> (String, Option<String>) {
+    // Escape sequences and tabs change the length; a generous prefix always suffices
+    // to fill the budget, and anything beyond it is counted as hidden.
+    let mut prefix_end = line.len().min(max_cells.saturating_mul(8).saturating_add(64));
+    while !line.is_char_boundary(prefix_end) {
+        prefix_end -= 1;
+    }
+    let clean = text::sanitize(&line[..prefix_end]).replace('\n', " ");
+    let beyond = line[prefix_end..].chars().count();
+    let (shown, note) = text::clip_line(&clean, max_cells, beyond);
+    (shown.to_owned(), note)
+}
+
+/// Cells of text that are certain to wrap into `rows` rows of `width` cells: a wide
+/// character that does not fit at the end of a row leaves one cell unused.
+const fn row_budget(width: usize, rows: usize) -> usize {
+    width.saturating_sub(1).saturating_mul(rows)
 }
 
 fn hidden_hint(
@@ -585,7 +619,7 @@ fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'stat
                 ));
             }
             let shown = file.lines.len().min(budget);
-            lines.extend(render_diff_lines(&file.lines, shown, context));
+            lines.extend(render_diff_lines(&file.lines, shown, expanded, context));
             budget -= shown;
             hidden += file.lines.len() - shown;
         }
@@ -597,7 +631,7 @@ fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'stat
     let in_panel = matches!(tool.name.as_str(), "todo_write" | "todo_read")
         && tool.state == ToolState::Succeeded
         && !expanded;
-    let output = text::sanitize(if in_panel { "" } else { tool.output.trim_end() });
+    let output = if in_panel { "" } else { tool.output.trim_end() };
     if output.is_empty() {
         lines.extend(hidden_hint(0, tool.truncated, false, context));
         return lines;
@@ -605,15 +639,17 @@ fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'stat
     let limit = if expanded { MAX_EXPANDED_LINES } else { PREVIEW_LINES };
     let style = if tool.state == ToolState::Failed { theme.tool_error } else { theme.tool_output };
     let inner = context.width.saturating_sub(4).max(1);
+    let rows_per_line = if expanded { EXPANDED_ROWS_PER_LINE } else { PREVIEW_ROWS_PER_LINE };
     let mut total = 0usize;
     for (index, line) in output.lines().enumerate() {
         total += 1;
         if index >= limit {
             continue;
         }
-        for (row_index, row) in
-            hard_wrap(&[Span::styled(line.to_owned(), style)], inner).into_iter().enumerate()
-        {
+        let (shown, note) = clip_source_line(line, row_budget(inner, rows_per_line));
+        let mut spans = vec![Span::styled(shown, style)];
+        spans.extend(note.map(|note| Span::styled(note, theme.dim)));
+        for (row_index, row) in hard_wrap(&spans, inner).into_iter().enumerate() {
             let gutter = if index == 0 && row_index == 0 { "  ⎿ " } else { "    " };
             let mut spans = vec![Span::styled(gutter, theme.dim)];
             spans.extend(row);
@@ -644,7 +680,7 @@ fn render_diff_entry(
         Span::styled(format!("−{removed}"), theme.diff_removed),
     ])];
     let limit = if context.expand_tools { MAX_EXPANDED_LINES } else { 60 };
-    lines.extend(render_diff_lines(&parsed, limit, context));
+    lines.extend(render_diff_lines(&parsed, limit, context.expand_tools, context));
     lines.extend(hidden_hint(
         parsed.len().saturating_sub(limit),
         false,
@@ -1221,6 +1257,94 @@ mod tests {
         status.expanded = false;
         let global = RenderContext { expand_tools: true, ..context(&theme, 60) };
         assert_eq!(rendered(&TranscriptEntry::Tool(status), &global).len(), 12);
+    }
+
+    #[test]
+    fn a_megabyte_single_line_of_output_stays_a_small_card() {
+        let theme = Theme::default();
+        let context = context(&theme, 80);
+        let blob = "x".repeat(1024 * 1024);
+        let mut card = tool(
+            "run_command",
+            json!({"command": "cat", "args": ["min.js"]}),
+            ToolState::Succeeded,
+            &blob,
+        );
+        let collapsed = render_entry(&TranscriptEntry::Tool(card.clone()), &context);
+        assert_eq!(collapsed.len(), 1 + PREVIEW_ROWS_PER_LINE, "one line of output, three rows");
+        let last = line_text(collapsed.last().unwrap());
+        assert!(last.ends_with("more characters on this line"), "{last}");
+        assert!(last.contains("+1048"), "the note says how much is hidden: {last}");
+        card.expanded = true;
+        let expanded = render_entry(&TranscriptEntry::Tool(card), &context);
+        assert_eq!(expanded.len(), 1 + EXPANDED_ROWS_PER_LINE, "expanding shows more, not all");
+        for line in collapsed.iter().chain(&expanded) {
+            assert!(text::spans_width(&line.spans) <= 80, "{:?}", line_text(line));
+        }
+
+        // The same for escapes, tabs and wide characters, which change the length.
+        let noisy = "\u{1b}[31m界\tz\u{1b}]0;t\u{7}".repeat(60_000);
+        let card = tool("run_command", json!({"command": "x"}), ToolState::Failed, &noisy);
+        let lines = render_entry(&TranscriptEntry::Tool(card), &context);
+        assert_eq!(lines.len(), 1 + PREVIEW_ROWS_PER_LINE);
+        let text: String = lines.iter().map(line_text).collect();
+        assert!(!text.contains('\u{1b}') && !text.contains("[31m") && !text.contains("0;t"));
+        assert!(text.contains("界    z界    z"));
+
+        // Many long lines: the line limit and the per-line limit both apply.
+        let many: String = (0..50).map(|n| format!("{n}{}\n", "y".repeat(5_000))).collect();
+        let card = tool("run_command", json!({"command": "x"}), ToolState::Succeeded, &many);
+        let lines = render_entry(&TranscriptEntry::Tool(card), &context);
+        assert_eq!(lines.len(), 1 + PREVIEW_LINES * PREVIEW_ROWS_PER_LINE + 1);
+        assert!(line_text(lines.last().unwrap()).contains("+46 lines"));
+    }
+
+    #[test]
+    fn a_megabyte_single_line_in_an_edit_stays_a_small_diff() {
+        let theme = Theme::default();
+        let context = context(&theme, 80);
+        let blob = "界".repeat(400_000);
+        let write = tool(
+            "write_file",
+            json!({"path": "dist/bundle.js", "content": blob.clone()}),
+            ToolState::Succeeded,
+            "",
+        );
+        let lines = render_entry(&TranscriptEntry::Tool(write.clone()), &context);
+        assert_eq!(line_text(&lines[0]), "✎ write_file dist/bundle.js (1 line)  +1 −0  ✓ 17ms");
+        assert_eq!(lines.len(), 1 + PREVIEW_ROWS_PER_LINE);
+        let last = line_text(lines.last().unwrap());
+        assert!(last.trim_end().ends_with("more characters on this line"), "{last}");
+        let expanded = RenderContext { expand_tools: true, ..context };
+        assert_eq!(
+            render_entry(&TranscriptEntry::Tool(write), &expanded).len(),
+            1 + EXPANDED_ROWS_PER_LINE
+        );
+
+        let edit = tool(
+            "edit_file",
+            json!({"path": "a", "old_string": blob.clone(), "new_string": format!("{blob}!")}),
+            ToolState::Succeeded,
+            "",
+        );
+        let lines = render_entry(&TranscriptEntry::Tool(edit), &context);
+        assert_eq!(lines.len(), 1 + 2 * PREVIEW_ROWS_PER_LINE, "one removed and one added line");
+        for line in &lines {
+            assert!(text::spans_width(&line.spans) <= 80);
+        }
+        let diff = TranscriptEntry::Diff { title: "t".into(), diff: format!("+{blob}\n-short") };
+        assert_eq!(render_entry(&diff, &context).len(), 1 + PREVIEW_ROWS_PER_LINE + 1);
+        assert_eq!(render_entry(&diff, &expanded).len(), 1 + EXPANDED_ROWS_PER_LINE + 1);
+
+        // The summary line of a call with huge arguments is bounded too.
+        let command = tool(
+            "run_command",
+            json!({"command": "x".repeat(1024 * 1024)}),
+            ToolState::Running,
+            "",
+        );
+        let header = line_text(&render_entry(&TranscriptEntry::Tool(command), &context)[0]);
+        assert!(text::display_width(&header) <= 80 && header.contains('…'), "{header}");
     }
 
     #[test]

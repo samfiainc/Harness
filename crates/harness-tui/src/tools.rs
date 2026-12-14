@@ -153,13 +153,19 @@ fn single_line(text: &str) -> String {
     let mut line = String::new();
     // Escape sequences and other control characters in untrusted arguments are
     // removed; line breaks and tabs become single spaces.
-    let text = text.replace('\t', "\n");
+    // Only the head can be shown; do not process megabytes of arguments for it.
+    let mut head_end = text.len().min(MAX_SUMMARY_CHARS * 16);
+    while !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let cut = head_end < text.len();
+    let text = text[..head_end].replace('\t', "\n");
     let clean = crate::text::sanitize(&text);
     let mut characters = clean.chars();
     for character in characters.by_ref().take(MAX_SUMMARY_CHARS) {
         line.push(if character == '\n' { ' ' } else { character });
     }
-    if characters.next().is_some() {
+    if characters.next().is_some() || cut {
         line.push('…');
     }
     line

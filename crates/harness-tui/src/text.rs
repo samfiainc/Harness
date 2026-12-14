@@ -155,6 +155,46 @@ pub(crate) fn truncate(text: &str, width: usize) -> String {
     result
 }
 
+/// Splits `text` after the longest prefix that fits in `max_cells` cells, on a grapheme
+/// boundary. The cost depends on `max_cells`, not on the length of `text`, so clipping a
+/// megabyte-long line before wrapping it is cheap.
+#[must_use]
+pub(crate) fn split_at_cells(text: &str, max_cells: usize) -> (&str, &str) {
+    // A cell is at least one byte wide, so anything this short fits whole.
+    if text.len() <= max_cells {
+        return (text, "");
+    }
+    let mut used = 0;
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        used += grapheme_width(grapheme);
+        if used > max_cells {
+            return text.split_at(offset);
+        }
+    }
+    (text, "")
+}
+
+/// Clips one logical line to `max_cells` cells, replacing what does not fit with a note
+/// saying how much was left out; the note counts against the budget. `beyond` is the
+/// number of further characters the caller already left out after `line`. Lines that
+/// fit (with nothing beyond) are returned as they are. Used for tool output and diffs,
+/// where one line can be megabytes of minified data that nobody wants wrapped over
+/// thousands of rows.
+#[must_use]
+pub(crate) fn clip_line(line: &str, max_cells: usize, beyond: usize) -> (&str, Option<String>) {
+    let (kept, rest) = split_at_cells(line, max_cells);
+    if rest.is_empty() && beyond == 0 {
+        return (line, None);
+    }
+    let note = |hidden: usize| format!(" … +{hidden} more characters on this line");
+    // Make room for the note itself (sized for the largest count it could show), then
+    // count what it replaces.
+    let reserve = display_width(&note(line.len() + beyond));
+    let (kept, _) = split_at_cells(kept, max_cells.saturating_sub(reserve));
+    let hidden = line[kept.len()..].chars().count() + beyond;
+    (kept, Some(note(hidden)))
+}
+
 /// Keeps the tail of a string within `width` cells, starting with `…` when truncated.
 #[must_use]
 pub(crate) fn truncate_start(text: &str, width: usize) -> String {
@@ -525,6 +565,70 @@ mod tests {
         assert_eq!(truncate("abc", 0), "");
         assert_eq!(truncate_start("src/deep/path/file.rs", 8), "…file.rs");
         assert_eq!(truncate_start("abc", 0), "");
+    }
+
+    #[test]
+    fn splitting_at_cells_respects_graphemes_and_wide_characters() {
+        assert_eq!(split_at_cells("hello", 10), ("hello", ""));
+        assert_eq!(split_at_cells("hello", 3), ("hel", "lo"));
+        assert_eq!(split_at_cells("界界界", 4), ("界界", "界"));
+        assert_eq!(split_at_cells("界界界", 3), ("界", "界界"), "half a wide character never fits");
+        assert_eq!(split_at_cells("e\u{301}e\u{301}", 1), ("e\u{301}", "e\u{301}"));
+        assert_eq!(split_at_cells("abc", 0), ("", "abc"));
+        assert_eq!(split_at_cells("", 0), ("", ""));
+        let family = "👨\u{200d}👩\u{200d}👧";
+        assert_eq!(split_at_cells(&format!("{family}{family}"), 2).0, family);
+    }
+
+    #[test]
+    fn clipping_keeps_short_lines_and_summarises_the_rest_of_long_ones() {
+        assert_eq!(clip_line("short", 20, 0), ("short", None));
+        let full = "x".repeat(20);
+        assert_eq!(clip_line(&full, 20, 0), (full.as_str(), None), "exactly full is not clipped");
+
+        let long = "y".repeat(1_000);
+        let (line, note) = clip_line(&long, 120, 0);
+        let note = note.unwrap();
+        let used = display_width(line) + display_width(&note);
+        assert!((116..=120).contains(&used), "kept text and note fill the budget: {used}");
+        assert_eq!(note, format!(" … +{} more characters on this line", 1_000 - line.len()));
+
+        // Characters the caller already dropped are counted, and always leave a note.
+        let (line, note) = clip_line(&long, 120, 5_000_000);
+        let note = note.unwrap();
+        assert!(display_width(line) + display_width(&note) <= 120);
+        assert_eq!(note, format!(" … +{} more characters on this line", 5_001_000 - line.len()));
+        assert_eq!(
+            clip_line("fits", 120, 7),
+            ("fits", Some(" … +7 more characters on this line".to_owned()))
+        );
+
+        // Wide text, and a budget too small to hold even the note.
+        let wide = "界".repeat(500);
+        let (line, note) = clip_line(&wide, 60, 0);
+        assert!(display_width(line) + display_width(&note.unwrap()) <= 60);
+        assert_eq!(
+            clip_line(&long, 4, 0),
+            ("", Some(" … +1000 more characters on this line".to_owned()))
+        );
+        assert_eq!(clip_line(&long, 0, 0).0, "");
+    }
+
+    #[test]
+    fn clipping_a_megabyte_line_does_not_scan_it_grapheme_by_grapheme() {
+        // Guards the cost, not just the result: a megabyte of combining marks is the
+        // slowest thing to segment, and clipping must not segment all of it.
+        let line = format!("{}{}", "start ".repeat(20), "e\u{301}".repeat(400_000));
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            let (kept, note) = clip_line(&line, 300, 0);
+            assert!(display_width(kept) <= 300 && note.is_some());
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "200 clips of a 1.2 MB line took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
