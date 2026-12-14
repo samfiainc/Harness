@@ -20,7 +20,7 @@ pub use edit_file::EditFile;
 pub use error::ToolError;
 pub use list_files::ListFiles;
 pub use read_file::ReadFile;
-pub use redact::{REDACTED, SecretRedactor};
+pub use redact::{REDACTED, SecretRedactor, StreamingSecretRedactor};
 pub use registry::ToolRegistry;
 pub use repo_map::RepositoryMap;
 pub use run_command::RunCommand;
