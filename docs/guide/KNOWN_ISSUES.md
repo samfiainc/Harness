@@ -39,7 +39,6 @@ Each reproduction below was run against the binary as written. The first two gro
 
 | Issue | Consequence |
 | --- | --- |
-| [`harness sessions` prints unusable ids](#harness-sessions-prints-ids-that-no-command-accepts) | Use `--json sessions`. |
 | [`mcp list` ignores `trusted_projects`](#harness-mcp-list-ignores-trusted_projects) | Reports `needs trust` for servers that do start. |
 | [MCP tool errors read "I/O failed"](#an-mcp-tools-own-error-is-reported-as-io-failed) | Misleading prefix. |
 | [The "no terminal" note](#the-no-terminal-note-is-printed-even-when-a-settings-file-pre-approves) | Printed even when settings pre-approve. |
@@ -102,22 +101,6 @@ ls prod.env            # exists
 Similarly, the subject of `move_file` is its `source`; the destination is not matched, so `--deny 'write_file(secrets/*)' --deny 'move_file(secrets/*)'` does not stop a move of `free.txt` to `secrets/z.txt`.
 
 Workaround: `--deny apply_patch`, or a `PreToolUse` hook that inspects the patch text ([example](extending.md#block-writes-to-a-path)).
-
-## `harness sessions` prints ids that no command accepts
-
-The plain listing shows the first eight characters of each session id. `show`, `export`, `fork`, `verify`, and `--resume` all require the full id.
-
-```sh
-harness run hello --provider mock < /dev/null
-harness sessions                 # 0a5ecfb0	Idle	2 messages	…
-harness show 0a5ecfb0            # use the eight characters your listing printed
-```
-
-```text
-error: invalid value '0a5ecfb0' for '<SESSION>': invalid length: found 8
-```
-
-Workaround: `harness --json sessions` prints full ids. `ses_0a5ecfb0…`, the bare 32 hex digits, and the dashed UUID form are all accepted.
 
 ## An untrusted project can loosen the user's mode from `plan` to `ask`
 
@@ -321,7 +304,7 @@ harness verify "$ID" | tail -2      # a different hash, and still `result    val
 
 This is a limit of the design rather than a defect in the check, but the wording oversells it. To detect such a change, record `transcript_hash` somewhere else when the session ends; see [sessions](sessions.md#tamper-detection-demonstrated).
 
-Related: a session whose process was killed mid-run keeps reporting `MissingTerminal` and `MissingToolResult` from `verify` after it has been resumed and repaired, because recovery repairs the snapshot without appending a terminal event for the dead run.
+Related: a session whose process was killed mid-run stays `INVALID` after it has been resumed and repaired. Before the resume `verify` reports `MissingTerminal` and `MissingToolResult`; afterwards it reports `MissingToolResult` and `ToolResultWithoutCall`, because recovery writes a result for the interrupted call without a matching start event.
 
 ## `harness serve` silently ignores `--resume` and `--continue`
 
@@ -358,6 +341,8 @@ Workaround: with `--json`, a limit leaves a report on standard output and a usag
 The route table in `crates/harness-server/README.md` describes `DELETE /v1/sessions/{session_id}` as "Delete a session". With the wiring `harness serve` uses, the session is only hidden for the lifetime of that server process. Its files stay under the data directory, `harness sessions` keeps listing it, and a restarted server serves it again. (The crate README does say this under "Integration seams"; the route description and the `204` do not.)
 
 Reproduce: start `harness serve --provider mock`, create a session with `POST /v1/sessions`, `DELETE` it (`204`), then run `harness sessions` with the same data directory.
+
+Workaround: `harness delete SESSION` removes the session from disk.
 
 ## The terminal UI queues typed input until the run ends; it does not steer
 

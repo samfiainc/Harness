@@ -1,6 +1,6 @@
 # Sessions
 
-A session is one conversation: your prompts, the model's replies, every tool call and its result. Harness stores each session on disk as it happens, so you can resume it, branch it, export it, check it, and undo what a run did to your files.
+A session is one conversation: your prompts, the model's replies, every tool call and its result. Harness stores each session on disk as it happens, so you can resume it, branch it, export it, check it, delete it, and undo what a run did to your files.
 
 The examples use the scratch setup and scripted provider from [getting started](getting-started.md#a-scratch-setup-for-the-examples). Paths are shortened to `/tmp/demo`.
 
@@ -9,6 +9,8 @@ The examples use the scratch setup and scripted provider from [getting started](
 ```text
 <data dir>/sessions/<32 hex digits>/session.json    the current state: messages, usage, status
 <data dir>/sessions/<32 hex digits>/events.jsonl    every event, appended in order
+<data dir>/sessions/<32 hex digits>/summary.json    what `harness sessions` shows; rebuilt if missing
+<data dir>/sessions/<32 hex digits>/session.lock    present while a process is using the session
 <data dir>/checkpoints/<run id>/                    files as they were before a run changed them
 ```
 
@@ -16,15 +18,26 @@ The examples use the scratch setup and scripted provider from [getting started](
 
 ## Session ids
 
-A session id is a UUID. Commands that take one accept three spellings:
+A session id is a UUID. Every command that takes a session (`show`, `export`, `fork`, `verify`, `delete`, and `--resume`) accepts any of these:
 
 ```text
+8cf0cf9d                                    the short id printed by `harness sessions` and by every run
+8cf0                                        any prefix that only one session has
 ses_8cf0cf9d61a84fc6bb9a7d13cb9372e6        as printed by `chat`, `fork`, and `verify`
 8cf0cf9d61a84fc6bb9a7d13cb9372e6            the bare hex digits
 8cf0cf9d-61a8-4fc6-bb9a-7d13cb9372e6        as printed in JSON output
 ```
 
-They do **not** accept the eight-character form that `harness sessions` and the `session …` line of a run print. That form is for reading only. To get a usable id:
+A prefix is looked up among the stored sessions, sub-agent sessions included:
+
+| You pass | Result |
+| --- | --- |
+| a prefix one session has | that session |
+| a prefix several sessions share | ``error: `1` matches 2 sessions; use more characters of the id`` (exit status 1) |
+| hex digits no session starts with | ``error: no session matches `00000000` `` (exit status 1) |
+| something that is not hex digits | ``error: invalid value 'zzzz' for '<SESSION>': `zzzz` is not a session id; use an id or id prefix from `harness sessions` `` (exit status 2) |
+
+Scripts should keep using full ids, which `harness --json sessions` and the JSON report of a run print: a prefix that is unique today may not be tomorrow.
 
 ```sh
 harness --json sessions
@@ -48,10 +61,11 @@ harness --json sessions
 `harness sessions` lists sessions from every workspace, most recently updated first:
 
 ```text
-8cf0cf9d	Idle	6 messages	2026-12-14 05:27:54	what is in notes.txt?
+ID         STATUS    MSGS  UPDATED   TITLE
+8cf0cf9d   idle         6  just now  what is in notes.txt?
 ```
 
-The columns are the short id, the status, the message count, the last update (UTC), and the title, which is the first prompt. Sessions that belong to sub-agents are hidden; `harness sessions --all` includes them, and in JSON their `parent_id` names the session that delegated.
+The columns are the short id, the status, the message count, how long ago the session last changed, and the title, which is the first prompt. With no sessions it prints ``No sessions yet. Start one with `harness` or `harness run "your task"`.`` Sessions that belong to sub-agents are hidden; `harness sessions --all` includes them, and in JSON their `parent_id` names the session that delegated.
 
 `harness show SESSION` prints the conversation:
 
@@ -99,7 +113,8 @@ The second run has the same session id as the first and sees the whole earlier c
 Details:
 
 - `--continue` matches the workspace exactly, looks through the 200 most recently updated sessions, and skips sub-agent sessions. If nothing matches: `error: no earlier session for /tmp/demo/ws to continue`.
-- A session that does not exist: `error: load session ses_0000…: session not found: ses_0000…`.
+- A session that does not exist: ``error: no session matches `0000…` ``.
+- A session another process is using right now: `error: session ses_… is in use by process 67241 on <host> since 2026-12-14T06:08:36Z`. One process at a time holds a session, for the whole of a run. Wait for it, or [fork](#fork) the session.
 - A resumed session keeps its history but not its process state. [Session approvals](permissions.md#session-approvals) are gone, the permission mode is whatever this invocation sets, and the model is whatever this invocation selects. Nothing stops you from continuing a conversation with a different model.
 - `harness chat` prints `resume with: harness chat --resume ses_…` when you leave.
 
@@ -113,7 +128,8 @@ harness run "continue" --provider mock -c
 ```
 
 ```text
-cb12f80f	Running	2 messages	2026-12-14 05:28:34	long task
+ID         STATUS    MSGS  UPDATED   TITLE
+cb12f80f   running      2  just now  long task
 note: the previous run of this session was interrupted; continuing from its last saved state
 session cb12f80f · mock/mock · mode ask
 Picking up where I left off.
@@ -125,6 +141,8 @@ The interrupted call is given a result that tells the model the truth:
 [Tool] This tool call was interrupted before it produced a result (the previous run ended unexpectedly). Its effects are unknown: verify the current state before relying on it or repeating it.
 ```
 
+With `-v`, or `RUST_LOG` set, a `WARN taking over a session lock whose holder is gone` line is logged as well: the dead process left its `session.lock` behind, and the new one checked that its holder no longer exists before replacing it.
+
 An ordinary `Ctrl-C` is different: the run is cancelled cleanly, every outstanding tool call gets a result, and the process exits with status `130`. Nothing needs repairing afterwards.
 
 ## Fork
@@ -132,7 +150,7 @@ An ordinary `Ctrl-C` is different: the run is cancelled cleanly, every outstandi
 `harness fork SESSION` copies a session under a new id. The copy and the original then continue separately, which lets you try a different direction without losing the first.
 
 ```sh
-harness fork 8cf0cf9d-61a8-4fc6-bb9a-7d13cb9372e6
+harness fork 8cf0cf9d
 ```
 
 ```text
@@ -149,7 +167,23 @@ With `--json`:
 }
 ```
 
-A fork copies the conversation, not the files. Both sessions work in the same workspace, and the fork has no checkpoints of its own until it runs. A fork [verifies](#verify) as valid on its own.
+A fork copies the conversation, not the files. Both sessions work in the same workspace, and the fork has no checkpoints of its own until it runs. A fork [verifies](#verify) as valid on its own. It keeps the original's title; a fork made with `/fork` in the terminal UI gets ` (fork)` appended.
+
+## Delete
+
+`harness delete SESSION` removes a session's directory from disk. There is no confirmation and no undo, and a unique prefix is enough to name the victim, so type the id carefully.
+
+```sh
+harness delete 8cf0cf9d
+```
+
+```text
+deleted 8cf0cf9d (what is in notes.txt?)
+```
+
+- A session that is in use is not deleted: `error: session ses_… is in use by process …`.
+- Checkpoints of the session's runs are kept under `<data dir>/checkpoints/`; `harness rollback` still works for them.
+- The message is plain text even with `--json`.
 
 ## Export
 
@@ -211,7 +245,7 @@ What this means in practice:
 `harness verify SESSION` re-reads a session's event log and checks that it hangs together.
 
 ```sh
-harness verify 8cf0cf9d-61a8-4fc6-bb9a-7d13cb9372e6
+harness verify 8cf0cf9d
 ```
 
 ```text
@@ -308,7 +342,7 @@ If you need evidence that a transcript has not changed, record the hash when the
 harness --json verify "$SESSION" | python3 -c 'import json,sys; print(json.load(sys.stdin)["transcript_hash"])'
 ```
 
-One more case to know: a session whose process was killed mid-run reports `MissingTerminal` and `MissingToolResult` for that run, and keeps reporting them after it has been resumed and repaired. The session is usable; the log honestly records that one run never finished.
+One more case to know: a session whose process was killed mid-run reports `MissingTerminal` and `MissingToolResult` for that run. After it has been resumed and repaired it is still `INVALID`, now with `MissingToolResult` and `ToolResultWithoutCall`: the repair gives the interrupted call a result in the snapshot, and the log honestly records that the call itself never finished. The session is usable.
 
 ## Checkpoints and rollback
 

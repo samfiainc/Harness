@@ -169,9 +169,17 @@ The sandbox confines shell commands. The file tools, the git tools, `web_fetch`,
 
 ## Sessions and undo
 
-### `error: invalid value '8cf0cf9d' for '<SESSION>': invalid length: found 8`
+### ``error: no session matches `…` `` / ``error: `…` matches N sessions; use more characters of the id``
 
-You passed the short id that `harness sessions` prints. Commands need the full id: `harness --json sessions`. ([Known issue](KNOWN_ISSUES.md#harness-sessions-prints-ids-that-no-command-accepts).)
+Commands take a full session id or any prefix of one, as listed by `harness sessions`. The first message means no stored session starts with what you typed (check `--data-dir`); the second means several do, so type more of it.
+
+### ``error: … is not a session id; use an id or id prefix from `harness sessions` ``
+
+The argument is not made of hex digits. This usually means a title or a file name was passed where an id belongs.
+
+### `error: session ses_… is in use by process … on … since …`
+
+Another `harness` process has that session open: a run in another terminal, the terminal UI, or `harness serve`. Only one process uses a session at a time. Wait for it to finish, or `harness fork` the session and continue in the copy. A lock left by a process that died is taken over automatically.
 
 ### `error: no earlier session for … to continue`
 
@@ -243,7 +251,7 @@ The request's `Host` is not `localhost`/`127.0.0.1`/`[::1]` (add your name to `H
 
 ### `409 session_busy`
 
-That session already has an active run. Wait, cancel it, or use another session.
+That session already has an active run. Wait, cancel it, or use another session. `409 session_locked` is the same situation across processes: a `harness run` or the terminal UI has the session open.
 
 ### A run stays `running` for ever
 

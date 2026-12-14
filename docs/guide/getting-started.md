@@ -290,12 +290,13 @@ harness sessions
 ```
 
 ```text
-692944eb	Idle	4 messages	2026-12-14 05:04:00	summarise the readme
-1e706319	Idle	4 messages	2026-12-14 05:03:59	summarise the readme
-0a5ecfb0	Idle	2 messages	2026-12-14 05:03:59	hello
+ID         STATUS    MSGS  UPDATED   TITLE
+692944eb   idle         4  just now  summarise the readme
+1e706319   idle         4  just now  summarise the readme
+0a5ecfb0   idle         2  just now  hello
 ```
 
-The first column is a shortened id for reading. Commands that take a session need the full id, which `harness --json sessions` prints. See [sessions](sessions.md).
+The first column is a shortened id. Every command that takes a session accepts it, or any shorter prefix that is still unique: `harness show 692944eb`, `harness run "and then?" --resume 6929`. See [sessions](sessions.md).
 
 ## Flags you will use most
 

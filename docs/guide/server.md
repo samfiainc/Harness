@@ -325,7 +325,7 @@ curl -s -X DELETE $BASE/v1/sessions/$SESSION        # 204
 
 List responses carry `next_cursor`; pass it back as `cursor` until it is `null`.
 
-`DELETE` **hides** a session from this server until it restarts. It does not remove anything from disk: the session is still under the data directory, `harness sessions` still lists it, and a restarted server serves it again. To delete a session for good, remove its directory under `<data dir>/sessions/`.
+`DELETE` **hides** a session from this server until it restarts. It does not remove anything from disk: the session is still under the data directory, `harness sessions` still lists it, and a restarted server serves it again. To delete a session for good, run [`harness delete SESSION`](sessions.md#delete).
 
 Sessions created through the API are ordinary sessions. `harness show`, `export`, `verify`, and `--resume` work on them, and the server can run sessions that were started from the command line.
 
@@ -383,6 +383,7 @@ Branch on `code`; `detail` is for people and may change. Seen in this walkthroug
 | 403 | `host_not_allowed`, `origin_not_allowed` | A `Host` or `Origin` the server does not accept. |
 | 404 | `route_not_found`, `session_not_found`, `approval_not_found` | |
 | 409 | `session_busy` | The session already has an active run. |
+| 409 | `session_locked` | Another process (a `harness run`, the terminal UI) is using the session. |
 | 409 | `run_not_active` | Steering or cancelling a run that has ended. |
 | 409 | `resync_required` | A stream or replay cursor outside the log. |
 | 422 | `invalid_prompt`, `invalid_request` | An empty prompt; a body that does not match. |

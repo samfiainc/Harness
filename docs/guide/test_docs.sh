@@ -278,12 +278,13 @@ h run hi -m claude-sonnet-5-5
 check "catalog model without a key" 'error: provider `anthropic` is not configured: set ANTHROPIC_API_KEY to your API key'
 
 h sessions
-check "sessions listing" "Idle	4 messages"
-short=$(printf '%s\n' "$OUT" | head -n 1 | cut -f 1)
+check "sessions listing: header" "ID         STATUS    MSGS  UPDATED   TITLE"
+check "sessions listing: a row" "idle         4  just now  summarise the readme"
+short=$(printf '%s\n' "$OUT" | sed -n 2p | cut -d ' ' -f 1)
 h show "$short"
-check "short ids are rejected (known issue)" "invalid length: found 8"
+check "show accepts the short id from the listing" "[User] summarise the readme"
 h show "$(first_session_id)"
-check "show prints the conversation" "[User] summarise the readme"
+check "show accepts the full id" "[User] summarise the readme"
 
 # A bare `harness` takes no agent flags but reads the environment.
 fresh gs-bare
@@ -708,13 +709,54 @@ check "sessions: title is the first prompt" '"title": "what is in notes.txt?"'
 h run x --provider mock -c -r "$SID"
 check "continue and resume conflict" "the argument '--continue' cannot be used with '--resume <SESSION>'"
 h run x --provider mock -r ses_00000000000000000000000000000000
-check "resume: unknown session" "session not found: ses_00000000000000000000000000000000"
+check "resume: unknown session" 'error: no session matches `00000000000000000000000000000000`'
+check_status "resume: unknown session exits 1" 1
+h show zzzz
+check "not a session id" "\`zzzz\` is not a session id; use an id or id prefix from \`harness sessions\`"
+check_status "not a session id: exits 2" 2
+
+# Every command that names a session takes the short id, or any unique prefix.
+SHORT=$(printf '%s' "$SID" | cut -c 1-8)
+h show "$SHORT"
+check "short id: show" "[User] what is in notes.txt?"
+h export "$SHORT"
+check "short id: export" "# Session transcript"
+h verify "$SHORT"
+check "short id: verify" "result    valid"
+printf '%s' '[{"text":"Still four digits."}]' > "$SCRIPT"
+hs --json run "and again?" --provider mock -r "$SHORT"
+check "short id: --resume" "\"session_id\": \"$SID\""
+h fork "$(printf '%s' "$SID" | cut -c 1-5)"
+check "a shorter unique prefix: fork" "forked $SHORT into ses_"
+FORK_DIR=$(printf '%s\n' "$OUT" | sed -n 's/.*into ses_\([0-9a-f]*\).*/\1/p' | head -n 1)
+FORK=$(printf '%s' "$FORK_DIR" | cut -c 1-8)
+check_file "a fork has its own directory" "$D/sessions/$FORK_DIR/session.json"
+h delete "$FORK"
+check "short id: delete" "deleted $FORK (what is in notes.txt?)"
+h show "$FORK"
+check "a deleted session is gone" "error: no session matches \`$FORK\`"
+check_no_file "delete removes the session directory" "$D/sessions/$FORK_DIR"
+# Two sessions whose ids share a prefix: the prefix alone is refused.
+for twin in a1b2c3d4000040008000000000000001 a1b2c3d4000040008000000000000002; do
+    cp -R "$D/sessions/$(printf '%s' "$SID" | tr -d -)" "$D/sessions/$twin"
+    rm -f "$D/sessions/$twin/summary.json"
+    tid=$(printf '%s' "$twin" | sed 's/^\(.\{8\}\)\(.\{4\}\)\(.\{4\}\)\(.\{4\}\)\(.*\)$/\1-\2-\3-\4-\5/')
+    for f in session.json events.jsonl; do
+        sed "s/$SID/$tid/g" "$D/sessions/$twin/$f" > "$D/sessions/$twin/$f.new" && mv "$D/sessions/$twin/$f.new" "$D/sessions/$twin/$f"
+    done
+done
+h show a1b2c3d4
+check "an ambiguous prefix is refused" '`a1b2c3d4` matches 2 sessions; use more characters of the id'
+check_status "an ambiguous prefix exits 1" 1
+h delete a1b2c3d4000040008000000000000001
+h delete a1b2c3d4
+check "a prefix that became unique works" "deleted a1b2c3d4"
 
 h fork "$SID"
 check "fork" "continue it with: harness chat --resume ses_"
 h verify "$SID"
 check "verify: valid" "result    valid"
-check "verify: event count" "events    16"
+check "verify: event count" "events    21"
 check_status "verify: exits 0" 0
 h --json verify "$SID"
 check "verify: json" '"valid": true'
