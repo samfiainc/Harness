@@ -700,4 +700,185 @@ mod tests {
         assert_eq!(provider.endpoint(), "http://localhost/responses");
         assert_eq!(provider.id(), "openai-responses");
     }
+
+    #[tokio::test]
+    async fn streams_sse_deltas_tool_calls_and_final_usage() {
+        let chunks = [
+            r#"data: {"type":"response.output_item.added","item":{"id":"rs_1","type":"reasoning","summary":[]}}"#,
+            r#"data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_1","delta":"Thinking"}"#,
+            r#"data: {"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"Thinking"}],"encrypted_content":"encrypted"}}"#,
+            r#"data: {"type":"response.output_item.added","item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}"#,
+            r#"data: {"type":"response.output_text.delta","item_id":"msg_1","delta":"Hello"}"#,
+            r#"data: {"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}}"#,
+            r#"data: {"type":"response.output_item.added","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}"#,
+            r#"data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"path\":"}"#,
+            r#"data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\"a.rs\"}"}"#,
+            r#"data: {"type":"response.function_call_arguments.done","item_id":"fc_1","arguments":"{\"path\":\"a.rs\"}"}"#,
+            r#"data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"path\":\"a.rs\"}"}}"#,
+            r#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":20,"output_tokens":8,"input_tokens_details":{"cached_tokens":5}}}}"#,
+        ];
+        let (base_url, server) = sse_server(&chunks).await;
+        let provider =
+            OpenAiResponsesProvider::new(SecretString::from("secret"), base_url).unwrap();
+        let stream = provider
+            .complete(
+                CompletionRequest::new("test-model", vec![Message::user("hello")]),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let events =
+            stream.collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+        let request = server.await.unwrap();
+
+        assert!(request.starts_with("POST /responses HTTP/1.1\r\n"));
+        assert!(request.contains("authorization: Bearer secret\r\n"));
+        let body: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["model"], "test-model");
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ReasoningDelta("Thinking".into()),
+                StreamEvent::TextDelta("Hello".into()),
+                StreamEvent::ToolCall(ToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "a.rs"}),
+                }),
+                StreamEvent::Usage(Usage {
+                    input_tokens: 20,
+                    output_tokens: 8,
+                    cache_read_tokens: 5,
+                    cache_write_tokens: 0,
+                }),
+                StreamEvent::Done(StopReason::ToolUse),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn output_item_done_is_a_complete_event_fallback() {
+        let chunks = [
+            r#"data: {"type":"response.output_item.done","item":{"id":"msg_1","type":"message","content":[{"type":"output_text","text":"Complete"}]}}"#,
+            r#"data: {"type":"response.output_item.done","item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"ping","arguments":"{}"}}"#,
+            r#"data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":3,"output_tokens":2}}}"#,
+        ];
+        let (base_url, server) = sse_server(&chunks).await;
+        let provider =
+            OpenAiResponsesProvider::new(SecretString::from("secret"), base_url).unwrap();
+        let stream = provider
+            .complete(CompletionRequest::new("test-model", vec![]), CancellationToken::new())
+            .await
+            .unwrap();
+        let events =
+            stream.collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+        server.await.unwrap();
+
+        assert_eq!(events[0], StreamEvent::TextDelta("Complete".into()));
+        assert!(matches!(events[1], StreamEvent::ToolCall(_)));
+        assert_eq!(events[3], StreamEvent::Done(StopReason::MaxTokens));
+    }
+
+    #[tokio::test]
+    async fn terminal_api_failure_is_a_stream_error() {
+        let chunks = [
+            r#"data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"model unavailable"}}}"#,
+        ];
+        let (base_url, server) = sse_server(&chunks).await;
+        let provider =
+            OpenAiResponsesProvider::new(SecretString::from("secret"), base_url).unwrap();
+        let stream = provider
+            .complete(CompletionRequest::new("test-model", vec![]), CancellationToken::new())
+            .await
+            .unwrap();
+        let events = stream.collect::<Vec<_>>().await;
+        server.await.unwrap();
+
+        assert_eq!(events.len(), 1);
+        let error = events.into_iter().next().unwrap().unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::Server);
+        assert!(error.message.contains("model unavailable"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_an_open_sse_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n",
+                )
+                .await
+                .unwrap();
+            let mut byte = [0_u8; 1];
+            assert_eq!(socket.read(&mut byte).await.unwrap(), 0);
+        });
+        let provider =
+            OpenAiResponsesProvider::new(SecretString::from("secret"), format!("http://{address}"))
+                .unwrap();
+        let cancellation = CancellationToken::new();
+        let mut stream = provider
+            .complete(CompletionRequest::new("test-model", vec![]), cancellation.clone())
+            .await
+            .unwrap();
+        cancellation.cancel();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::Cancelled);
+        drop(stream);
+        server.await.unwrap();
+    }
+
+    async fn sse_server(chunks: &[&str]) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut response = String::from(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+        );
+        for chunk in chunks {
+            response.push_str(chunk);
+            response.push_str("\n\n");
+        }
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut socket).await;
+            socket.write_all(response.as_bytes()).await.unwrap();
+            request
+        });
+        (format!("http://{address}"), server)
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert_ne!(read, 0, "client closed before sending a complete request");
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(headers_end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                let body_start = headers_end + 4;
+                let headers = String::from_utf8_lossy(&request[..headers_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length: ")
+                            .or_else(|| line.strip_prefix("Content-Length: "))
+                    })
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= body_start + content_length {
+                    return String::from_utf8(request).unwrap();
+                }
+            }
+        }
+    }
 }
