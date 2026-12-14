@@ -933,7 +933,9 @@ dependencies = [
 name = "harness-eval-terminal"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
+ "harness-eval",
  "serde",
  "serde_json",
  "serde_yaml",

@@ -15,6 +15,7 @@ mod error;
 mod fs;
 mod harbor;
 mod manifest;
+mod task;
 mod verifier;
 
 pub use artifact::{Attempt, AttemptPhase, AttemptRecord, AttemptStore, ResumeClassification};
@@ -30,4 +31,5 @@ pub use manifest::{
     DEFAULT_MAX_AGENT_TIMEOUT_SEC, DEFAULT_MAX_TEST_TIMEOUT_SEC, TaskManifest, TerminalBenchTask,
     load_tasks,
 };
+pub use task::{HostExecution, SUITE_NOTE, host_suite};
 pub use verifier::{CapturedOutput, VerifierOutcome, VerifierResult};

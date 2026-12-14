@@ -1,0 +1,20 @@
+schema_version = "1.1"
+
+[task]
+name = "harness-fixture/write-answer"
+description = "A host-safe fixture in the Harbor task layout."
+keywords = ["fixture"]
+
+[metadata]
+difficulty = "easy"
+category = "fixture"
+tags = ["local", "host-safe"]
+
+[verifier]
+timeout_sec = 20.0
+
+[agent]
+timeout_sec = 30.0
+
+[environment]
+build_timeout_sec = 60.0

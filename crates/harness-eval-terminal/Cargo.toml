@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 chrono.workspace = true
+harness-eval = { path = "../harness-eval" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9"
@@ -20,4 +21,5 @@ toml = "1.2"
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile = "3.23"
