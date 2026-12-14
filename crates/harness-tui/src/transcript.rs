@@ -749,7 +749,7 @@ struct Anchor {
 /// The transcript viewport: a per-entry line cache plus the scroll window over it.
 ///
 /// Entries are wrapped lazily. What is on screen is always exact; everything else is
-/// brought up to date a bounded amount per frame ([`SETTLE_ENTRIES_PER_FRAME`]), using
+/// brought up to date a bounded amount per frame (1,000 entries or 512 KiB of text), using
 /// each entry's previous height (or an estimate) until then. A resize or a theme change
 /// therefore costs one viewport of wrapping immediately, however long the session is,
 /// and [`TranscriptView::is_settling`] asks for further frames to finish the rest.
@@ -1170,7 +1170,11 @@ impl TranscriptView {
             ]),
             Line::default(),
             Line::styled("  Ask for a change, a review, or an explanation.", theme.text),
-            Line::styled("  /  commands    @  attach a file path    ?  /help for keys", theme.dim),
+            Line::styled("  /  commands    @  attach a file path    ?  keys and help", theme.dim),
+            Line::styled(
+                "  Shift+Tab cycles the permission mode: plan, ask, accept-edits, auto.",
+                theme.dim,
+            ),
             Line::styled("  Shift+Enter (or Alt+Enter, Ctrl+J) inserts a new line.", theme.dim),
         ];
         frame.render_widget(Paragraph::new(lines), area);

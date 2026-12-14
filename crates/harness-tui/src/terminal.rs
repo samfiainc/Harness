@@ -73,8 +73,6 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Returns the terminal to its normal state. Idempotent and best-effort: every step is
-/// attempted even if an earlier one fails, because this also runs from the panic hook.
 /// Clears the screen and makes the next frame repaint every cell.
 ///
 /// This deliberately avoids [`ratatui::Terminal::clear`]: since Ratatui 0.30 it first
@@ -90,6 +88,8 @@ pub(crate) fn repaint<B: ratatui::backend::Backend>(
     terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))
 }
 
+/// Returns the terminal to its normal state. Idempotent and best-effort: every step is
+/// attempted even if an earlier one fails, because this also runs from the panic hook.
 pub(crate) fn restore() {
     use std::io::IsTerminal;
 
