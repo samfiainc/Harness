@@ -46,7 +46,7 @@ impl ContextConfig {
         let usable = budget.usable();
         let mut prune = PruneConfig::default();
         prune.protect_recent_tokens = prune.protect_recent_tokens.min(usable / 4);
-        prune.min_savings_tokens = prune.min_savings_tokens.min(usable / 20);
+        prune.min_savings_tokens = prune.min_savings_tokens.min(usable / 8);
         let mut compaction = CompactionConfig::default();
         compaction.keep_recent_tokens = compaction.keep_recent_tokens.min(usable / 5);
         let summary_output = u64::from(compaction.summary_max_output_tokens)
@@ -269,13 +269,16 @@ impl ContextManager {
     /// with the compacted transcript.
     ///
     /// Compaction is unconditional: decide with [`status`](Self::status)
-    /// first. On any error `messages` is left untouched. See
+    /// first, and compact at most once per request — if
+    /// [`CompactionReport::status`] still asks for compaction, the remaining
+    /// content (a huge user message, say) cannot be reduced further here. On
+    /// any error `messages` is left untouched. See
     /// [`compact_messages`] for the guarantees; on top of them the manager
     ///
     /// * lists the whole session's file activity in the summary, including
     ///   files from earlier compactions,
     /// * shortens oversized recent tool results if the compacted transcript
-    ///   would still not fit, and
+    ///   would still be over the compaction threshold, and
     /// * returns a plan for re-reading the most recently edited files.
     ///
     /// # Errors
@@ -315,13 +318,15 @@ impl ContextManager {
         let mut compacted = result.into_messages();
 
         let mut truncated_results = 0;
-        if self.message_status(&compacted).must_compact {
-            // One recent output is larger than the window can take. Shorten
-            // the largest results until the transcript is back under the
-            // compaction threshold.
+        if self.message_status(&compacted).should_compact {
+            // The summary and the mandatory tail alone are still over the
+            // compaction threshold: a recent tool output is too large for
+            // this window. Shorten the largest results until there is real
+            // headroom again, otherwise the very next turn would ask for
+            // another compaction that has nothing left to remove.
             let budget = &self.config.budget;
             let cap = self.ledger.uncalibrate(budget.usable() / 8).max(256);
-            let target = self.raw_message_tokens(budget.compact_threshold);
+            let target = self.raw_message_tokens(budget.prune_threshold);
             truncated_results = truncate_tool_results(&mut compacted, cap, Some(target)).truncated;
         }
         debug_assert!(!valid_before || validate_transcript(&compacted).is_ok());
@@ -419,7 +424,7 @@ mod tests {
         let usable = small.budget.usable();
         assert_eq!(usable, 26_400);
         assert_eq!(small.prune.protect_recent_tokens, usable / 4);
-        assert_eq!(small.prune.min_savings_tokens, usable / 20);
+        assert_eq!(small.prune.min_savings_tokens, usable / 8);
         assert_eq!(small.compaction.keep_recent_tokens, usable / 5);
         assert_eq!(small.compaction.summary_max_output_tokens, 4_000);
         assert_eq!(small.compaction.summarizer_input_tokens, 32_000 - 4_000 - 1_600);

@@ -43,8 +43,10 @@ pub struct PruneConfig {
     /// redundant, even inside the protected token window.
     pub deduplicate: bool,
     /// A pass that would free fewer tokens than this does nothing. Every pass
-    /// rewrites part of the transcript and so invalidates the provider's
-    /// prompt cache from that point on; small wins are not worth that.
+    /// rewrites the transcript from the oldest pruned result onwards and so
+    /// invalidates the provider's prompt cache from that point; freeing a
+    /// little at that price is a bad trade. The default is half the protected
+    /// window, so passes are at least that much new tool output apart.
     pub min_savings_tokens: u64,
 }
 
@@ -56,7 +58,7 @@ impl Default for PruneConfig {
             min_result_tokens: 120,
             protected_tools: vec!["todo_*".into(), "skill".into()],
             deduplicate: true,
-            min_savings_tokens: 5_000,
+            min_savings_tokens: 20_000,
         }
     }
 }
