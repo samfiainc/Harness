@@ -72,7 +72,7 @@ pub fn summarize_call(call: &ToolCall) -> String {
             }
             return Some(line);
         }
-        for key in ["path", "file_path", "pattern", "query", "url"] {
+        for key in ["path", "file_path", "pattern", "query", "url", "description"] {
             if let Some(Value::String(value)) = arguments.get(key) {
                 return Some(value.clone());
             }
@@ -247,6 +247,10 @@ mod tests {
             (ToolCall::new("bash", json!({"command": "ls\n  -la"})), "bash ls -la"),
             (ToolCall::new("read_files", json!({"paths": ["a", "b"]})), "read_files a, b"),
             (ToolCall::new("git_status", json!({})), "git_status"),
+            (
+                ToolCall::new("task", json!({"description": "find the parser", "prompt": "long"})),
+                "task find the parser",
+            ),
             (ToolCall::new("odd", json!({"flag": true})), "odd {\"flag\":true}"),
         ];
         for (call, expected) in cases {

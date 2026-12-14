@@ -54,7 +54,7 @@ async fn execute(cli: Cli) -> Result<()> {
             }
             chat::run(&app, &args.agent, args.prompt).await
         }
-        Command::Sessions => manage::sessions(&data_dir, cli.json).await,
+        Command::Sessions { all } => manage::sessions(&data_dir, all, cli.json).await,
         Command::Show { session } => manage::show(&data_dir, session, cli.json).await,
         Command::Checkpoints => manage::checkpoints(workspace, &data_dir, cli.json).await,
         Command::Rollback { checkpoint, force } => {

@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow};
 use harness_core::{RuntimeConfig, Session};
 use harness_runtime::{
     Agent, FileSessionStore, PermissionMode, Permissions, RuleAction, RunOptions, RunReport,
-    RuntimeError, SessionStore, Steering,
+    RuntimeError, SessionStore, Steering, builtin_subagents,
 };
 use harness_tools::{Workspace, standard_registry};
 use tokio::{signal, sync::broadcast::error::RecvError};
@@ -91,6 +91,9 @@ impl App {
         if !args.no_checkpoint {
             agent = agent.with_checkpoint_root(data_dir.join("checkpoints"));
         }
+        if !args.no_subagents {
+            agent = agent.with_subagents(builtin_subagents());
+        }
         if let Some(extra) = &args.append_system_prompt {
             agent = agent.with_prompt_section("Additional instructions", extra.clone());
         }
@@ -125,6 +128,9 @@ impl App {
 
     async fn latest_session(&self) -> Result<Option<Session>> {
         for summary in self.store.list().await?.into_iter().take(CONTINUE_SEARCH_LIMIT) {
+            if summary.parent_id.is_some() {
+                continue;
+            }
             let session = self.store.load(summary.id).await?;
             if session.workspace == self.workspace {
                 return Ok(Some(session));
@@ -144,7 +150,8 @@ impl App {
     ) -> Result<RunReport, RuntimeError> {
         let mut events = self.agent.subscribe();
         let cancellation = CancellationToken::new();
-        let options = RunOptions { cancellation: cancellation.clone(), steering };
+        let options =
+            RunOptions { cancellation: cancellation.clone(), steering, ..RunOptions::default() };
         let run = self.agent.run_with(session, prompt, options);
         tokio::pin!(run);
         let mut interrupted = false;

@@ -16,8 +16,11 @@ async fn open_store(data_dir: &Path) -> Result<FileSessionStore> {
         .with_context(|| format!("open session store at {}", data_dir.display()))
 }
 
-pub async fn sessions(data_dir: &Path, as_json: bool) -> Result<()> {
-    let sessions = open_store(data_dir).await?.list().await?;
+pub async fn sessions(data_dir: &Path, all: bool, as_json: bool) -> Result<()> {
+    let mut sessions = open_store(data_dir).await?.list().await?;
+    if !all {
+        sessions.retain(|session| session.parent_id.is_none());
+    }
     if as_json {
         let sessions = sessions
             .iter()
@@ -28,6 +31,7 @@ pub async fn sessions(data_dir: &Path, as_json: bool) -> Result<()> {
                     "status": session.status,
                     "updated_at": session.updated_at,
                     "message_count": session.message_count,
+                    "parent_id": session.parent_id,
                 })
             })
             .collect::<Vec<_>>();

@@ -197,3 +197,38 @@ fn doctor_reports_provider_configuration_as_json() {
     assert_eq!(mock["configured"], true);
     assert!(Path::new(report["workspace"].as_str().unwrap()).is_absolute());
 }
+
+#[test]
+fn delegated_sessions_are_hidden_from_the_default_listing() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("notes.txt"), "remember the milk").unwrap();
+    let script = json!([
+        {"tool_calls": [{"name": "task", "arguments": {
+            "description": "read the notes", "prompt": "What does notes.txt say?", "agent": "explore"
+        }}]},
+        {"tool_calls": [{"name": "read_file", "arguments": {"path": "notes.txt"}}]},
+        {"text": "It says: remember the milk.", "usage": {"input_tokens": 40, "output_tokens": 6}},
+        {"text": "Your notes say to remember the milk.", "usage": {"input_tokens": 9, "output_tokens": 4}}
+    ]);
+    let output =
+        sandbox.harness(Some(&script), &["--json", "run", "check my notes", "--provider", "mock"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(report["response"], "Your notes say to remember the milk.");
+    assert_eq!(report["usage"]["input_tokens"], 49, "sub-agent usage is included");
+
+    let listed: Value =
+        serde_json::from_str(&stdout(&sandbox.harness(None, &["--json", "sessions"]))).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let all: Value =
+        serde_json::from_str(&stdout(&sandbox.harness(None, &["--json", "sessions", "--all"])))
+            .unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert!(
+        all.as_array().unwrap().iter().any(|session| session["parent_id"] == report["session_id"])
+    );
+
+    let disabled = sandbox
+        .harness(Some(&script), &["run", "check my notes", "--provider", "mock", "--no-subagents"]);
+    assert!(stderr(&disabled).contains("unknown tool"), "{}", stderr(&disabled));
+}

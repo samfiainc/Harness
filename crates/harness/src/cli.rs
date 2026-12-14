@@ -38,7 +38,11 @@ pub enum Command {
     /// Start an interactive session (the default command).
     Chat(ChatArgs),
     /// List saved sessions, most recently updated first.
-    Sessions,
+    Sessions {
+        /// Include the sessions of sub-agents.
+        #[arg(long)]
+        all: bool,
+    },
     /// Display a saved session transcript.
     Show { session: SessionId },
     /// List per-run file checkpoints for this workspace.
@@ -92,6 +96,9 @@ pub struct AgentArgs {
     /// Disable the automatic per-run file checkpoint.
     #[arg(long)]
     pub no_checkpoint: bool,
+    /// Do not offer the model sub-agents to delegate to.
+    #[arg(long)]
+    pub no_subagents: bool,
     /// Append text to the system prompt.
     #[arg(long, value_name = "TEXT")]
     pub append_system_prompt: Option<String>,
