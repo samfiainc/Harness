@@ -839,7 +839,7 @@ mod tests {
     use super::*;
     use crate::{
         ApprovalChoice, ApprovalResponse, ChannelApprovalResponder, TranscriptEntry,
-        chrono_free_tests::unique_temp_dir,
+        test_support::unique_temp_dir,
     };
 
     struct Harness {

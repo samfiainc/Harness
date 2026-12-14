@@ -6,7 +6,7 @@ use harness_core::{RuntimeConfig, SessionId};
 use harness_provider::{AnthropicProvider, ModelProvider, OpenAiProvider, ScriptedProvider};
 use harness_runtime::{Agent, FileSessionStore, SessionStore};
 use harness_tools::standard_registry;
-use harness_tui::{ThemeName, TuiOptions};
+use harness_tui::{CheckpointCommands, ThemeName, TuiOptions};
 
 #[derive(Debug, Parser)]
 #[command(name = "harness-tui", version, about = "Interactive terminal interface for Harness")]
@@ -80,8 +80,11 @@ async fn execute(cli: Cli) -> Result<()> {
         max_output_tokens: cli.max_output_tokens.unwrap_or(16_384),
         ..RuntimeConfig::default()
     };
+    // Per-run file checkpoints back the /undo command.
+    let checkpoints = data_dir.join("checkpoints");
     let agent =
-        Agent::new(make_provider(cli.provider)?, store.clone(), standard_registry(), config);
+        Agent::new(make_provider(cli.provider)?, store.clone(), standard_registry(), config)
+            .with_checkpoint_root(&checkpoints);
     let session = match cli.session {
         Some(id) => store.load(id).await.with_context(|| format!("load session {id}"))?,
         None => agent.create_session(cli.workspace).await?,
@@ -90,7 +93,8 @@ async fn execute(cli: Cli) -> Result<()> {
         .with_theme(cli.theme)
         .with_data_dir(data_dir)
         .with_context_window(cli.context_window)
-        .with_mouse(!cli.no_mouse);
+        .with_mouse(!cli.no_mouse)
+        .with_command_handler(Arc::new(CheckpointCommands::new(checkpoints)));
     harness_tui::run(agent, session, options).await
 }
 

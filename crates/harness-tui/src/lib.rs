@@ -32,6 +32,7 @@ mod theme;
 mod tools;
 mod transcript;
 mod ui;
+mod undo;
 
 pub use app::{TuiOptions, run};
 pub use approval::{
@@ -57,9 +58,10 @@ pub use state::{
 pub use theme::{Theme, ThemeName, UnknownTheme};
 pub use transcript::{RenderStats, TranscriptView};
 pub use ui::draw;
+pub use undo::CheckpointCommands;
 
 #[cfg(test)]
-mod chrono_free_tests {
+mod test_support {
     /// A fresh, uniquely named directory under the system temp directory.
     pub(crate) fn unique_temp_dir(name: &str) -> std::path::PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
