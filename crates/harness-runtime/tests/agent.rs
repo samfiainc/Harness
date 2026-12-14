@@ -184,6 +184,50 @@ async fn cancellation_persists_exactly_one_terminal_event() {
     assert_eq!(store.load(session_id).await.unwrap().status, SessionStatus::Idle);
 }
 
+struct PendingHandshakeProvider;
+
+#[async_trait]
+impl ModelProvider for PendingHandshakeProvider {
+    fn id(&self) -> &str {
+        "pending-handshake"
+    }
+
+    async fn complete(
+        &self,
+        _: CompletionRequest,
+        _: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn cancellation_interrupts_provider_handshake() {
+    let temp = tempdir().unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let agent = Agent::new(
+        Arc::new(PendingHandshakeProvider),
+        store.clone(),
+        ToolRegistry::new(),
+        RuntimeConfig::default(),
+    );
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    let session_id = session.id;
+    let cancellation = CancellationToken::new();
+    let run_cancellation = cancellation.clone();
+    let task = tokio::spawn(async move {
+        agent.run(&mut session, "Wait for connection", run_cancellation).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    cancellation.cancel();
+    assert!(matches!(task.await.unwrap(), Err(RuntimeError::Cancelled)));
+    let events = store.events(session_id).await.unwrap();
+    assert!(matches!(
+        events.last().unwrap().kind,
+        EventKind::RunFinished { reason: FinishReason::Cancelled, .. }
+    ));
+}
+
 #[tokio::test]
 async fn provider_failure_is_observable_and_durable() {
     let temp = tempdir().unwrap();

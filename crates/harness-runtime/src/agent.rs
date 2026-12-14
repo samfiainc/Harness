@@ -181,7 +181,11 @@ impl Agent {
         run_id: RunId,
         cancellation: CancellationToken,
     ) -> Result<Completion, RuntimeError> {
-        let mut stream = self.provider.complete(request, cancellation.clone()).await?;
+        let mut stream = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
+            result = self.provider.complete(request, cancellation.clone()) => result?,
+        };
         let message_id = MessageId::new();
         let mut text = String::new();
         let mut tool_calls = Vec::new();
