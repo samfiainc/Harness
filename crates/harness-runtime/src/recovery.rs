@@ -1,9 +1,18 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
+use chrono::{DateTime, Utc};
 use harness_core::{
-    Event, EventKind, Message, Role, RunId, Session, SessionId, ToolCall, ToolCallId,
+    Event, EventId, EventKind, Message, Role, RunId, Session, SessionId, ToolCall, ToolCallId,
 };
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::{fs, io::AsyncWriteExt};
+
+pub const RECOVERY_MARKER_VERSION: u32 = 1;
+const RECOVERY_MARKER_FILE: &str = "recovery.json";
 
 /// The recovery action derived from the durable event log.
 ///
@@ -315,6 +324,175 @@ fn classify_active(run: ActiveRun) -> RecoveryAction {
     }
 }
 
+/// A versioned, durable record of a recovery decision.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryMarker {
+    pub version: u32,
+    pub recorded_at: DateTime<Utc>,
+    #[serde(flatten)]
+    pub plan: RecoveryPlan,
+}
+
+impl RecoveryMarker {
+    #[must_use]
+    pub fn new(plan: RecoveryPlan) -> Self {
+        Self { version: RECOVERY_MARKER_VERSION, recorded_at: Utc::now(), plan }
+    }
+
+    /// A marker is stale once the session has appended another event.
+    #[must_use]
+    pub fn is_current(&self, session_id: SessionId, through_sequence: u64) -> bool {
+        self.version == RECOVERY_MARKER_VERSION
+            && self.plan.is_current(session_id, through_sequence)
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum RecoveryError {
+    #[error("recovery marker I/O failed for {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("recovery marker serialization failed for {path}: {source}")]
+    Serialization {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("unsupported recovery marker version: {0}")]
+    UnsupportedVersion(u32),
+    #[error("recovery marker belongs to session {actual}, expected {expected}")]
+    SessionMismatch { expected: SessionId, actual: SessionId },
+}
+
+impl RecoveryError {
+    fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Self::Io { path: path.into(), source }
+    }
+
+    fn serialization(path: impl Into<PathBuf>, source: serde_json::Error) -> Self {
+        Self::Serialization { path: path.into(), source }
+    }
+}
+
+/// File-backed recovery markers colocated with file-backed sessions.
+///
+/// Every save writes and syncs a unique temporary file before atomically renaming
+/// it over `recovery.json`. Orphaned temporary files from a crash are ignored.
+#[derive(Clone, Debug)]
+pub struct RecoveryMarkerStore {
+    root: PathBuf,
+}
+
+impl RecoveryMarkerStore {
+    pub async fn new(root: impl Into<PathBuf>) -> Result<Self, RecoveryError> {
+        let root = root.into();
+        fs::create_dir_all(&root).await.map_err(|error| RecoveryError::io(&root, error))?;
+        Ok(Self { root })
+    }
+
+    /// Classifies and durably records the current recovery plan in one operation.
+    pub async fn record(
+        &self,
+        session: &Session,
+        events: &[Event],
+    ) -> Result<RecoveryMarker, RecoveryError> {
+        let marker = RecoveryMarker::new(RecoveryPlan::classify(session, events));
+        self.save(&marker).await?;
+        Ok(marker)
+    }
+
+    pub async fn save(&self, marker: &RecoveryMarker) -> Result<(), RecoveryError> {
+        if marker.version != RECOVERY_MARKER_VERSION {
+            return Err(RecoveryError::UnsupportedVersion(marker.version));
+        }
+        let directory = self.session_dir(marker.plan.session_id);
+        fs::create_dir_all(&directory)
+            .await
+            .map_err(|error| RecoveryError::io(&directory, error))?;
+        let path = directory.join(RECOVERY_MARKER_FILE);
+        let temporary = directory
+            .join(format!(".{RECOVERY_MARKER_FILE}.{}.tmp", EventId::new().into_uuid().simple()));
+        let mut bytes = serde_json::to_vec_pretty(marker)
+            .map_err(|error| RecoveryError::serialization(&path, error))?;
+        bytes.push(b'\n');
+
+        let result = async {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .await
+                .map_err(|error| RecoveryError::io(&temporary, error))?;
+            file.write_all(&bytes).await.map_err(|error| RecoveryError::io(&temporary, error))?;
+            file.sync_all().await.map_err(|error| RecoveryError::io(&temporary, error))?;
+            drop(file);
+            fs::rename(&temporary, &path).await.map_err(|error| RecoveryError::io(&path, error))?;
+            sync_directory(&directory).await
+        }
+        .await;
+
+        if result.is_err() {
+            // Cleanup is best-effort and must not hide the original failure. A
+            // leftover uniquely named temporary file is never loaded as a marker.
+            let _ = fs::remove_file(&temporary).await;
+        }
+        result
+    }
+
+    /// Loads a marker, returning `None` only when the canonical file is absent.
+    /// Corrupt, mismatched, and unsupported markers are errors rather than idle sessions.
+    pub async fn load(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<RecoveryMarker>, RecoveryError> {
+        let path = self.session_dir(session_id).join(RECOVERY_MARKER_FILE);
+        let bytes = match fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(RecoveryError::io(path, error)),
+        };
+        let marker: RecoveryMarker = serde_json::from_slice(&bytes)
+            .map_err(|error| RecoveryError::serialization(path, error))?;
+        if marker.version != RECOVERY_MARKER_VERSION {
+            return Err(RecoveryError::UnsupportedVersion(marker.version));
+        }
+        if marker.plan.session_id != session_id {
+            return Err(RecoveryError::SessionMismatch {
+                expected: session_id,
+                actual: marker.plan.session_id,
+            });
+        }
+        Ok(Some(marker))
+    }
+
+    /// Removes a resolved marker. Callers should only remove markers whose plan
+    /// sequence still matches the event log they processed.
+    pub async fn remove(&self, session_id: SessionId) -> Result<bool, RecoveryError> {
+        let directory = self.session_dir(session_id);
+        let path = directory.join(RECOVERY_MARKER_FILE);
+        match fs::remove_file(&path).await {
+            Ok(()) => {
+                sync_directory(&directory).await?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(RecoveryError::io(path, error)),
+        }
+    }
+
+    fn session_dir(&self, session_id: SessionId) -> PathBuf {
+        self.root.join(session_id.into_uuid().simple().to_string())
+    }
+}
+
+async fn sync_directory(path: &Path) -> Result<(), RecoveryError> {
+    let directory = fs::File::open(path).await.map_err(|error| RecoveryError::io(path, error))?;
+    directory.sync_all().await.map_err(|error| RecoveryError::io(path, error))
+}
+
 #[cfg(test)]
 mod tests {
     use harness_core::{EventKind, FinishReason, Message, Session, ToolResult, Usage};
@@ -499,5 +677,95 @@ mod tests {
             RecoveryPlan::classify(&session, &events).action,
             RecoveryAction::RequiresUserDecision { run_id: Some(id), .. } if id == run_id
         ));
+    }
+
+    #[tokio::test]
+    async fn markers_survive_reopening_and_can_be_resolved() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RecoveryMarkerStore::new(temp.path()).await.unwrap();
+        let session = session();
+        let recorded = store.record(&session, &[]).await.unwrap();
+        assert!(recorded.is_current(session.id, 0));
+        assert!(!recorded.is_current(session.id, 1));
+
+        let reopened = RecoveryMarkerStore::new(temp.path()).await.unwrap();
+        assert_eq!(reopened.load(session.id).await.unwrap(), Some(recorded));
+        assert!(reopened.remove(session.id).await.unwrap());
+        assert!(!reopened.remove(session.id).await.unwrap());
+        assert_eq!(reopened.load(session.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn crashed_replacement_preserves_the_previous_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RecoveryMarkerStore::new(temp.path()).await.unwrap();
+        let session = session();
+        let original = RecoveryMarker::new(RecoveryPlan::classify(&session, &[]));
+        store.save(&original).await.unwrap();
+
+        let crashed_write =
+            store.session_dir(session.id).join(format!(".{RECOVERY_MARKER_FILE}.crashed.tmp"));
+        fs::write(&crashed_write, b"{\"version\":1,\"recorded_at\":").await.unwrap();
+
+        let reopened = RecoveryMarkerStore::new(temp.path()).await.unwrap();
+        assert_eq!(reopened.load(session.id).await.unwrap(), Some(original));
+
+        let replacement = RecoveryMarker::new(RecoveryPlan {
+            session_id: session.id,
+            through_sequence: 9,
+            action: RecoveryAction::RequiresUserDecision {
+                run_id: None,
+                reason: "inspect the workspace".into(),
+            },
+        });
+        reopened.save(&replacement).await.unwrap();
+        assert_eq!(reopened.load(session.id).await.unwrap(), Some(replacement));
+    }
+
+    #[tokio::test]
+    async fn crashed_first_write_has_no_visible_partial_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RecoveryMarkerStore::new(temp.path()).await.unwrap();
+        let session = session();
+        let directory = store.session_dir(session.id);
+        fs::create_dir_all(&directory).await.unwrap();
+        fs::write(directory.join(format!(".{RECOVERY_MARKER_FILE}.crashed.tmp")), b"{")
+            .await
+            .unwrap();
+
+        assert_eq!(store.load(session.id).await.unwrap(), None);
+        let marker = RecoveryMarker::new(RecoveryPlan::classify(&session, &[]));
+        store.save(&marker).await.unwrap();
+        assert_eq!(store.load(session.id).await.unwrap(), Some(marker));
+    }
+
+    #[tokio::test]
+    async fn corrupt_mismatched_and_unsupported_markers_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RecoveryMarkerStore::new(temp.path()).await.unwrap();
+        let session = session();
+        let directory = store.session_dir(session.id);
+        fs::create_dir_all(&directory).await.unwrap();
+        let path = directory.join(RECOVERY_MARKER_FILE);
+
+        fs::write(&path, b"{\"version\":1").await.unwrap();
+        assert!(matches!(store.load(session.id).await, Err(RecoveryError::Serialization { .. })));
+
+        let other_session = Session::new("/workspace".into(), "mock");
+        let other = RecoveryMarker::new(RecoveryPlan::classify(&other_session, &[]));
+        fs::write(&path, serde_json::to_vec(&other).unwrap()).await.unwrap();
+        assert!(matches!(
+            store.load(session.id).await,
+            Err(RecoveryError::SessionMismatch { expected, .. }) if expected == session.id
+        ));
+
+        let mut unsupported = RecoveryMarker::new(RecoveryPlan::classify(&session, &[]));
+        unsupported.version = RECOVERY_MARKER_VERSION + 1;
+        assert!(matches!(
+            store.save(&unsupported).await,
+            Err(RecoveryError::UnsupportedVersion(_))
+        ));
+        fs::write(&path, serde_json::to_vec(&unsupported).unwrap()).await.unwrap();
+        assert!(matches!(store.load(session.id).await, Err(RecoveryError::UnsupportedVersion(_))));
     }
 }

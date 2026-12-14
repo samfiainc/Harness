@@ -13,5 +13,8 @@ pub use agent::{Agent, RunReport};
 pub use error::RuntimeError;
 pub use file_store::FileSessionStore;
 pub use memory_store::MemoryStore;
-pub use recovery::{PendingApproval, RecoveryAction, RecoveryPlan};
+pub use recovery::{
+    PendingApproval, RECOVERY_MARKER_VERSION, RecoveryAction, RecoveryError, RecoveryMarker,
+    RecoveryMarkerStore, RecoveryPlan,
+};
 pub use store::{SessionStore, SessionSummary, StoreError};
