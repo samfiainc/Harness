@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     CompletionRequest, ModelCatalog, ModelProvider, ModelSpec, ProviderError, ProviderErrorKind,
     ProviderId, ProviderStateSink, ProviderStream, ReasoningControl, StopReason, StreamEvent,
-    TopEffort, http, provider_state,
+    TopEffort, http, image, provider_state,
 };
 
 /// Key of this adapter's entry in a message's provider state.
@@ -198,12 +198,35 @@ fn request_body(
     catalog: &ModelCatalog,
 ) -> Result<Value, ProviderError> {
     let spec = model_spec(catalog, &request.model);
+    image::validate(request, &image::GEMINI, spec)?;
+    // Function responses can carry images from Gemini 3 on. A model the
+    // catalog does not know is assumed to be current unless its name says 2.x.
+    let bare_model = request.model.strip_prefix("models/").unwrap_or(&request.model);
+    let multimodal_responses = match spec.map(|spec| spec.reasoning_control) {
+        Some(ReasoningControl::Effort { .. }) => true,
+        Some(_) => false,
+        None => !bare_model.starts_with("gemini-2.") && !bare_model.starts_with("gemini-1."),
+    };
     let mut system = Vec::new();
-    let mut contents = Vec::new();
+    let mut contents: Vec<Value> = Vec::new();
+    // Whether the newest content holds nothing but function responses.
+    let mut responses_open = false;
     for message in &request.messages {
         if message.role == Role::System {
             system.push(message.text());
+        } else if message.role == Role::Tool {
+            // The results of one model turn's parallel calls belong in a
+            // single user content, after all of the calls; interleaving them
+            // is rejected.
+            // <https://aistudio.google.com/docs/thought-signatures?generate-content=true#faqs>
+            let part = function_response_json(message, multimodal_responses)?;
+            match contents.last_mut().and_then(|content| content.get_mut("parts")) {
+                Some(Value::Array(parts)) if responses_open => parts.push(part),
+                _ => contents.push(json!({ "role": "user", "parts": [part] })),
+            }
+            responses_open = true;
         } else {
+            responses_open = false;
             // Gemini 3 and 4 validate thought signatures on function calls.
             let signatures_required = matches!(
                 spec.map(|spec| spec.reasoning_control),
@@ -352,39 +375,62 @@ fn message_json(
             }
             Ok(json!({ "role": "model", "parts": parts }))
         }
-        Role::Tool => {
-            let call_id = message.tool_call_id.as_ref().ok_or_else(|| {
-                ProviderError::new(
-                    ProviderErrorKind::InvalidRequest,
-                    "tool message has no tool_call_id",
-                )
-            })?;
-            let name =
-                message.name.as_deref().filter(|name| !name.is_empty()).ok_or_else(|| {
-                    ProviderError::new(
-                        ProviderErrorKind::InvalidRequest,
-                        "tool message has no name",
-                    )
-                })?;
-            Ok(json!({
-                "role": "user",
-                "parts": [{
-                    "functionResponse": {
-                        "id": call_id,
-                        "name": name,
-                        "response": { "result": message.text() },
-                    }
-                }],
-            }))
+        Role::Tool => Ok(json!({
+            "role": "user",
+            "parts": [function_response_json(message, false)?],
+        })),
+    }
+}
+
+/// The `functionResponse` part for one tool message.
+///
+/// Images go in the response's nested `parts` as `inlineData`, which Gemini
+/// 3 and later accept for PNG, JPEG and WebP. Where the model or the format
+/// does not allow that, the image is left out and the response says so,
+/// because a failed request would lose the whole tool result.
+/// <https://aistudio.google.com/docs/function-calling?generate-content=true#multimodal>
+fn function_response_json(message: &Message, multimodal: bool) -> Result<Value, ProviderError> {
+    let call_id = message.tool_call_id.as_ref().ok_or_else(|| {
+        ProviderError::new(ProviderErrorKind::InvalidRequest, "tool message has no tool_call_id")
+    })?;
+    let name = message.name.as_deref().filter(|name| !name.is_empty()).ok_or_else(|| {
+        ProviderError::new(ProviderErrorKind::InvalidRequest, "tool message has no name")
+    })?;
+    let mut images = Vec::new();
+    let mut omitted = 0_usize;
+    for part in &message.content {
+        if let ContentPart::Image { media_type, data } = part {
+            let media_type = image::media_type(media_type, data);
+            if multimodal && image::GEMINI_FUNCTION_RESPONSE_TYPES.contains(&media_type.as_str()) {
+                images.push(json!({ "inlineData": { "mimeType": media_type, "data": data } }));
+            } else {
+                omitted += 1;
+            }
         }
     }
+    let mut response = json!({ "result": message.text() });
+    if omitted > 0 {
+        tracing::warn!(
+            tool = name,
+            omitted,
+            "model does not accept these images in a function response; they were left out"
+        );
+        response["omitted_images"] =
+            json!(format!("{omitted} image(s) from this tool could not be passed to the model"));
+    }
+    let mut function_response = json!({ "id": call_id, "name": name, "response": response });
+    if !images.is_empty() {
+        function_response["parts"] = Value::Array(images);
+    }
+    Ok(json!({ "functionResponse": function_response }))
 }
 
 fn content_json(part: &ContentPart) -> Value {
     match part {
         ContentPart::Text { text } => json!({ "text": text }),
+        // <https://aistudio.google.com/docs/image-understanding?generate-content=true>
         ContentPart::Image { media_type, data } => json!({
-            "inlineData": { "mimeType": media_type, "data": data }
+            "inlineData": { "mimeType": image::media_type(media_type, data), "data": data }
         }),
     }
 }
@@ -754,6 +800,121 @@ fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> P
     );
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::image::test_images::{GIF, PNG};
+
+    fn image(media_type: &str, data: &str) -> ContentPart {
+        ContentPart::Image { media_type: media_type.into(), data: data.into() }
+    }
+
+    fn body(model: &str, messages: Vec<Message>) -> Result<Value, ProviderError> {
+        request_body(
+            &CompletionRequest::new(model, messages),
+            &BTreeMap::new(),
+            &ModelCatalog::built_in(),
+        )
+    }
+
+    fn calls() -> Message {
+        Message::assistant("").with_tool_calls(vec![
+            ToolCall { id: "c1".into(), name: "screenshot".into(), arguments: json!({}) },
+            ToolCall { id: "c2".into(), name: "read_file".into(), arguments: json!({}) },
+        ])
+    }
+
+    #[test]
+    fn images_are_inline_data_and_parallel_results_share_one_content() {
+        let mut user = Message::user("Describe");
+        user.content.push(image("image/png", PNG));
+        let mut shot = Message::tool("c1".into(), "screenshot", "captured");
+        shot.content.push(image("image/png", PNG));
+        let body = body(
+            "gemini-4-neon",
+            vec![
+                user,
+                calls(),
+                shot,
+                Message::tool("c2".into(), "read_file", "text"),
+                Message::user("next"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            body["contents"][0],
+            json!({"role": "user", "parts": [
+                {"text": "Describe"},
+                {"inlineData": {"mimeType": "image/png", "data": PNG}},
+            ]})
+        );
+        // Both results of the turn travel together, after both calls.
+        assert_eq!(
+            body["contents"][2],
+            json!({"role": "user", "parts": [
+                {"functionResponse": {
+                    "id": "c1",
+                    "name": "screenshot",
+                    "response": {"result": "captured"},
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": PNG}}],
+                }},
+                {"functionResponse": {"id": "c2", "name": "read_file", "response": {"result": "text"}}},
+            ]})
+        );
+        assert_eq!(body["contents"][3], json!({"role": "user", "parts": [{"text": "next"}]}));
+        assert_eq!(body["contents"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn images_a_function_response_cannot_carry_are_left_out_with_a_note() {
+        let mut shot = Message::tool("c1".into(), "screenshot", "captured");
+        shot.content.push(image("image/png", PNG));
+        // Gemini 2.5 takes no images in function responses.
+        let old =
+            body("gemini-2.5-flash", vec![Message::user("go"), calls(), shot.clone()]).unwrap();
+        assert_eq!(
+            old["contents"][2]["parts"][0]["functionResponse"],
+            json!({
+                "id": "c1",
+                "name": "screenshot",
+                "response": {
+                    "result": "captured",
+                    "omitted_images": "1 image(s) from this tool could not be passed to the model",
+                },
+            })
+        );
+        // Gemini 3 and later take PNG, JPEG and WebP there, not GIF... which
+        // Gemini does not accept as image input at all.
+        let mut gif = Message::tool("c1".into(), "screenshot", "captured");
+        gif.content.push(image("image/gif", GIF));
+        let error = body("gemini-4-neon", vec![Message::user("go"), calls(), gif]).unwrap_err();
+        assert!(error.message.contains("Gemini does not accept `image/gif`"), "{error}");
+        // HEIC is valid input but not valid inside a function response.
+        let mut heic = Message::tool("c1".into(), "screenshot", "captured");
+        heic.content.push(image("image/heic", "AAAA"));
+        let new = body("gemini-4-neon", vec![Message::user("go"), calls(), heic]).unwrap();
+        let response = &new["contents"][2]["parts"][0]["functionResponse"];
+        assert!(response.get("parts").is_none());
+        assert!(response["response"]["omitted_images"].is_string());
+    }
+
+    #[test]
+    fn tool_messages_still_need_an_id_and_a_name() {
+        let mut unnamed = Message::tool("c1".into(), "screenshot", "x");
+        unnamed.name = None;
+        assert_eq!(
+            body("gemini-4-neon", vec![unnamed]).unwrap_err().kind,
+            ProviderErrorKind::InvalidRequest
+        );
+        let mut no_id = Message::tool("c1".into(), "screenshot", "x");
+        no_id.tool_call_id = None;
+        assert_eq!(
+            body("gemini-4-neon", vec![no_id]).unwrap_err().kind,
+            ProviderErrorKind::InvalidRequest
+        );
+    }
 }
 
 #[cfg(test)]

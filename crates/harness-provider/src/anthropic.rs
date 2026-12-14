@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     CompletionRequest, ModelCatalog, ModelOption, ModelProvider, ModelSpec, ProviderError,
     ProviderErrorKind, ProviderId, ProviderStateSink, ProviderStream, RateLimitTracker,
-    ReasoningControl, StopReason, StreamEvent, TopEffort, http, provider_state,
+    ReasoningControl, StopReason, StreamEvent, TopEffort, http, image, provider_state,
     tool_args::{MAX_TOOL_ARGUMENT_BYTES, parse_tool_arguments},
 };
 
@@ -308,6 +308,7 @@ fn prepare(
     mismatch: ThinkingMismatch,
 ) -> Result<Prepared, ProviderError> {
     let spec = catalog.find_for_provider(ProviderId::Anthropic, &request.model);
+    image::validate(request, &image::ANTHROPIC, spec)?;
     let thinking = thinking_for(request, spec);
     let mut betas = Vec::new();
     let mut system = Vec::new();
@@ -548,9 +549,14 @@ fn content_json(part: &ContentPart) -> Option<Value> {
     match part {
         ContentPart::Text { text } if text.is_empty() => None,
         ContentPart::Text { text } => Some(json!({"type":"text","text":text})),
+        // <https://platform.claude.com/docs/en/build-with-claude/vision>
         ContentPart::Image { media_type, data } => Some(json!({
             "type": "image",
-            "source": {"type":"base64","media_type":media_type,"data":data},
+            "source": {
+                "type": "base64",
+                "media_type": image::media_type(media_type, data),
+                "data": data,
+            },
         })),
     }
 }
@@ -1046,6 +1052,102 @@ fn stream_error(value: &Value) -> ProviderError {
         kind,
         format!("Anthropic stream error: {}", error_text(error_type, message, request_id)),
     )
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::image::test_images::{JPEG, PNG};
+
+    fn image(media_type: &str, data: &str) -> ContentPart {
+        ContentPart::Image { media_type: media_type.into(), data: data.into() }
+    }
+
+    #[test]
+    fn user_and_tool_result_images_become_base64_source_blocks() {
+        let mut user = Message::user("What is this?");
+        user.content.push(image("image/png", PNG));
+        let mut tool = Message::tool("toolu_1".into(), "screenshot", "captured");
+        // Mislabelled by the tool: the bytes are a JPEG.
+        tool.content.push(image("image/png", JPEG));
+        let call =
+            ToolCall { id: "toolu_1".into(), name: "screenshot".into(), arguments: json!({}) };
+        let request = CompletionRequest::new(
+            "claude-opus-5-5",
+            vec![user, Message::assistant("").with_tool_calls(vec![call]), tool],
+        );
+        let body = request_body(&request, PromptCaching::Disabled).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "What is this?"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}},
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "screenshot", "input": {}},
+                ]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "is_error": false,
+                    "content": [
+                        {"type": "text", "text": "captured"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": JPEG}},
+                    ],
+                }]},
+            ])
+        );
+    }
+
+    #[test]
+    fn bad_images_fail_before_any_request_is_made() {
+        let with = |part: ContentPart| {
+            let mut user = Message::user("look");
+            user.content.push(part);
+            request_body(
+                &CompletionRequest::new("claude-opus-5-5", vec![user]),
+                PromptCaching::Disabled,
+            )
+        };
+        let unsupported = with(image("image/bmp", "AAAA")).unwrap_err();
+        assert_eq!(unsupported.kind, ProviderErrorKind::InvalidRequest);
+        assert!(
+            unsupported.message.contains("Anthropic does not accept `image/bmp`"),
+            "{unsupported}"
+        );
+
+        let malformed = with(image("image/png", "not base64!")).unwrap_err();
+        assert!(malformed.message.contains("base64 data"), "{malformed}");
+
+        let oversized = with(image("image/png", &"A".repeat(11 * 1024 * 1024))).unwrap_err();
+        assert!(oversized.message.contains("10.0 MB per image"), "{oversized}");
+    }
+
+    #[test]
+    fn a_model_without_vision_is_refused() {
+        use crate::{ModelCapabilities, ModelLimits};
+        let text_only = ModelSpec::new(
+            "claude-text",
+            ProviderId::Anthropic,
+            "claude-text",
+            ModelCapabilities {
+                tools: true,
+                vision: false,
+                reasoning: false,
+                streaming_usage: true,
+            },
+            ModelLimits { context_tokens: 100_000, max_output_tokens: 4_096 },
+        );
+        let catalog = ModelCatalog::built_in().with_models([text_only]);
+        let mut user = Message::user("look");
+        user.content.push(image("image/png", PNG));
+        let request = CompletionRequest::new("claude-text", vec![user]);
+        let error = prepare(&request, PromptCaching::Disabled, &catalog, ThinkingMismatch::Unset)
+            .unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(error.message.contains("`claude-text` does not accept image input"), "{error}");
+    }
 }
 
 #[cfg(test)]

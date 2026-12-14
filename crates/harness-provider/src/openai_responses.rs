@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     CompletionRequest, ModelCatalog, ModelOption, ModelProvider, ProviderError, ProviderErrorKind,
     ProviderId, ProviderStateSink, ProviderStream, RateLimitTracker, ReasoningControl, StopReason,
-    StreamEvent, TopEffort, http, provider_state,
+    StreamEvent, TopEffort, http, image, provider_state,
 };
 
 /// Key of this adapter's entry in a message's provider state.
@@ -143,6 +143,7 @@ fn request_body(
     catalog: &ModelCatalog,
 ) -> Result<Value, ProviderError> {
     let spec = catalog.find_for_provider(ProviderId::OpenAi, &request.model);
+    image::validate(request, &image::OPENAI, spec)?;
     let mut input = Vec::new();
     for message in &request.messages {
         append_message(&mut input, message)?;
@@ -260,22 +261,29 @@ fn append_message(input: &mut Vec<Value>, message: &Message) -> Result<(), Provi
             }));
         }
         Role::Tool => {
-            if message.content.iter().any(|part| !matches!(part, ContentPart::Text { .. })) {
-                return Err(ProviderError::new(
-                    ProviderErrorKind::InvalidRequest,
-                    "tool output images are not supported",
-                ));
-            }
             let call_id = message.tool_call_id.as_ref().ok_or_else(|| {
                 ProviderError::new(
                     ProviderErrorKind::InvalidRequest,
                     "tool message has no tool_call_id",
                 )
             })?;
+            // The output of a function call is a string or, for functions
+            // that return images, an array of `input_text` and `input_image`.
+            // <https://developers.openai.com/api/docs/guides/function-calling>
+            let output = if image::has_images(message) {
+                message
+                    .content
+                    .iter()
+                    .filter(|part| !matches!(part, ContentPart::Text { text } if text.is_empty()))
+                    .map(|part| input_content_json(part, Role::User))
+                    .collect::<Result<Value, _>>()?
+            } else {
+                json!(message.text())
+            };
             input.push(json!({
                 "type": "function_call_output",
                 "call_id": call_id,
-                "output": message.text(),
+                "output": output,
             }));
         }
     }
@@ -378,7 +386,7 @@ fn input_content_json(part: &ContentPart, role: Role) -> Result<Value, ProviderE
         ContentPart::Text { text } => Ok(json!({"type": "input_text", "text": text})),
         ContentPart::Image { media_type, data } if role == Role::User => Ok(json!({
             "type": "input_image",
-            "image_url": format!("data:{media_type};base64,{data}"),
+            "image_url": format!("data:{};base64,{data}", image::media_type(media_type, data)),
         })),
         ContentPart::Image { .. } => Err(ProviderError::new(
             ProviderErrorKind::InvalidRequest,
@@ -791,6 +799,61 @@ fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> P
     );
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::image::test_images::{JPEG, PNG};
+
+    fn image(media_type: &str, data: &str) -> ContentPart {
+        ContentPart::Image { media_type: media_type.into(), data: data.into() }
+    }
+
+    #[test]
+    fn user_images_are_input_images_and_tool_images_join_the_function_output() {
+        let mut user = Message::user("What changed?");
+        user.content.push(image("image/png", PNG));
+        let mut tool = Message::tool("call_1".into(), "screenshot", "after the click");
+        tool.content.push(image("image/png", JPEG));
+        let mut image_only = Message::tool("call_2".into(), "screenshot", "");
+        image_only.content.push(image("image/png", PNG));
+        let request = CompletionRequest::new("gpt-6.2-sol", vec![user, tool, image_only]);
+        let body = request_body(&request, &ModelCatalog::built_in()).unwrap();
+        assert_eq!(
+            body["input"],
+            json!([
+                {"role": "user", "content": [
+                    {"type": "input_text", "text": "What changed?"},
+                    {"type": "input_image", "image_url": format!("data:image/png;base64,{PNG}")},
+                ]},
+                {"type": "function_call_output", "call_id": "call_1", "output": [
+                    {"type": "input_text", "text": "after the click"},
+                    {"type": "input_image", "image_url": format!("data:image/jpeg;base64,{JPEG}")},
+                ]},
+                {"type": "function_call_output", "call_id": "call_2", "output": [
+                    {"type": "input_image", "image_url": format!("data:image/png;base64,{PNG}")},
+                ]},
+            ])
+        );
+    }
+
+    #[test]
+    fn text_only_tool_output_stays_a_string_and_bad_images_are_rejected() {
+        let tool = Message::tool("call_1".into(), "read_file", "contents");
+        let body =
+            request_body(&CompletionRequest::new("gpt-4.1", vec![tool]), &ModelCatalog::built_in())
+                .unwrap();
+        assert_eq!(body["input"][0]["output"], "contents");
+
+        let mut user = Message::user("look");
+        user.content.push(image("image/tiff", "AAAA"));
+        let error =
+            request_body(&CompletionRequest::new("gpt-4.1", vec![user]), &ModelCatalog::built_in())
+                .unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(error.message.contains("OpenAI does not accept `image/tiff`"), "{error}");
+    }
 }
 
 #[cfg(test)]

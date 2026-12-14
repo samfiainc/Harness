@@ -14,6 +14,7 @@ mod error;
 mod fallback;
 mod gemini;
 mod http;
+mod image;
 mod mock;
 mod ollama;
 mod openai;

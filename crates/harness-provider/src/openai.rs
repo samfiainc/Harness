@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     CompletionRequest, ModelCatalog, ModelOption, ModelProvider, ModelSpec, ProviderError,
     ProviderErrorKind, ProviderId, ProviderStream, RateLimitTracker, ReasoningControl, StopReason,
-    StreamEvent, TopEffort, http,
+    StreamEvent, TopEffort, http, image,
     tool_args::{MAX_TOOL_ARGUMENT_BYTES, parse_tool_arguments},
 };
 
@@ -172,11 +172,16 @@ impl OpenAiProvider {
         format!("{}/chat/completions", self.base_url)
     }
 
-    fn body_options(&self, request: &CompletionRequest) -> BodyOptions {
-        let spec = self
-            .catalog
+    /// The catalog entry of the requested model, when this server's models
+    /// are described by a catalog.
+    fn model_spec(&self, request: &CompletionRequest) -> Option<&ModelSpec> {
+        self.catalog
             .as_ref()
-            .and_then(|catalog| catalog.find_for_provider(ProviderId::OpenAi, &request.model));
+            .and_then(|catalog| catalog.find_for_provider(ProviderId::OpenAi, &request.model))
+    }
+
+    fn body_options(&self, request: &CompletionRequest) -> BodyOptions {
+        let spec = self.model_spec(request);
         let unknown_models_reason = self.reasoning_effort.unwrap_or(self.official);
         BodyOptions {
             max_tokens_param: self.max_tokens_param,
@@ -253,6 +258,7 @@ impl ModelProvider for OpenAiProvider {
         if cancellation.is_cancelled() {
             return Err(ProviderError::cancelled());
         }
+        image::validate(&request, &image::OPENAI, self.model_spec(&request))?;
         let body = request_body(&request, self.body_options(&request))?;
         let mut builder =
             self.client.post(self.endpoint()).header(header::ACCEPT, "text/event-stream");
@@ -287,7 +293,37 @@ impl ModelProvider for OpenAiProvider {
 }
 
 fn request_body(request: &CompletionRequest, options: BodyOptions) -> Result<Value, ProviderError> {
-    let messages = request.messages.iter().map(message_json).collect::<Result<Vec<_>, _>>()?;
+    let mut messages = Vec::with_capacity(request.messages.len());
+    // A `tool` message carries text only. Images a tool returned follow the
+    // run of tool messages in one user message, after every result of the
+    // assistant turn, so the tool messages stay adjacent to their calls.
+    let mut tool_images = Vec::new();
+    for message in &request.messages {
+        if message.role != Role::Tool && !tool_images.is_empty() {
+            messages.push(json!({"role": "user", "content": std::mem::take(&mut tool_images)}));
+        }
+        messages.push(message_json(message)?);
+        if message.role == Role::Tool && image::has_images(message) {
+            tool_images.push(json!({
+                "type": "text",
+                "text": format!(
+                    "Image output of tool `{}` (call {}):",
+                    message.name.as_deref().unwrap_or("unknown"),
+                    message.tool_call_id.as_ref().map_or("unknown", |id| id.0.as_str()),
+                ),
+            }));
+            tool_images.extend(
+                message
+                    .content
+                    .iter()
+                    .filter(|part| matches!(part, ContentPart::Image { .. }))
+                    .map(content_json),
+            );
+        }
+    }
+    if !tool_images.is_empty() {
+        messages.push(json!({"role": "user", "content": tool_images}));
+    }
     let tools = request.tools.iter().map(tool_json).collect::<Vec<_>>();
     let mut body = json!({
         "model": request.model,
@@ -336,6 +372,10 @@ fn message_json(message: &Message) -> Result<Value, ProviderError> {
     {
         // An assistant turn that only calls tools has no content at all.
         Value::Null
+    } else if message.role == Role::Tool && has_image && message.text().trim().is_empty() {
+        // Servers reject an empty tool result; the image itself follows in a
+        // user message.
+        json!("The tool returned an image; it is attached in the next message.")
     } else {
         // Plain strings are accepted by every compatible server; content-part
         // arrays are not.
@@ -368,9 +408,12 @@ fn message_json(message: &Message) -> Result<Value, ProviderError> {
 fn content_json(part: &ContentPart) -> Value {
     match part {
         ContentPart::Text { text } => json!({"type":"text","text":text}),
+        // <https://developers.openai.com/api/docs/guides/images-vision>
         ContentPart::Image { media_type, data } => json!({
             "type": "image_url",
-            "image_url": { "url": format!("data:{media_type};base64,{data}") }
+            "image_url": {
+                "url": format!("data:{};base64,{data}", image::media_type(media_type, data))
+            }
         }),
     }
 }
@@ -724,6 +767,130 @@ fn api_error(
         ProviderError::new(kind, format!("{provider} HTTP {}: {message}", status.as_u16()));
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::image::test_images::{JPEG, PNG};
+
+    fn image(media_type: &str, data: &str) -> ContentPart {
+        ContentPart::Image { media_type: media_type.into(), data: data.into() }
+    }
+
+    fn options() -> BodyOptions {
+        BodyOptions {
+            max_tokens_param: MaxTokensParam::MaxTokens,
+            stream_usage: false,
+            reasoning_effort: None,
+            send_temperature: true,
+        }
+    }
+
+    fn call(id: &str) -> ToolCall {
+        ToolCall { id: id.into(), name: "screenshot".into(), arguments: json!({}) }
+    }
+
+    #[test]
+    fn user_images_are_data_urls_and_tool_images_follow_the_tool_messages() {
+        let mut user = Message::user("Compare these");
+        user.content.push(image("image/jpg", JPEG));
+        let mut first = Message::tool("call_1".into(), "screenshot", "left window");
+        first.content.push(image("image/png", PNG));
+        let mut second = Message::tool("call_2".into(), "screenshot", "");
+        second.content.push(image("image/png", PNG));
+        let request = CompletionRequest::new(
+            "gpt-4.1",
+            vec![
+                user,
+                Message::assistant("").with_tool_calls(vec![call("call_1"), call("call_2")]),
+                first,
+                second,
+                Message::user("Which is wider?"),
+            ],
+        );
+        let png_url = format!("data:image/png;base64,{PNG}");
+        let body = request_body(&request, options()).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Compare these"},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{JPEG}")}},
+                ]},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}},
+                ]},
+                // Both tool messages stay adjacent to the assistant turn.
+                {"role": "tool", "content": "left window", "tool_call_id": "call_1"},
+                {
+                    "role": "tool",
+                    "content": "The tool returned an image; it is attached in the next message.",
+                    "tool_call_id": "call_2",
+                },
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Image output of tool `screenshot` (call call_1):"},
+                    {"type": "image_url", "image_url": {"url": png_url}},
+                    {"type": "text", "text": "Image output of tool `screenshot` (call call_2):"},
+                    {"type": "image_url", "image_url": {"url": png_url}},
+                ]},
+                {"role": "user", "content": "Which is wider?"},
+            ])
+        );
+    }
+
+    #[test]
+    fn tool_images_at_the_end_of_the_conversation_are_still_sent() {
+        let mut tool = Message::tool("call_1".into(), "screenshot", "done");
+        tool.content.push(image("image/png", PNG));
+        let request = CompletionRequest::new(
+            "gpt-4.1",
+            vec![Message::assistant("").with_tool_calls(vec![call("call_1")]), tool],
+        );
+        let body = request_body(&request, options()).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["content"][1]["type"], "image_url");
+    }
+
+    #[tokio::test]
+    async fn invalid_images_and_text_only_models_fail_before_the_network() {
+        use crate::{ModelCapabilities, ModelLimits};
+        // Nothing listens on this address; a request would be a network error.
+        let provider = OpenAiProvider::compatible("openai", None, "http://127.0.0.1:9").unwrap();
+        let complete = |provider: OpenAiProvider, model: &'static str, part: ContentPart| async move {
+            let mut user = Message::user("look");
+            user.content.push(part);
+            let request = CompletionRequest::new(model, vec![user]);
+            provider.complete(request, CancellationToken::new()).await.err().unwrap()
+        };
+        let text_only = ModelSpec::new(
+            "gpt-text",
+            ProviderId::OpenAi,
+            "gpt-text",
+            ModelCapabilities {
+                tools: true,
+                vision: false,
+                reasoning: false,
+                streaming_usage: true,
+            },
+            ModelLimits { context_tokens: 8_192, max_output_tokens: 1_024 },
+        );
+        let catalog = ModelCatalog::built_in().with_models([text_only]);
+
+        let error =
+            complete(provider.with_catalog(Some(catalog)), "gpt-text", image("image/png", PNG))
+                .await;
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(error.message.contains("does not accept image input"), "{error}");
+
+        let provider = OpenAiProvider::compatible("openai", None, "http://127.0.0.1:9").unwrap();
+        let error = complete(provider, "gpt-4.1", image("image/heic", "AAAA")).await;
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(error.message.contains("OpenAI does not accept `image/heic`"), "{error}");
+    }
 }
 
 #[cfg(test)]

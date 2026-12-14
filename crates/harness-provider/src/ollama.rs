@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream, StopReason,
-    StreamEvent, http,
+    StreamEvent, http, image,
 };
 
 pub(crate) const DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
@@ -164,6 +164,8 @@ fn request_body(request: &CompletionRequest) -> Result<Value, ProviderError> {
             "model must not be empty",
         ));
     }
+    // Ollama has no model catalog here, so only the encoding is checked.
+    image::validate(request, &image::OLLAMA, None)?;
     let messages = request.messages.iter().map(message_json).collect::<Result<Vec<_>, _>>()?;
     let mut body = json!({
         "model": request.model,
@@ -479,6 +481,32 @@ fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> P
     );
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::image::test_images::PNG;
+
+    #[test]
+    fn images_are_bare_base64_strings_and_malformed_data_is_rejected() {
+        let mut user = Message::user("What is this?");
+        user.content.push(ContentPart::Image { media_type: "image/png".into(), data: PNG.into() });
+        let body = request_body(&CompletionRequest::new("llava", vec![user])).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([{"role": "user", "content": "What is this?", "images": [PNG]}])
+        );
+
+        let mut bad = Message::user("look");
+        bad.content.push(ContentPart::Image {
+            media_type: "image/png".into(),
+            data: format!("data:image/png;base64,{PNG}"),
+        });
+        let error = request_body(&CompletionRequest::new("llava", vec![bad])).unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(error.message.contains("is a data URL"), "{error}");
+    }
 }
 
 #[cfg(test)]
