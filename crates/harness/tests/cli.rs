@@ -613,3 +613,99 @@ fn sandboxed_commands_cannot_write_outside_the_workspace() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(escape.exists());
 }
+
+/// Send one HTTP/1.1 request and return the status line and body.
+#[cfg(unix)]
+fn http(address: &str, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+    use std::io::{Read as _, Write as _};
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    let payload = body.map(Value::to_string).unwrap_or_default();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response.split_whitespace().nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
+    let body = response.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    // Bodies may be chunked; the JSON object is what lies between the braces.
+    let json = body
+        .find('{')
+        .zip(body.rfind('}'))
+        .and_then(|(start, end)| serde_json::from_str(&body[start..=end]).ok())
+        .unwrap_or(Value::Null);
+    (status, json)
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_runs_the_agent_over_http_and_stops_on_interrupt() {
+    use std::io::{BufRead as _, BufReader};
+
+    let sandbox = Sandbox::new();
+    let script = json!([{"text": "Served."}]);
+    let script_path = sandbox.data.path().join("script.json");
+    std::fs::write(&script_path, script.to_string()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .arg("--workspace")
+        .arg(sandbox.workspace.path())
+        .arg("--data-dir")
+        .arg(sandbox.data.path())
+        .args(["serve", "--provider", "mock", "--bind", "127.0.0.1:0"])
+        .env("HARNESS_MOCK_SCRIPT", &script_path)
+        .env("NO_COLOR", "1")
+        .env_remove("HARNESS_SERVER_TOKEN")
+        .env_remove("HARNESS_SERVER_BIND")
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    let address = loop {
+        line.clear();
+        assert!(log.read_line(&mut line).unwrap() > 0, "the server exited before listening");
+        if let Some((_, url)) = line.trim().split_once("listening on http://") {
+            break url.to_owned();
+        }
+    };
+
+    let (status, health) = http(&address, "GET", "/v1/health", None);
+    assert_eq!(status, 200, "{health}");
+    let workspace = sandbox.workspace.path().to_str().unwrap();
+    let (status, session) =
+        http(&address, "POST", "/v1/sessions", Some(&json!({ "workspace": workspace })));
+    assert!(status == 200 || status == 201, "{status} {session}");
+    let id = session["id"].as_str().expect("the session has an id").to_owned();
+    let (status, run) = http(
+        &address,
+        "POST",
+        &format!("/v1/sessions/{id}/runs"),
+        Some(&json!({"prompt": "say something"})),
+    );
+    assert_eq!(status, 202, "{run}");
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+    let mut view = Value::Null;
+    for _ in 0..200 {
+        view = http(&address, "GET", &format!("/v1/sessions/{id}/runs/{run_id}"), None).1;
+        if view["status"] != "running" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(view["status"], "completed", "{view}");
+
+    // Ctrl-C stops the server cleanly.
+    let interrupted =
+        Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap();
+    assert!(interrupted.success());
+    let exit = child.wait().unwrap();
+    assert!(exit.success(), "the server should exit zero after an interrupt");
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut log, &mut rest).unwrap();
+    assert!(rest.contains("stopped"), "{rest}");
+}
