@@ -47,7 +47,8 @@ pub(crate) async fn session_stream(
         loop {
             let item = tokio::select! {
                 biased;
-                () = closed.cancelled() => break,
+                // Shutting down: deliver what was already emitted, then end.
+                () = closed.cancelled() => feed.next_buffered().await,
                 item = feed.next() => item,
             };
             let Some(item) = item else { break };
@@ -69,7 +70,7 @@ pub(crate) async fn global_stream(State(server): State<Server>) -> Response {
         loop {
             let item = tokio::select! {
                 biased;
-                () = closed.cancelled() => break,
+                () = closed.cancelled() => feed.next_buffered().await,
                 item = feed.next() => item,
             };
             let Some(item) = item else { break };

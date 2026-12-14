@@ -17,7 +17,10 @@ use std::{
 use chrono::{DateTime, Duration, Utc};
 use harness_core::{Event, EventKind, SessionId};
 use harness_runtime::SessionStore;
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::broadcast::{
+    self,
+    error::{RecvError, TryRecvError},
+};
 
 use crate::{ApiError, Server, error::resync_required};
 
@@ -76,6 +79,23 @@ pub(crate) fn validate_cursor(
         return Err(resync_required(session_id, latest_sequence));
     }
     Ok(())
+}
+
+/// Receive from the broadcast, either waiting for the next event or, when
+/// `wait` is false, returning `None` as soon as the channel is empty.
+async fn receive(
+    receiver: &mut broadcast::Receiver<Event>,
+    wait: bool,
+) -> Option<Result<Event, RecvError>> {
+    if wait {
+        return Some(receiver.recv().await);
+    }
+    match receiver.try_recv() {
+        Ok(event) => Some(Ok(event)),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Lagged(skipped)) => Some(Err(RecvError::Lagged(skipped))),
+        Err(TryRecvError::Closed) => Some(Err(RecvError::Closed)),
+    }
 }
 
 /// Every event of one session after a cursor: durable replay, then live.
@@ -149,6 +169,16 @@ impl SessionFeed {
 
     /// The next item, or `None` once the feed has ended.
     pub(crate) async fn next(&mut self) -> Option<FeedItem> {
+        self.step(true).await
+    }
+
+    /// The next item that has already been emitted, or `None` when the feed is
+    /// caught up. Used to flush a stream that is about to be closed.
+    pub(crate) async fn next_buffered(&mut self) -> Option<FeedItem> {
+        self.step(false).await
+    }
+
+    async fn step(&mut self, wait: bool) -> Option<FeedItem> {
         loop {
             if let Some(item) = self.backlog.pop_front() {
                 return Some(item);
@@ -160,7 +190,7 @@ impl SessionFeed {
                 self.backfill().await;
                 continue;
             }
-            match self.receiver.recv().await {
+            match receive(&mut self.receiver, wait).await? {
                 Ok(event) if event.session_id != self.session_id => {}
                 Ok(event) if event.sequence <= self.cursor => {}
                 Ok(event) if event.sequence == self.cursor + 1 => {
@@ -273,6 +303,15 @@ impl GlobalFeed {
     }
 
     pub(crate) async fn next(&mut self) -> Option<FeedItem> {
+        self.step(true).await
+    }
+
+    /// See [`SessionFeed::next_buffered`].
+    pub(crate) async fn next_buffered(&mut self) -> Option<FeedItem> {
+        self.step(false).await
+    }
+
+    async fn step(&mut self, wait: bool) -> Option<FeedItem> {
         loop {
             if let Some(item) = self.backlog.pop_front() {
                 return Some(item);
@@ -298,7 +337,7 @@ impl GlobalFeed {
                 self.backfill_one = None;
                 continue;
             }
-            match self.receiver.recv().await {
+            match receive(&mut self.receiver, wait).await? {
                 Ok(event) if self.server.is_deleted(event.session_id) => {}
                 Ok(event) => match self.cursors.get(&event.session_id).copied() {
                     Some(cursor) if event.sequence <= cursor => {}

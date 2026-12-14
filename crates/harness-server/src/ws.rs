@@ -75,7 +75,14 @@ async fn connection(server: Server, mut socket: WebSocket) {
         // so memory stays bounded and no event is dropped.
         let outgoing = tokio::select! {
             biased;
-            () = closed.cancelled() => break close_code::AWAY,
+            // Shutting down: deliver what was already emitted, then say goodbye.
+            () = closed.cancelled() => match feed.next_buffered().await {
+                Some(item) => match outgoing_for(item) {
+                    Ok(outgoing) => outgoing,
+                    Err(code) => break code,
+                },
+                None => break close_code::AWAY,
+            },
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => handle_text(&server, text.as_str()).await,
                 Some(Ok(Message::Binary(_))) => {
@@ -92,23 +99,11 @@ async fn connection(server: Server, mut socket: WebSocket) {
                 }
             },
             item = feed.next() => match item {
-                Some(FeedItem::Event(event)) => match serde_json::to_value(&event) {
-                    Ok(params) => Some(notification("event", params)),
-                    Err(error) => {
-                        tracing::error!(%error, "event serialization failed");
-                        None
-                    }
+                Some(item) => match outgoing_for(item) {
+                    Ok(outgoing) => outgoing,
+                    Err(code) => break code,
                 },
-                Some(FeedItem::Resync { session_id, cursor, latest_sequence }) => Some(notification(
-                    "resync",
-                    json!({
-                        "session_id": session_id,
-                        "cursor": cursor,
-                        "latest_sequence": latest_sequence,
-                        "reason": "history_reset",
-                    }),
-                )),
-                Some(FeedItem::Unavailable { .. }) | None => break close_code::ERROR,
+                None => break close_code::ERROR,
             },
             _ = ping.tick() => {
                 if socket.send(Message::Ping(Default::default())).await.is_err() {
@@ -125,6 +120,30 @@ async fn connection(server: Server, mut socket: WebSocket) {
     };
     let frame = CloseFrame { code: close_code, reason: "".into() };
     let _ = socket.send(Message::Close(Some(frame))).await;
+}
+
+/// The notification for a feed item, or the close code that ends the connection.
+fn outgoing_for(item: FeedItem) -> Result<Option<Value>, u16> {
+    match item {
+        FeedItem::Event(event) => match serde_json::to_value(&event) {
+            Ok(params) => Ok(Some(notification("event", params))),
+            Err(error) => {
+                tracing::error!(%error, "event serialization failed");
+                Ok(None)
+            }
+        },
+        FeedItem::Resync { session_id, cursor, latest_sequence } => Ok(Some(notification(
+            "resync",
+            json!({
+                "session_id": session_id,
+                "cursor": cursor,
+                "latest_sequence": latest_sequence,
+                "reason": "history_reset",
+            }),
+        ))),
+        // Continuity is lost; the client must reconnect and re-read state.
+        FeedItem::Unavailable { .. } => Err(close_code::ERROR),
+    }
 }
 
 fn notification(method: &str, params: Value) -> Value {

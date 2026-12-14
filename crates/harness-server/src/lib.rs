@@ -6,8 +6,6 @@
 //! machine-readable contract.
 
 #![forbid(unsafe_code)]
-// Scaffolding for the v1 API lands over several commits; removed once every piece is wired.
-#![allow(dead_code)]
 
 mod api;
 mod config;
@@ -18,6 +16,7 @@ mod routes;
 mod runs;
 mod seams;
 mod security;
+mod serve;
 mod server;
 mod sse;
 mod ws;
@@ -37,5 +36,6 @@ pub use seams::{
     TombstoneDeleter,
 };
 pub use security::WS_BEARER_PROTOCOL_PREFIX;
+pub use serve::{ServeError, ServerHandle, ShutdownReport};
 pub use server::{Server, ServerBuilder};
 pub use ws::WS_PROTOCOL;
