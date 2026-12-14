@@ -20,7 +20,7 @@ harness tui --theme light --no-mouse
 | `--theme dark\|light\|no-color` | Colour theme. Without it: `no-color` if `NO_COLOR` is set, else `HARNESS_THEME`, else `dark`. |
 | `--no-mouse` | Do not capture the mouse, so the terminal's own text selection keeps working. |
 
-It needs a terminal on both standard input and standard output; otherwise it exits with `the terminal UI needs a terminal; use `harness run "task"` in scripts`.
+It needs a terminal on both standard input and standard output; otherwise it exits with ``the terminal UI needs a terminal; use `harness run "task"` in scripts``.
 
 A bare `harness` cannot take agent flags and does not read `HARNESS_MODEL`, `HARNESS_PROVIDER`, or `HARNESS_MODE`; use `harness tui` when you need either. See [known issues](KNOWN_ISSUES.md#a-bare-harness-ignores-harness_provider-harness_model-and-harness_mode).
 

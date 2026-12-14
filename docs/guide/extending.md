@@ -393,8 +393,8 @@ A hook that breaks does not block anything:
 
 | Problem | What happens |
 | --- | --- |
-| The hook times out | It is killed; `WARN hook warning warning="hook `sleep 5` timed out and was killed"`; the action proceeds. |
-| It exits with a status other than 0 or 2 | `WARN hook warning warning="hook `…` exited with status 1: lint config missing"`; the action proceeds. |
+| The hook times out | It is killed; ``WARN hook warning warning="hook `sleep 5` timed out and was killed"``; the action proceeds. |
+| It exits with a status other than 0 or 2 | ``WARN hook warning warning="hook `…` exited with status 1: lint config missing"``; the action proceeds. |
 | It prints invalid JSON on exit 0 | `… printed invalid JSON, which was ignored`; the action proceeds. |
 | `hooks.json` is not valid JSON | ``extensions: error: …/hooks.json:1: hooks ignored: invalid JSON: …``; **no hooks run at all**. |
 | An event name is misspelled | ``extensions: warning: …/hooks.json: unknown hook event `PreToolUze` ignored; known events: …``; that entry never runs. |
