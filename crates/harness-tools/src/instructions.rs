@@ -257,6 +257,22 @@ mod tests {
     }
 
     #[test]
+    fn exact_limits_do_not_report_truncation() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("AGENTS.md"), "abc").unwrap();
+        fs::write(temp.path().join("HARNESS.md"), "de").unwrap();
+        let workspace = Workspace::new(temp.path()).unwrap();
+
+        let result = discover(&workspace, Path::new(""), 2, 3, 5).unwrap();
+
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(result.files[0].contents, "abc");
+        assert_eq!(result.files[1].contents, "de");
+        assert!(!result.truncated);
+        assert!(result.files.iter().all(|file| !file.truncated));
+    }
+
+    #[test]
     fn rejects_invalid_utf8_instruction_files() {
         let temp = tempdir().unwrap();
         fs::write(temp.path().join("HARNESS.md"), [0xff, 0xfe]).unwrap();
@@ -265,6 +281,24 @@ mod tests {
         let error = discover_instructions(&workspace, "").unwrap_err();
 
         assert!(matches!(error, ToolError::Denied(message) if message.contains("not valid UTF-8")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_internal_target_symlinks_to_canonical_paths() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("actual/nested")).unwrap();
+        fs::write(temp.path().join("actual/AGENTS.md"), "actual").unwrap();
+        fs::write(temp.path().join("actual/nested/HARNESS.md"), "nested").unwrap();
+        symlink(temp.path().join("actual/nested"), temp.path().join("linked")).unwrap();
+        let workspace = Workspace::new(temp.path()).unwrap();
+
+        let result = discover_instructions(&workspace, "linked").unwrap();
+
+        let paths = result.files.iter().map(|file| file.path.as_path()).collect::<Vec<_>>();
+        assert_eq!(paths, [Path::new("actual/AGENTS.md"), Path::new("actual/nested/HARNESS.md")]);
     }
 
     #[cfg(unix)]
