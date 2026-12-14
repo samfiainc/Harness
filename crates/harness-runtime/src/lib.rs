@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod agent;
+mod approval;
 mod error;
 mod file_store;
 mod journal;
@@ -16,6 +17,10 @@ mod store;
 mod verify;
 
 pub use agent::{Agent, RunReport};
+pub use approval::{
+    ApprovalAuditEvent, ApprovalAuditId, ApprovalAuditKind, ApprovalDecision, ApprovalError,
+    ApprovalId, ApprovalRecord, ApprovalRejection, ApprovalScope, ApprovalStore, EffectFingerprint,
+};
 pub use error::RuntimeError;
 pub use file_store::FileSessionStore;
 pub use journal::{JournalIssue, JournalRead, read_journal};
