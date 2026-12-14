@@ -9,6 +9,7 @@
 
 mod agent;
 mod comparison;
+mod entry;
 mod error;
 mod glob;
 mod json;
@@ -35,6 +36,9 @@ pub use comparison::{
     PAIRED_COMPARISON_SCHEMA_VERSION, PairedCase, PairedCaseSide, PairedComparisonRecord,
     Preference, RESULTS_COMPARISON_SCHEMA_VERSION, ResultsComparison, Significance, TaskComparison,
     compare_results, compare_results_at,
+};
+pub use entry::{
+    COMPARISON_FILE, COMPARISON_REPORT_FILE, ComparisonOutput, compare_runs, rewrite_report,
 };
 pub use error::EvalError;
 pub use manifest::{
