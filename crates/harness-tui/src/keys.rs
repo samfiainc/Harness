@@ -39,6 +39,8 @@ pub(crate) enum Action {
     Redraw,
     /// Switch to the next permission mode.
     CycleMode,
+    /// Expand a host-supplied slash command and send the result as a prompt.
+    Custom(String),
 }
 
 pub(crate) fn handle_event(
@@ -392,6 +394,7 @@ fn submit(state: &mut AppState) -> Action {
         Submission::Nothing | Submission::Queued => Action::None,
         Submission::Run(prompt) => Action::Run(prompt),
         Submission::Command(command) => Action::Command(command),
+        Submission::Custom(line) => Action::Custom(line),
     }
 }
 

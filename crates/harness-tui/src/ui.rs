@@ -702,7 +702,11 @@ fn draw_approval(
 }
 
 /// The help overlay's content: commands, then the key table section by section.
-fn help_lines(inner_width: usize, theme: &Theme) -> Vec<Line<'static>> {
+fn help_lines(
+    inner_width: usize,
+    custom: &[(String, String)],
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     let sections = keymap::help_sections();
     let left_width = sections
         .iter()
@@ -723,6 +727,16 @@ fn help_lines(inner_width: usize, theme: &Theme) -> Vec<Line<'static>> {
     };
     let mut lines = vec![Line::styled(" Commands", theme.heading)];
     lines.extend(COMMANDS.iter().map(|spec| row(&spec.usage(), spec.summary)));
+    if !custom.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::styled(" Custom commands", theme.heading));
+        lines.extend(custom.iter().map(|(name, description)| {
+            row(
+                &format!("/{}", text::sanitize(name)),
+                &text::sanitize(description).replace('\n', " "),
+            )
+        }));
+    }
     for (title, rows) in sections {
         lines.push(Line::default());
         lines.push(Line::styled(format!(" Keys · {title}"), theme.heading));
@@ -734,7 +748,7 @@ fn help_lines(inner_width: usize, theme: &Theme) -> Vec<Line<'static>> {
 fn draw_help(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
     let width = area.width.saturating_sub(2).clamp(1, 96);
     let inner_width = usize::from(width.saturating_sub(4)).max(1);
-    let mut lines = help_lines(inner_width, theme);
+    let mut lines = help_lines(inner_width, state.custom_commands(), theme);
     // Borders and the footer take three rows; the rest scrolls.
     let room = usize::from(area.height).saturating_sub(3).max(1);
     let max_scroll = lines.len().saturating_sub(room);
@@ -1152,6 +1166,16 @@ mod tests {
         }
         let last = screen(&mut state, 100, 24).join("\n");
         assert!(last.contains("Shift+drag"), "scrolling stops at the end: {last}");
+        assert!(!seen.contains("Custom commands"));
+        state.set_custom_commands(vec![("review".into(), "Review the\ncurrent diff".into())]);
+        state.set_overlay(Overlay::Help);
+        let mut seen = String::new();
+        for _ in 0..6 {
+            seen.push_str(&screen(&mut state, 100, 24).join("\n"));
+            state.scroll_help(10);
+        }
+        assert!(seen.contains("Custom commands"), "{seen}");
+        assert!(seen.contains("/review") && seen.contains("Review the current diff"));
 
         let choices = (0..30)
             .map(|n| SessionChoice {

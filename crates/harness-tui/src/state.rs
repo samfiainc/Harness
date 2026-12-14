@@ -307,16 +307,18 @@ impl SessionPicker {
         self.selected
     }
 
-    /// Choices whose title or id contains the filter, case-insensitively.
+    /// Choices matching the filter: every whitespace-separated term must appear in the
+    /// title, the detail, or the id, case-insensitively.
     #[must_use]
     pub fn visible(&self) -> Vec<&SessionChoice> {
         let filter = self.filter.to_lowercase();
+        let terms: Vec<&str> = filter.split_whitespace().collect();
         self.choices
             .iter()
             .filter(|choice| {
-                filter.is_empty()
-                    || choice.title.to_lowercase().contains(&filter)
-                    || choice.id.to_string().contains(&filter)
+                let haystack =
+                    format!("{}\n{}\n{}", choice.title, choice.detail, choice.id).to_lowercase();
+                terms.iter().all(|term| haystack.contains(term))
             })
             .collect()
     }
@@ -368,6 +370,9 @@ pub enum Submission {
     Queued,
     /// A slash command to execute.
     Command(Command),
+    /// A line naming a host-supplied command, to be expanded into a prompt and handed
+    /// back through [`AppState::submit_prompt`].
+    Custom(String),
 }
 
 #[derive(Clone, Debug)]
@@ -410,6 +415,7 @@ pub struct AppState {
     queued: VecDeque<String>,
     completion: Option<Completion>,
     files: Arc<Vec<String>>,
+    custom_commands: Arc<Vec<(String, String)>>,
     scroll: ScrollState,
 
     todos: Vec<TodoEntry>,
@@ -460,6 +466,7 @@ impl AppState {
             queued: VecDeque::new(),
             completion: None,
             files: Arc::new(Vec::new()),
+            custom_commands: Arc::new(Vec::new()),
             scroll: ScrollState::following(),
             todos: Vec::new(),
             todos_collapsed: false,
@@ -498,6 +505,7 @@ impl AppState {
         next.unsaved_history = std::mem::take(&mut self.unsaved_history);
         next.input = std::mem::take(&mut self.input);
         next.files = Arc::clone(&self.files);
+        next.custom_commands = Arc::clone(&self.custom_commands);
         next.pricing = self.pricing;
         next.context_window = self.context_window;
         next.permission_mode = self.permission_mode;
@@ -916,6 +924,15 @@ impl AppState {
         if text.is_empty() {
             return Submission::Nothing;
         }
+        let custom = commands::slash_word(&text).is_some_and(|name| {
+            !commands::is_builtin(name)
+                && self.custom_commands.iter().any(|(custom, _)| custom == name)
+        });
+        if custom {
+            self.record_history(&text);
+            self.clear_input();
+            return Submission::Custom(text);
+        }
         if commands::is_command(&text) {
             return match commands::parse(&text) {
                 Ok(command) if command.requires_idle() && self.run_state != RunState::Idle => {
@@ -937,24 +954,34 @@ impl AppState {
                 }
             };
         }
-        if self.run_state != RunState::Idle {
-            if self.queued.len() >= MAX_QUEUED_PROMPTS {
-                self.push_notice(
-                    NoticeLevel::Warning,
-                    format!("{MAX_QUEUED_PROMPTS} prompts are already queued; wait for the run to catch up"),
-                );
-                return Submission::Nothing;
-            }
-            self.record_history(&text);
-            self.clear_input();
-            self.queued.push_back(text);
-            return Submission::Queued;
+        if self.run_state != RunState::Idle && self.queued.len() >= MAX_QUEUED_PROMPTS {
+            // The text stays in the editor so it is not lost.
+            self.push_notice(NoticeLevel::Warning, queue_full_message());
+            return Submission::Nothing;
         }
         self.record_history(&text);
         self.clear_input();
+        self.submit_prompt(text)
+    }
+
+    /// Sends a prompt that did not come straight from the editor (an expanded custom
+    /// command): starts a run when idle, queues behind an active one, and reports a
+    /// full queue. Empty prompts are ignored.
+    pub fn submit_prompt(&mut self, prompt: String) -> Submission {
+        if prompt.trim().is_empty() {
+            return Submission::Nothing;
+        }
+        if self.run_state != RunState::Idle {
+            if self.queued.len() >= MAX_QUEUED_PROMPTS {
+                self.push_notice(NoticeLevel::Warning, queue_full_message());
+                return Submission::Nothing;
+            }
+            self.queued.push_back(prompt);
+            return Submission::Queued;
+        }
         self.begin_run();
         self.scroll.bottom();
-        Submission::Run(text)
+        Submission::Run(prompt)
     }
 
     /// Takes the next queued prompt once the run is idle, marking the state running.
@@ -1047,6 +1074,20 @@ impl AppState {
 
     // --- completion ---------------------------------------------------------------
 
+    /// Host-supplied slash commands as `(name, description)`, offered in the completion
+    /// popup and the help overlay.
+    pub fn set_custom_commands(&mut self, commands: Vec<(String, String)>) {
+        self.custom_commands = Arc::new(commands);
+        if self.completion.is_some() {
+            self.refresh_completion();
+        }
+    }
+
+    #[must_use]
+    pub fn custom_commands(&self) -> &[(String, String)] {
+        &self.custom_commands
+    }
+
     pub fn set_files(&mut self, files: Arc<Vec<String>>) {
         self.files = files;
         if self.completion.is_some() {
@@ -1057,7 +1098,7 @@ impl AppState {
     /// Recomputes the completion popup; call after every edit or cursor movement.
     pub fn refresh_completion(&mut self) {
         let selected = self.completion.as_ref().and_then(|popup| popup.selected_item().cloned());
-        self.completion = completion::compute(&self.input, &self.files);
+        self.completion = completion::compute(&self.input, &self.files, &self.custom_commands);
         // Keep the highlighted item stable while the list narrows.
         if let (Some(popup), Some(selected)) = (&mut self.completion, selected)
             && let Some(index) = popup.items.iter().position(|item| item.label == selected.label)
@@ -1415,6 +1456,10 @@ impl AppState {
     pub const fn expands_tools(&self) -> bool {
         self.expand_tools
     }
+}
+
+fn queue_full_message() -> String {
+    format!("{MAX_QUEUED_PROMPTS} prompts are already queued; wait for the run to catch up")
 }
 
 /// The size the runtime reports a compaction shrank the context to, from its warning
@@ -1867,6 +1912,53 @@ mod tests {
     }
 
     #[test]
+    fn custom_commands_are_handed_to_the_shell_and_their_prompts_queue() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        state.set_custom_commands(vec![
+            ("review".into(), "Review the diff".into()),
+            ("team:deploy_v2".into(), "Deploy".into()),
+            ("help".into(), "never reached: built-ins win".into()),
+        ]);
+        assert_eq!(state.custom_commands().len(), 3);
+
+        type_text(&mut state, "/review src/lib.rs");
+        assert_eq!(state.submit(), Submission::Custom("/review src/lib.rs".into()));
+        assert!(state.input().is_empty());
+        assert_eq!(state.run_state(), RunState::Idle, "nothing runs until it is expanded");
+        assert_eq!(
+            state.submit_prompt("Review src/lib.rs carefully.".into()),
+            Submission::Run("Review src/lib.rs carefully.".into())
+        );
+        assert_eq!(state.run_state(), RunState::Running);
+
+        // Names that are not valid built-in command names still resolve when listed.
+        type_text(&mut state, "/team:deploy_v2 now");
+        assert_eq!(state.submit(), Submission::Custom("/team:deploy_v2 now".into()));
+        assert_eq!(state.submit_prompt("Deploy now.".into()), Submission::Queued);
+        assert_eq!(state.queued().collect::<Vec<_>>(), ["Deploy now."]);
+        assert_eq!(state.submit_prompt("  ".into()), Submission::Nothing);
+
+        type_text(&mut state, "/help");
+        assert_eq!(state.submit(), Submission::Command(Command::Help));
+        type_text(&mut state, "/reviews");
+        assert_eq!(state.submit(), Submission::Nothing, "an unlisted name is still unknown");
+        assert!(notices(&state).last().unwrap().1.contains("unknown command /reviews"));
+        state.input_mut().clear();
+
+        for index in 1..MAX_QUEUED_PROMPTS {
+            assert_eq!(state.submit_prompt(format!("p{index}")), Submission::Queued);
+        }
+        assert_eq!(state.submit_prompt("overflow".into()), Submission::Nothing);
+        assert!(notices(&state).last().unwrap().1.contains("already queued"));
+        assert_eq!(
+            state.take_unsaved_history(),
+            ["/review src/lib.rs", "/team:deploy_v2 now", "/help"],
+            "the typed line is what history remembers"
+        );
+    }
+
+    #[test]
     fn history_navigation_recalls_prompts_and_restores_the_draft() {
         let session = session();
         let mut state = AppState::new(&session);
@@ -2262,6 +2354,24 @@ mod tests {
         assert_eq!(picker.selected_id(), None);
         picker.pop_filter();
         assert_eq!(picker.filter(), "FIX");
+
+        // Every term must match somewhere: title, detail, or id.
+        let detailed = SessionChoice {
+            id: SessionId::new(),
+            title: "Refactor the store".into(),
+            detail: "3d ago · 12 msgs".into(),
+        };
+        let id_prefix = detailed.id.to_string()[..6].to_owned();
+        let mut picker = SessionPicker::new(vec![choice("Store notes"), detailed.clone()]);
+        for character in "store 12 msgs".chars() {
+            picker.push_filter(character);
+        }
+        assert_eq!(picker.visible(), [&detailed]);
+        let mut picker = SessionPicker::new(vec![choice("Store notes"), detailed.clone()]);
+        for character in id_prefix.chars() {
+            picker.push_filter(character);
+        }
+        assert_eq!(picker.visible(), [&detailed], "sessions can be found by id");
     }
 
     #[test]

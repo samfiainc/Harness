@@ -41,8 +41,8 @@ pub use approval::{
     ApprovalResponder, ApprovalResponse, ChannelApprovalResponder, UnconfiguredApprovals,
 };
 pub use commands::{
-    COMMANDS, Command, CommandError, CommandHandler, CommandOutcome, CommandSpec,
-    UnavailableCommands,
+    COMMANDS, Command, CommandError, CommandHandler, CommandOutcome, CommandSpec, CustomCommands,
+    ExportFormat, UnavailableCommands,
 };
 pub use completion::{
     Completion, CompletionItem, CompletionKind, MAX_INDEXED_FILES, index_workspace,

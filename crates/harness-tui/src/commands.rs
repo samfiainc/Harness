@@ -8,6 +8,34 @@ use harness_runtime::PermissionMode;
 
 use crate::ThemeName;
 
+/// The file format `/export` writes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExportFormat {
+    #[default]
+    Markdown,
+    Json,
+}
+
+impl ExportFormat {
+    /// The file extension, without the dot.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Markdown => "md",
+            Self::Json => "json",
+        }
+    }
+}
+
+impl fmt::Display for ExportFormat {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Markdown => "markdown",
+            Self::Json => "json",
+        })
+    }
+}
+
 /// A parsed slash command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
@@ -25,6 +53,14 @@ pub enum Command {
     Mode(Option<PermissionMode>),
     /// Collapse or expand the task list panel.
     Tasks,
+    /// Write the session transcript to a file in the workspace.
+    Export(ExportFormat),
+    /// Copy the session and continue in the copy.
+    Fork,
+    /// Show model, mode, session, workspace, usage, and session grants.
+    Status,
+    /// List the approvals remembered for this session, or forget them.
+    Permissions { clear: bool },
     /// Summarise the conversation to free context, with optional focus instructions.
     Compact(Option<String>),
     /// Show the workspace's uncommitted changes.
@@ -53,6 +89,10 @@ impl Command {
             Self::Model(_) => "model",
             Self::Mode(_) => "mode",
             Self::Tasks => "tasks",
+            Self::Export(_) => "export",
+            Self::Fork => "fork",
+            Self::Status => "status",
+            Self::Permissions { .. } => "permissions",
             Self::Compact(_) => "compact",
             Self::Diff => "diff",
             Self::Undo => "undo",
@@ -76,7 +116,13 @@ impl Command {
     pub const fn requires_idle(&self) -> bool {
         matches!(
             self,
-            Self::New | Self::Sessions | Self::Model(Some(_)) | Self::Compact(_) | Self::Undo
+            Self::New
+                | Self::Sessions
+                | Self::Model(Some(_))
+                | Self::Compact(_)
+                | Self::Undo
+                | Self::Export(_)
+                | Self::Fork
         )
     }
 }
@@ -133,6 +179,30 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &["resume"],
         argument: "",
         summary: "Pick a session to resume",
+    },
+    CommandSpec {
+        name: "fork",
+        aliases: &[],
+        argument: "",
+        summary: "Copy this session and continue in the copy",
+    },
+    CommandSpec {
+        name: "export",
+        aliases: &[],
+        argument: "[markdown|json]",
+        summary: "Write the transcript to a file in the workspace",
+    },
+    CommandSpec {
+        name: "status",
+        aliases: &[],
+        argument: "",
+        summary: "Show model, mode, session, usage, and grants",
+    },
+    CommandSpec {
+        name: "permissions",
+        aliases: &[],
+        argument: "[clear]",
+        summary: "List or clear this session's remembered approvals",
     },
     CommandSpec {
         name: "model",
@@ -272,6 +342,24 @@ pub fn parse(input: &str) -> Result<Command, CommandError> {
         },
         "compact" => Ok(Command::Compact(argument_text)),
         "tasks" => no_argument(Command::Tasks),
+        "fork" => no_argument(Command::Fork),
+        "status" => no_argument(Command::Status),
+        "export" => match argument_text.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            None | Some("markdown" | "md") => Ok(Command::Export(ExportFormat::Markdown)),
+            Some("json") => Ok(Command::Export(ExportFormat::Json)),
+            Some(other) => Err(CommandError::InvalidArgument {
+                command: "export",
+                message: format!("unknown format `{other}`; expected markdown or json"),
+            }),
+        },
+        "permissions" => match argument_text.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            None | Some("list") => Ok(Command::Permissions { clear: false }),
+            Some("clear" | "reset") => Ok(Command::Permissions { clear: true }),
+            Some(other) => Err(CommandError::InvalidArgument {
+                command: "permissions",
+                message: format!("unknown action `{other}`; expected nothing or `clear`"),
+            }),
+        },
         "diff" => no_argument(Command::Diff),
         "undo" => no_argument(Command::Undo),
         "cost" => no_argument(Command::Cost),
@@ -288,6 +376,34 @@ pub fn parse(input: &str) -> Result<Command, CommandError> {
 
 fn find(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|spec| spec.name == name || spec.aliases.contains(&name))
+}
+
+/// Whether `name` (without the slash, any case) is a built-in command or alias.
+#[must_use]
+pub(crate) fn is_builtin(name: &str) -> bool {
+    find(&name.to_ascii_lowercase()).is_some()
+}
+
+/// The word directly after a leading slash: the name a custom command is looked up
+/// by. `None` when the input does not start with `/name`.
+#[must_use]
+pub(crate) fn slash_word(input: &str) -> Option<&str> {
+    let rest = input.trim_start().strip_prefix('/')?;
+    let name = rest.split_whitespace().next()?;
+    (!rest.starts_with(char::is_whitespace)).then_some(name)
+}
+
+/// Slash commands supplied by the host (for example prompt templates from
+/// `.harness/commands`). They expand to a prompt that is sent to the model; built-in
+/// commands with the same name take precedence.
+pub trait CustomCommands: Send + Sync {
+    /// The available commands as `(name, description)`, names without the slash.
+    fn list(&self) -> Vec<(String, String)>;
+
+    /// Expands a submitted line such as `/review src/lib.rs` into the prompt to send.
+    /// `None` means the line names no custom command; `Err` explains why a known
+    /// command could not be expanded (for example a missing argument).
+    fn expand(&self, line: &str) -> Option<Result<String, String>>;
 }
 
 /// Commands whose name or alias starts with `prefix`, in registry order.
@@ -423,6 +539,21 @@ mod tests {
         );
         let error = parse("/mode reckless").unwrap_err();
         assert!(error.to_string().contains("expected plan, ask, accept-edits, or auto"), "{error}");
+        assert_eq!(parse("/export"), Ok(Command::Export(ExportFormat::Markdown)));
+        assert_eq!(parse("/export JSON"), Ok(Command::Export(ExportFormat::Json)));
+        assert_eq!(parse("/export md"), Ok(Command::Export(ExportFormat::Markdown)));
+        assert!(
+            parse("/export pdf").unwrap_err().to_string().contains("expected markdown or json")
+        );
+        assert_eq!(
+            (ExportFormat::Json.extension(), ExportFormat::Json.to_string()),
+            ("json", "json".to_owned())
+        );
+        assert_eq!(parse("/permissions"), Ok(Command::Permissions { clear: false }));
+        assert_eq!(parse("/permissions clear"), Ok(Command::Permissions { clear: true }));
+        assert!(parse("/permissions grant").unwrap_err().to_string().contains("`clear`"));
+        assert_eq!(parse("/fork"), Ok(Command::Fork));
+        assert_eq!(parse("/status"), Ok(Command::Status));
         assert!(matches!(
             parse("/theme neon"),
             Err(CommandError::InvalidArgument { command: "theme", .. })
@@ -462,6 +593,17 @@ mod tests {
     }
 
     #[test]
+    fn slash_words_identify_custom_command_candidates() {
+        assert_eq!(slash_word("/review src/lib.rs"), Some("review"));
+        assert_eq!(slash_word("  /team:deploy_v2"), Some("team:deploy_v2"));
+        assert_eq!(slash_word("/usr/bin/env is missing"), Some("usr/bin/env"));
+        assert_eq!(slash_word("/ leading"), None);
+        assert_eq!(slash_word("/"), None);
+        assert_eq!(slash_word("plain"), None);
+        assert!(is_builtin("HELP") && is_builtin("resume") && !is_builtin("review"));
+    }
+
+    #[test]
     fn prefix_matching_covers_aliases_in_registry_order() {
         let names =
             |prefix: &str| matching(prefix).iter().map(|spec| spec.name).collect::<Vec<_>>();
@@ -479,6 +621,11 @@ mod tests {
         assert!(!Command::Model(None).needs_runtime());
         assert!(!Command::Diff.needs_runtime());
         assert!(Command::New.requires_idle());
+        assert!(
+            Command::Fork.requires_idle() && Command::Export(ExportFormat::Json).requires_idle()
+        );
+        assert!(!Command::Status.requires_idle());
+        assert!(!Command::Permissions { clear: true }.requires_idle());
         assert!(!Command::Help.requires_idle());
         assert!(!Command::Model(None).requires_idle());
     }
