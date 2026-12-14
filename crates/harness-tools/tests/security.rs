@@ -276,3 +276,32 @@ async fn cancelling_a_running_command_returns_promptly() {
     assert!(result.is_error);
     assert!(result.output.contains("cancelled"));
 }
+
+#[test]
+fn every_standard_tool_has_an_explicit_side_effect_class() {
+    use harness_core::ToolKind;
+    let registry = harness_tools::standard_registry();
+    let unclassified: Vec<&str> = registry
+        .names()
+        .into_iter()
+        .filter(|name| registry.kind(name) == ToolKind::Other)
+        .collect();
+    assert!(
+        unclassified.is_empty(),
+        "classify these tools in READ_TOOLS, EDIT_TOOLS, EXECUTE_TOOLS or NETWORK_TOOLS: \
+         {unclassified:?}"
+    );
+    for (name, kind) in [
+        ("read_file", ToolKind::Read),
+        ("glob", ToolKind::Read),
+        ("git_log", ToolKind::Read),
+        ("multi_edit", ToolKind::Edit),
+        ("apply_patch", ToolKind::Edit),
+        ("bash", ToolKind::Execute),
+        ("bash_background", ToolKind::Execute),
+        ("git_commit", ToolKind::Execute),
+        ("web_fetch", ToolKind::Network),
+    ] {
+        assert_eq!(registry.kind(name), kind, "{name}");
+    }
+}

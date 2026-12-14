@@ -15,8 +15,8 @@ mod file_ops;
 mod fs;
 mod fuzzy;
 mod git;
-mod glob;
 mod git_tools;
+mod glob;
 mod html_text;
 mod instructions;
 mod list_files;
@@ -59,8 +59,8 @@ pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
 pub use file_ops::{DeleteFile, MoveFile};
 pub use git::{GitDiff, GitStatus};
-pub use glob::Glob;
 pub use git_tools::{GitBlame, GitBranch, GitCommit, GitLog, GitShow};
+pub use glob::Glob;
 pub use html_text::{HtmlText, html_to_text, html_to_text_with};
 pub use instructions::{
     InstructionFile, MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_FILES,
@@ -119,7 +119,6 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(RepositoryMap).expect("repository_map registration");
     registry.register(GitStatus).expect("git_status registration");
     registry.register(GitDiff).expect("git_diff registration");
-    classify_standard_tools(&mut registry);
     registry.register(GitLog).expect("git_log registration");
     registry.register(GitShow).expect("git_show registration");
     registry.register(GitBlame).expect("git_blame registration");
@@ -129,6 +128,8 @@ pub fn standard_registry() -> ToolRegistry {
     for tool in session_tools(SessionToolState::default()) {
         registry.register_shared(tool).expect("session tool registration");
     }
+    // Classification only applies to registered tools, so it comes last.
+    classify_standard_tools(&mut registry);
     registry
 }
 
@@ -148,6 +149,9 @@ pub const READ_TOOLS: &[&str] = &[
     "git_blame",
     "git_branch",
     "todo_read",
+    // The task list is the agent's own scratch state, not the workspace:
+    // updating it needs no approval.
+    "todo_write",
     "bash_output",
     "bash_list",
 ];
