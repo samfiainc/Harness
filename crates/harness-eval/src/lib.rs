@@ -12,6 +12,7 @@ mod error;
 mod json;
 mod manifest;
 mod run;
+pub mod stats;
 mod verdict;
 
 pub use comparison::{
