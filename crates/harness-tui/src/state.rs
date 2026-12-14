@@ -68,6 +68,44 @@ pub struct ToolStatus {
     pub started_at: Duration,
     /// Whether this card shows its full output rather than a preview.
     pub expanded: bool,
+    /// For a finished sub-agent (`task`) call: what the delegation cost.
+    pub report: Option<TaskReport>,
+}
+
+/// The structured result of a sub-agent (`task`) call.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskReport {
+    /// The sub-agent type that ran.
+    pub agent: String,
+    /// Model round-trips the sub-agent took.
+    pub steps: u64,
+    /// Tokens the sub-agent spent (already charged to this session's run).
+    pub usage: Usage,
+    /// Why the sub-agent stopped, when the runtime said.
+    pub finish_reason: Option<FinishReason>,
+}
+
+/// Reads a `task` tool's structured result
+/// (`{agent, session_id, finish_reason, steps, usage}`). Missing or malformed fields
+/// fall back to neutral values; a result that is not an object at all yields `None`.
+#[must_use]
+pub(crate) fn parse_task_report(structured: &Value) -> Option<TaskReport> {
+    let object = structured.as_object()?;
+    Some(TaskReport {
+        agent: object
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(|agent| bounded(agent.to_owned(), 64).0)
+            .unwrap_or_default(),
+        steps: object.get("steps").and_then(Value::as_u64).unwrap_or(0),
+        usage: object
+            .get("usage")
+            .and_then(|usage| serde_json::from_value(usage.clone()).ok())
+            .unwrap_or_default(),
+        finish_reason: object
+            .get("finish_reason")
+            .and_then(|reason| serde_json::from_value(reason.clone()).ok()),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -580,6 +618,7 @@ impl AppState {
                     truncated: false,
                     started_at: self.clock,
                     expanded: false,
+                    report: None,
                 };
                 match self.tool_index.get(&call.id).copied() {
                     Some(index) => {
@@ -607,6 +646,7 @@ impl AppState {
                             truncated: false,
                             started_at: self.clock,
                             expanded: false,
+                            report: None,
                         }));
                         self.tool_index.insert(result.call_id.clone(), index);
                         index
@@ -619,6 +659,9 @@ impl AppState {
                     tool.output = output;
                     tool.duration = Some(result.duration);
                     tool.truncated = result.truncated || cut;
+                    if tool.name == harness_runtime::TASK_TOOL {
+                        tool.report = parse_task_report(&result.structured);
+                    }
                     if !result.is_error
                         && matches!(tool.name.as_str(), "todo_write" | "todo_read")
                         && let Some(todos) = parse_todos(&result.structured)
@@ -1483,6 +1526,42 @@ mod tests {
         // todo_read reports the same shape; an empty list clears the panel.
         finish_tool(&mut state, &session, 11, "todo_read", json!({"todos": []}), false);
         assert!(state.todos().is_empty());
+    }
+
+    #[test]
+    fn sub_agent_results_keep_their_steps_usage_and_finish_reason() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        let structured = json!({
+            "agent": "explore",
+            "session_id": SessionId::new(),
+            "finish_reason": "max_steps",
+            "steps": 12,
+            "usage": {"input_tokens": 9_000, "output_tokens": 400},
+        });
+        let id = finish_tool(&mut state, &session, 1, "task", structured, false);
+        let report = state.tool(&id).unwrap().report.clone().unwrap();
+        assert_eq!(report.agent, "explore");
+        assert_eq!(report.steps, 12);
+        assert_eq!((report.usage.input_tokens, report.usage.output_tokens), (9_000, 400));
+        assert_eq!(report.finish_reason, Some(FinishReason::MaxSteps));
+
+        // Malformed fields degrade to neutral values; other tools never get a report.
+        let odd = json!({"agent": 7, "steps": "many", "usage": [], "finish_reason": "odd"});
+        let id = finish_tool(&mut state, &session, 3, "task", odd, false);
+        assert_eq!(
+            state.tool(&id).unwrap().report,
+            Some(TaskReport {
+                agent: String::new(),
+                steps: 0,
+                usage: Usage::default(),
+                finish_reason: None
+            })
+        );
+        let id = finish_tool(&mut state, &session, 5, "task", Value::Null, true);
+        assert_eq!(state.tool(&id).unwrap().report, None, "a failure has no report");
+        let id = finish_tool(&mut state, &session, 7, "read_file", json!({"steps": 1}), false);
+        assert_eq!(state.tool(&id).unwrap().report, None);
     }
 
     #[test]

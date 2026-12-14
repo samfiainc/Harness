@@ -27,6 +27,8 @@ const PREVIEW_LINES: usize = 4;
 const PREVIEW_DIFF_LINES: usize = 14;
 /// Output or diff lines shown on an expanded card; the rest is summarised.
 const MAX_EXPANDED_LINES: usize = 400;
+/// Report lines shown on a collapsed sub-agent card.
+const PREVIEW_REPORT_LINES: usize = 8;
 /// Reasoning lines shown live while the model is still thinking.
 const THINKING_TAIL_LINES: usize = 4;
 /// Wrapped lines kept in memory for off-screen entries before they are dropped (their
@@ -298,7 +300,7 @@ fn hidden_hint(
     hidden: usize,
     truncated: bool,
     expandable: bool,
-    theme: &Theme,
+    context: &RenderContext<'_>,
 ) -> Option<Line<'static>> {
     if hidden == 0 && !truncated {
         return None;
@@ -311,12 +313,123 @@ fn hidden_hint(
         }
     }
     if truncated {
-        hint.push_str(if hidden > 0 { " · output truncated" } else { "… output truncated" });
+        hint.push_str(if hidden > 0 { " · truncated" } else { "… output truncated" });
     }
-    Some(Line::styled(hint, theme.dim))
+    Some(Line::styled(text::truncate(&hint, context.width), context.theme.dim))
+}
+
+/// A sub-agent (`task`) call: who was asked to do what, a live timer while it works,
+/// and afterwards its report as Markdown with what the delegation cost.
+fn render_task(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'static>> {
+    let theme = context.theme;
+    let expanded = tool.expanded || context.expand_tools;
+    let argument = |key: &str| {
+        tool.arguments
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(|value| text::sanitize(value).replace('\n', " "))
+            .filter(|value| !value.trim().is_empty())
+    };
+    let agent = tool
+        .report
+        .as_ref()
+        .map(|report| text::sanitize(&report.agent).replace('\n', " "))
+        .filter(|agent| !agent.is_empty())
+        .or_else(|| argument("agent"))
+        .unwrap_or_else(|| "agent".to_owned());
+    let description = argument("description").unwrap_or_default();
+
+    let (mut status, status_style) = match tool.state {
+        ToolState::Running => {
+            let elapsed = context.clock.saturating_sub(tool.started_at);
+            let spinner = SPINNER[(context.frame % SPINNER.len() as u64) as usize];
+            (format!("{spinner} {}", tools::format_duration(elapsed)), theme.tool_running)
+        }
+        ToolState::Succeeded => (
+            format!("✓ {}", tools::format_duration(tool.duration.unwrap_or_default())),
+            theme.tool_ok,
+        ),
+        ToolState::Failed => (
+            format!("✗ failed · {}", tools::format_duration(tool.duration.unwrap_or_default())),
+            theme.tool_error,
+        ),
+        ToolState::Cancelled => ("⊘ cancelled".to_owned(), theme.dim),
+    };
+    if let Some(report) = &tool.report {
+        status.push_str(&format!(" · {} step{}", report.steps, plural(report.steps as usize)));
+        status.push_str(&format!(
+            " · ↑{} ↓{}",
+            crate::ui::format_tokens(report.usage.input_tokens),
+            crate::ui::format_tokens(report.usage.output_tokens)
+        ));
+        match report.finish_reason {
+            Some(harness_core::FinishReason::MaxSteps) => status.push_str(" · hit step limit"),
+            Some(harness_core::FinishReason::MaxTokens) => status.push_str(" · cut off"),
+            _ => {}
+        }
+    }
+
+    let icon = tools::icon(&tool.name);
+    let budget = context.width.saturating_sub(2 + text::display_width(&status) + 2).max(1);
+    let agent = text::truncate(&agent, budget);
+    let description =
+        text::truncate(&description, budget.saturating_sub(text::display_width(&agent) + 1));
+    let mut header = vec![
+        Span::styled(format!("{icon} "), status_style),
+        Span::styled(agent.clone(), theme.accent),
+    ];
+    if !description.is_empty() {
+        header.push(Span::styled(format!(" {description}"), theme.text));
+    }
+    header.push(Span::raw("  "));
+    header.push(Span::styled(status, status_style));
+    if text::spans_width(&header) > context.width {
+        header = vec![
+            Span::styled(format!("{icon} "), status_style),
+            Span::styled(text::truncate(&agent, context.width.saturating_sub(2)), theme.accent),
+        ];
+    }
+    let mut lines = vec![Line::from(header)];
+
+    let inner = context.width.saturating_sub(4).max(1);
+    let bar = Span::styled("  │ ", theme.dim);
+    if tool.state == ToolState::Running || (expanded && tool.output.is_empty()) {
+        // Until there is a report, an expanded card shows what was asked.
+        if expanded && let Some(prompt) = argument("prompt") {
+            let body = [Span::styled(prompt, theme.dim)];
+            let wrapped = wrap_spans(&body, inner, &[], &[]);
+            let hidden = wrapped.len().saturating_sub(MAX_EXPANDED_LINES);
+            lines.extend(with_gutter(
+                wrapped.into_iter().take(MAX_EXPANDED_LINES).collect(),
+                bar.clone(),
+                &bar,
+            ));
+            lines.extend(hidden_hint(hidden, false, false, context));
+        }
+        return lines;
+    }
+    let output = tool.output.trim_end();
+    if output.is_empty() {
+        lines.extend(hidden_hint(0, tool.truncated, false, context));
+        return lines;
+    }
+    let body = if tool.state == ToolState::Failed {
+        let spans = [Span::styled(text::sanitize(output).into_owned(), theme.tool_error)];
+        wrap_spans(&spans, inner, &[], &[])
+    } else {
+        markdown::render(output, theme, MarkdownOptions { width: inner, streaming: false })
+    };
+    let limit = if expanded { MAX_EXPANDED_LINES } else { PREVIEW_REPORT_LINES };
+    let hidden = body.len().saturating_sub(limit);
+    lines.extend(with_gutter(body.into_iter().take(limit).collect(), bar.clone(), &bar));
+    lines.extend(hidden_hint(hidden, tool.truncated, !expanded, context));
+    lines
 }
 
 fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'static>> {
+    if tool.name == harness_runtime::TASK_TOOL {
+        return render_task(tool, context);
+    }
     let theme = context.theme;
     let expanded = tool.expanded || context.expand_tools;
     let diffs =
@@ -398,7 +511,7 @@ fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'stat
             budget -= shown;
             hidden += file.lines.len() - shown;
         }
-        lines.extend(hidden_hint(hidden, false, !expanded, theme));
+        lines.extend(hidden_hint(hidden, false, !expanded, context));
         return lines;
     }
 
@@ -408,7 +521,7 @@ fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'stat
         && !expanded;
     let output = text::sanitize(if in_panel { "" } else { tool.output.trim_end() });
     if output.is_empty() {
-        lines.extend(hidden_hint(0, tool.truncated, false, theme));
+        lines.extend(hidden_hint(0, tool.truncated, false, context));
         return lines;
     }
     let limit = if expanded { MAX_EXPANDED_LINES } else { PREVIEW_LINES };
@@ -429,7 +542,7 @@ fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'stat
             lines.push(Line::from(spans));
         }
     }
-    lines.extend(hidden_hint(total.saturating_sub(limit), tool.truncated, !expanded, theme));
+    lines.extend(hidden_hint(total.saturating_sub(limit), tool.truncated, !expanded, context));
     lines
 }
 
@@ -455,7 +568,7 @@ fn render_diff_entry(
         parsed.len().saturating_sub(limit),
         false,
         !context.expand_tools,
-        theme,
+        context,
     ));
     lines
 }
@@ -785,6 +898,7 @@ mod tests {
             truncated: false,
             started_at: Duration::from_millis(8_800),
             expanded: false,
+            report: None,
         }
     }
 
@@ -846,6 +960,158 @@ mod tests {
         );
     }
 
+    fn task(state: ToolState, output: &str, report: Option<crate::TaskReport>) -> ToolStatus {
+        let mut status = tool(
+            "task",
+            json!({
+                "agent": "explore",
+                "description": "Find the parser bug",
+                "prompt": "Look through src/parse.rs\nand report where ranges are built.",
+            }),
+            state,
+            output,
+        );
+        status.report = report;
+        status
+    }
+
+    fn report(steps: u64, reason: harness_core::FinishReason) -> crate::TaskReport {
+        crate::TaskReport {
+            agent: "explore".into(),
+            steps,
+            usage: harness_core::Usage {
+                input_tokens: 12_345,
+                output_tokens: 950,
+                ..harness_core::Usage::default()
+            },
+            finish_reason: Some(reason),
+        }
+    }
+
+    #[test]
+    fn sub_agent_cards_show_who_is_working_on_what_and_for_how_long() {
+        let theme = Theme::default();
+        let context = context(&theme, 70);
+        let running = task(ToolState::Running, "", None);
+        let lines = render_entry(&TranscriptEntry::Tool(running.clone()), &context);
+        assert_eq!(
+            lines.iter().map(line_text).collect::<Vec<_>>(),
+            ["◈ explore Find the parser bug  ⠋ 1.2s"]
+        );
+        assert_eq!(lines[0].spans[1].style, theme.accent, "the agent name stands out");
+        assert!(is_animated(&TranscriptEntry::Tool(running.clone())));
+
+        // Expanding a card that has no report yet shows what was asked.
+        let expanded = RenderContext { expand_tools: true, ..context };
+        assert_eq!(
+            rendered(&TranscriptEntry::Tool(running), &expanded)[1..],
+            ["  │ Look through src/parse.rs and report where ranges are built."]
+        );
+
+        let cancelled = task(ToolState::Cancelled, "", None);
+        assert_eq!(
+            rendered(&TranscriptEntry::Tool(cancelled), &context),
+            ["◈ explore Find the parser bug  ⊘ cancelled"]
+        );
+    }
+
+    #[test]
+    fn finished_sub_agents_report_in_markdown_with_steps_and_tokens() {
+        let theme = Theme::default();
+        let context = context(&theme, 70);
+        let output = "The bug is in **`parse_range`**:\n\n- the end bound is inclusive\n- `len + 1` overshoots";
+        let done = task(
+            ToolState::Succeeded,
+            output,
+            Some(report(7, harness_core::FinishReason::Completed)),
+        );
+        let lines = render_entry(&TranscriptEntry::Tool(done), &context);
+        let text: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            text,
+            [
+                "◈ explore Find the parser bug  ✓ 17ms · 7 steps · ↑12.3k ↓950",
+                "  │ The bug is in parse_range:",
+                "  │ ",
+                "  │ • the end bound is inclusive",
+                "  │ • len + 1 overshoots",
+            ]
+        );
+        assert!(
+            lines[1].spans.iter().any(|span| span.style.bg == theme.inline_code.bg
+                && span.content.contains("parse_range")),
+            "the report is rendered, not shown as source"
+        );
+
+        // A long report is previewed; expanding shows all of it.
+        let long: String = (1..=30).map(|n| format!("Finding {n}.\n\n")).collect();
+        let mut card = task(
+            ToolState::Succeeded,
+            &long,
+            Some(report(1, harness_core::FinishReason::MaxSteps)),
+        );
+        let collapsed = rendered(&TranscriptEntry::Tool(card.clone()), &context);
+        assert!(
+            collapsed[0].ends_with("· 1 step · ↑12.3k ↓950 · hit step limit"),
+            "{collapsed:#?}"
+        );
+        assert_eq!(collapsed.len(), 1 + PREVIEW_REPORT_LINES + 1);
+        assert_eq!(collapsed.last().unwrap(), "    … +51 lines (ctrl+o or click to expand)");
+        card.expanded = true;
+        let expanded = rendered(&TranscriptEntry::Tool(card), &context);
+        assert_eq!(expanded.len(), 1 + 59);
+        assert_eq!(expanded.last().unwrap(), "  │ Finding 30.");
+
+        // A failure shows the error as plain text, never as Markdown or escapes.
+        let failed = task(ToolState::Failed, "the sub-agent failed: **boom** \u{1b}[2J", None);
+        let lines = render_entry(&TranscriptEntry::Tool(failed), &context);
+        assert_eq!(line_text(&lines[0]), "◈ explore Find the parser bug  ✗ failed · 17ms");
+        assert_eq!(line_text(&lines[1]), "  │ the sub-agent failed: **boom** [2J");
+        assert_eq!(lines[1].spans[1].style, theme.tool_error);
+    }
+
+    #[test]
+    fn sub_agent_cards_fit_any_width_and_survive_missing_arguments() {
+        let theme = Theme::default();
+        let bare = ToolStatus {
+            arguments: json!(null),
+            ..task(
+                ToolState::Succeeded,
+                "done",
+                Some(report(2, harness_core::FinishReason::Completed)),
+            )
+        };
+        assert_eq!(
+            rendered(&TranscriptEntry::Tool(bare), &context(&theme, 60)),
+            ["◈ explore  ✓ 17ms · 2 steps · ↑12.3k ↓950", "  │ done",]
+        );
+        let unnamed = ToolStatus { arguments: json!({}), ..task(ToolState::Running, "", None) };
+        assert_eq!(
+            rendered(&TranscriptEntry::Tool(unnamed), &context(&theme, 60)),
+            ["◈ agent  ⠋ 1.2s"]
+        );
+        let long =
+            "界 wide | table |\n|---|---|\n| a | b |\n\n```\ncode that is quite long indeed\n```";
+        let card = task(
+            ToolState::Succeeded,
+            long,
+            Some(report(3, harness_core::FinishReason::Completed)),
+        );
+        for width in 1..60 {
+            for line in render_entry(&TranscriptEntry::Tool(card.clone()), &context(&theme, width))
+            {
+                // Below this a Markdown table cannot shrink any further.
+                if width >= 16 {
+                    assert!(
+                        text::spans_width(&line.spans) <= width,
+                        "{width}: {:?}",
+                        line_text(&line)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn output_previews_collapse_and_expand() {
         let theme = Theme::default();
@@ -856,7 +1122,7 @@ mod tests {
         let collapsed = rendered(&TranscriptEntry::Tool(status.clone()), &context(&theme, 60));
         assert_eq!(collapsed.len(), 1 + PREVIEW_LINES + 1);
         assert_eq!(collapsed[1], "  ⎿ line 1");
-        assert_eq!(collapsed[5], "    … +6 lines (ctrl+o or click to expand) · output truncated");
+        assert_eq!(collapsed[5], "    … +6 lines (ctrl+o or click to expand) · truncated");
 
         status.expanded = true;
         let expanded = rendered(&TranscriptEntry::Tool(status.clone()), &context(&theme, 60));

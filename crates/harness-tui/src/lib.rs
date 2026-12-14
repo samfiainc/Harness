@@ -54,8 +54,8 @@ pub use history::{
 pub use input::{InputState, MAX_INPUT_BYTES};
 pub use state::{
     AppState, MAX_QUEUED_PROMPTS, MAX_TODOS, MAX_TOOL_OUTPUT_BYTES, NoticeLevel, Overlay, RunState,
-    ScrollState, SessionChoice, SessionPicker, Submission, TodoCounts, TodoEntry, TodoState,
-    ToolState, ToolStatus, TranscriptEntry,
+    ScrollState, SessionChoice, SessionPicker, Submission, TaskReport, TodoCounts, TodoEntry,
+    TodoState, ToolState, ToolStatus, TranscriptEntry,
 };
 pub use theme::{Theme, ThemeName, UnknownTheme};
 pub use transcript::{RenderStats, TranscriptView};

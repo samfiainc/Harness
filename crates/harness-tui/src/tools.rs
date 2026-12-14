@@ -15,6 +15,7 @@ pub(crate) fn icon(name: &str) -> &'static str {
         "search_content" | "repository_map" => "⌕",
         "list_files" | "directory_tree" => "▤",
         "todo_write" | "todo_read" => "☑",
+        "task" => "◈",
         name if name.starts_with("git_") => "±",
         _ => "⚙",
     }
@@ -85,6 +86,7 @@ pub(crate) fn summarize(name: &str, arguments: &Value) -> String {
             )
         }),
         "todo_read" => Some(String::new()),
+        "task" => text("description").map(str::to_owned),
         "search_content" | "repository_map" => text("query").map(|query| match text("path") {
             Some(path) if !path.is_empty() && path != "." => format!("{query:?} in {path}"),
             _ => format!("{query:?}"),
