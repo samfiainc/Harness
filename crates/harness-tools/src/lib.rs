@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod apply_patch;
 mod edit_file;
 mod error;
 mod fs;
@@ -15,6 +16,7 @@ mod tool;
 mod workspace;
 mod write_file;
 
+pub use apply_patch::ApplyPatch;
 pub use edit_file::EditFile;
 pub use error::ToolError;
 pub use list_files::ListFiles;
@@ -30,6 +32,7 @@ pub use write_file::WriteFile;
 /// Construct a registry with non-process standard coding tools.
 pub fn standard_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
+    registry.register(ApplyPatch).expect("apply_patch registration");
     registry.register(ListFiles).expect("list_files registration");
     registry.register(ReadFile).expect("read_file registration");
     registry.register(WriteFile).expect("write_file registration");
