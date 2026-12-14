@@ -303,3 +303,29 @@ Related: a session whose process was killed mid-run keeps reporting `MissingTerm
 ## `harness serve` silently ignores `--resume` and `--continue`
 
 `harness serve --help` lists `-r/--resume` and `-c/--continue` because the agent options are shared by every command. `serve` never opens a session itself, so the flags have no effect and no warning is printed.
+
+## `--json` and `--stream-json` are documented as conflicting but both are accepted
+
+`harness run --help` describes `--stream-json`, and the source marks it `conflicts_with = "json"`. Because `--json` is a global flag defined on the parent command, the conflict is never triggered: `harness --json run … --stream-json` is accepted and behaves as `--stream-json`.
+
+```sh
+harness --json run hi --provider mock --stream-json < /dev/null | head -c 60
+```
+
+```text
+{"id":"294428b4-73d6-438f-b704-e8f3725a2c4a","session_id":"fc
+```
+
+## Exit status 2 is shared by "stopped at a limit" and command-line errors
+
+The README gives `2` as the status "when it stopped at a limit". Argument errors reported by the option parser also exit `2` (`harness run` with no prompt, an unknown flag, an invalid `--mode`). A script that treats `2` as "resume later" will misread a typo.
+
+```sh
+harness run --bogus; echo $?        # 2
+```
+
+Workaround: with `--json`, a limit leaves a report on standard output and a usage error leaves it empty. See [automation](automation.md#exit-status).
+
+## `run_cancelled` and `checkpoint` events are documented but never emitted
+
+`crates/harness-server/README.md` lists `run_cancelled` and `checkpoint` among the event kinds, and both exist in `EventKind`. No code path in the runtime, the binary, or the server emits either. A cancelled run ends with `run_finished` and `"reason":"cancelled"`.
