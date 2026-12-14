@@ -60,7 +60,7 @@ A checkmark means the code exists, is wired into the `harness` binary, and has t
 6. **Per-request usage events**, so frontends can show exact context usage instead of an estimate.
 7. **Sub-agent visibility.** Forward sub-agent events to the parent's stream so UIs can show nested progress; per-agent model selection.
 8. **MCP OAuth** and automatic Streamable-HTTP → SSE fallback.
-9. **Fewer snapshot writes.** The session snapshot is rewritten after every durable event; coalescing back-to-back events (a tool result and its message) needs a change in the loop. Also: have the server delete sessions through the store, and write a schema version into snapshots.
+9. **Fewer snapshot writes.** The session snapshot is rewritten after every durable event; coalescing back-to-back events (a tool result and its message) needs a change in the loop. Also: write a schema version into snapshots.
 10. **Sandbox the remaining process spawns** (git tools, hooks, MCP stdio servers) and add Landlock as a second Linux backend.
 11. **ratatui 0.30**, removing the three advisory exceptions in `deny.toml`.
 12. **Images** in prompts and tool results (the providers can send them; the tools and frontends cannot produce them yet).

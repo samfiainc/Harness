@@ -25,6 +25,7 @@ All notable changes to Harness are recorded here. The project has not made a tag
 - The minimum supported Rust version is 1.88.
 
 ### Fixed
+- `DELETE /v1/sessions/{id}` removes the session from storage instead of hiding it until the server restarts.
 - Streaming no longer rewrites the session snapshot and fsyncs the event log on every token.
 - A cancelled or interrupted run always leaves a transcript that providers accept on resume: every tool call has a result.
 - Container paths in the SWE evaluation adapter are validated as POSIX paths on every host platform.
