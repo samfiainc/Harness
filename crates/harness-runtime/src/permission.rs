@@ -389,16 +389,22 @@ impl Permissions {
         }
         let mode = self.mode();
         let safety = self.command_safety(call, kind);
+        let asks = |rule: &PermissionRule| PermissionOutcome::Ask {
+            reason: format!("rule `{rule}` requires approval"),
+        };
         // Plan mode is a hard read-only boundary that allow rules cannot
-        // widen; only commands proven to be read-only pass it.
+        // widen; only commands proven to be read-only pass it, and an ask
+        // rule covering one of those still gets its prompt.
         if mode == PermissionMode::Plan && kind != ToolKind::Read {
             return match safety {
-                CommandSafety::ReadOnly => PermissionOutcome::Allow,
+                CommandSafety::ReadOnly => {
+                    matching(RuleAction::Ask).map_or(PermissionOutcome::Allow, asks)
+                }
                 _ => mode.default_outcome(kind),
             };
         }
         if let Some(rule) = matching(RuleAction::Ask) {
-            return PermissionOutcome::Ask { reason: format!("rule `{rule}` requires approval") };
+            return asks(rule);
         }
         if matching(RuleAction::Allow).is_some() {
             return PermissionOutcome::Allow;
@@ -745,6 +751,28 @@ mod tests {
         assert!(matches!(
             rules.evaluate(&bash("echo * | wc -l; id"), kind),
             PermissionOutcome::Ask { .. }
+        ));
+    }
+
+    #[test]
+    fn an_ask_rule_still_asks_about_a_read_only_command_in_plan_mode() {
+        let permissions = Permissions::new(PermissionMode::Plan)
+            .with_command_classifier(standard_command_classifier())
+            .with_rules(["bash(git log*)"], RuleAction::Ask)
+            .unwrap()
+            .with_rules(["bash(git diff*)"], RuleAction::Allow)
+            .unwrap();
+        let kind = ToolKind::Execute;
+        assert!(matches!(
+            permissions.evaluate(&bash("git log --oneline"), kind),
+            PermissionOutcome::Ask { .. }
+        ));
+        assert_eq!(permissions.evaluate(&bash("git status"), kind), PermissionOutcome::Allow);
+        assert_eq!(permissions.evaluate(&bash("git diff"), kind), PermissionOutcome::Allow);
+        // The ask rule does not turn a mutating command into something approvable.
+        assert!(matches!(
+            permissions.evaluate(&bash("git log && rm -rf build"), kind),
+            PermissionOutcome::Deny { .. }
         ));
     }
 
