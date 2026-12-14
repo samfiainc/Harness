@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream,
-    RateLimitTracker, StopReason, StreamEvent, http,
+    CompletionRequest, ModelCatalog, ModelOption, ModelProvider, ModelSpec, ProviderError,
+    ProviderErrorKind, ProviderId, ProviderStream, RateLimitTracker, ReasoningControl, StopReason,
+    StreamEvent, TopEffort, http,
     tool_args::{MAX_TOOL_ARGUMENT_BYTES, parse_tool_arguments},
 };
 
@@ -42,6 +43,11 @@ pub struct OpenAiProvider {
     max_tokens_param: MaxTokensParam,
     stream_usage: bool,
     rate_limits: Option<RateLimitTracker>,
+    /// Describes OpenAI's own models; absent for other servers.
+    catalog: Option<ModelCatalog>,
+    /// Whether the server is OpenAI's own API.
+    official: bool,
+    reasoning_effort: Option<bool>,
 }
 
 impl OpenAiProvider {
@@ -82,11 +88,9 @@ impl OpenAiProvider {
             .user_agent(concat!("harness/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| ProviderError::new(ProviderErrorKind::Network, error.to_string()))?;
-        let max_tokens_param = if base_url.contains("://api.openai.com") {
-            MaxTokensParam::MaxCompletionTokens
-        } else {
-            MaxTokensParam::MaxTokens
-        };
+        let official = base_url.contains("://api.openai.com");
+        let max_tokens_param =
+            if official { MaxTokensParam::MaxCompletionTokens } else { MaxTokensParam::MaxTokens };
         Ok(Self {
             client,
             api_key,
@@ -95,7 +99,34 @@ impl OpenAiProvider {
             max_tokens_param,
             stream_usage: true,
             rate_limits: None,
+            catalog: (official || id == "openai").then(ModelCatalog::built_in),
+            official,
+            reasoning_effort: None,
         })
+    }
+
+    /// Sets the catalog that describes the models this server offers under
+    /// OpenAI's names: which reason, on what scale, and which reject a
+    /// sampling temperature. `None` means the server's models are unknown.
+    ///
+    /// The default is the built-in catalog for OpenAI's own endpoint and
+    /// `None` for every other server.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: Option<ModelCatalog>) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
+    /// Forces `reasoning_effort` on or off for models the catalog does not
+    /// describe.
+    ///
+    /// By default the field is sent to such a model only on OpenAI's own
+    /// endpoint, because servers that do not know the field may reject the
+    /// request. Pass `true` for a compatible server that documents it.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, enabled: bool) -> Self {
+        self.reasoning_effort = Some(enabled);
+        self
     }
 
     pub fn from_env() -> Result<Self, ProviderError> {
@@ -140,6 +171,72 @@ impl OpenAiProvider {
     fn endpoint(&self) -> String {
         format!("{}/chat/completions", self.base_url)
     }
+
+    fn body_options(&self, request: &CompletionRequest) -> BodyOptions {
+        let spec = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.find_for_provider(ProviderId::OpenAi, &request.model));
+        let unknown_models_reason = self.reasoning_effort.unwrap_or(self.official);
+        BodyOptions {
+            max_tokens_param: self.max_tokens_param,
+            stream_usage: self.stream_usage,
+            reasoning_effort: reasoning_effort(request, spec, unknown_models_reason),
+            send_temperature: spec.is_none_or(|spec| spec.supports(ModelOption::Temperature)),
+        }
+    }
+}
+
+/// How one request body is phrased for the server and model at hand.
+#[derive(Clone, Copy, Debug)]
+struct BodyOptions {
+    max_tokens_param: MaxTokensParam,
+    stream_usage: bool,
+    /// The `reasoning_effort` value to send, if any.
+    reasoning_effort: Option<&'static str>,
+    /// Whether the model accepts a caller-chosen temperature.
+    send_temperature: bool,
+}
+
+/// The `reasoning_effort` value for a request, or `None` to leave it out.
+///
+/// Chat Completions takes `reasoning_effort` at the top level; the accepted
+/// values depend on the model.
+/// <https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort>
+fn reasoning_effort(
+    request: &CompletionRequest,
+    spec: Option<&ModelSpec>,
+    unknown_models_reason: bool,
+) -> Option<&'static str> {
+    let reasoning = request.reasoning?;
+    let top = match spec.map(|spec| spec.reasoning_control) {
+        Some(ReasoningControl::Effort { top, .. }) => top,
+        // No OpenAI model takes a budget; treat one as the common scale.
+        Some(ReasoningControl::Budget) => TopEffort::High,
+        Some(ReasoningControl::None) => {
+            tracing::debug!(
+                model = %request.model,
+                "model does not support reasoning; the reasoning option is ignored"
+            );
+            return None;
+        }
+        None if unknown_models_reason => TopEffort::High,
+        None => {
+            tracing::debug!(
+                model = %request.model,
+                "reasoning support of this model is unknown; the reasoning option is ignored \
+                 (enable it with OpenAiProvider::with_reasoning_effort)"
+            );
+            return None;
+        }
+    };
+    if reasoning.budget_tokens.is_some() {
+        tracing::debug!(
+            model = %request.model,
+            "OpenAI models are steered by effort; the thinking budget is ignored"
+        );
+    }
+    Some(top.wire_name(reasoning.effort))
 }
 
 #[async_trait]
@@ -156,7 +253,7 @@ impl ModelProvider for OpenAiProvider {
         if cancellation.is_cancelled() {
             return Err(ProviderError::cancelled());
         }
-        let body = request_body(&request, self.max_tokens_param, self.stream_usage)?;
+        let body = request_body(&request, self.body_options(&request))?;
         let mut builder =
             self.client.post(self.endpoint()).header(header::ACCEPT, "text/event-stream");
         if let Some(api_key) = &self.api_key {
@@ -189,11 +286,7 @@ impl ModelProvider for OpenAiProvider {
     }
 }
 
-fn request_body(
-    request: &CompletionRequest,
-    max_tokens_param: MaxTokensParam,
-    stream_usage: bool,
-) -> Result<Value, ProviderError> {
+fn request_body(request: &CompletionRequest, options: BodyOptions) -> Result<Value, ProviderError> {
     let messages = request.messages.iter().map(message_json).collect::<Result<Vec<_>, _>>()?;
     let tools = request.tools.iter().map(tool_json).collect::<Vec<_>>();
     let mut body = json!({
@@ -201,12 +294,23 @@ fn request_body(
         "messages": messages,
         "stream": true,
     });
-    body[max_tokens_param.field()] = json!(request.max_output_tokens);
-    if stream_usage {
+    body[options.max_tokens_param.field()] = json!(request.max_output_tokens);
+    if options.stream_usage {
         body["stream_options"] = json!({ "include_usage": true });
     }
+    if let Some(effort) = options.reasoning_effort {
+        body["reasoning_effort"] = json!(effort);
+    }
     if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
+        if options.send_temperature {
+            body["temperature"] = json!(temperature);
+        } else {
+            tracing::debug!(
+                model = %request.model,
+                temperature,
+                "model does not accept a sampling temperature; it is not sent"
+            );
+        }
     }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
@@ -623,6 +727,105 @@ fn api_error(
 }
 
 #[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use crate::{ReasoningConfig, ReasoningEffort};
+
+    fn provider(id: &str, base_url: &str) -> OpenAiProvider {
+        OpenAiProvider::compatible(id, None, base_url).unwrap()
+    }
+
+    fn body(provider: &OpenAiProvider, model: &str, effort: Option<ReasoningEffort>) -> Value {
+        let mut request = CompletionRequest::new(model, vec![Message::user("hi")]);
+        request.reasoning = effort.map(Into::into);
+        request.max_output_tokens = 256;
+        request.temperature = Some(0.25);
+        request_body(&request, provider.body_options(&request)).unwrap()
+    }
+
+    #[test]
+    fn reasoning_models_get_reasoning_effort_and_no_temperature() {
+        let openai = provider("openai", "https://api.openai.com/v1");
+        assert_eq!(
+            body(&openai, "gpt-5.5", Some(ReasoningEffort::Medium)),
+            json!({
+                "model": "gpt-5.5",
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "max_completion_tokens": 256,
+                "reasoning_effort": "medium",
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+        );
+    }
+
+    #[test]
+    fn max_effort_is_clamped_to_each_models_scale() {
+        let openai = provider("openai", "https://api.openai.com/v1");
+        for (model, wire) in [
+            ("gpt-6.3-astra", "max"),
+            ("gpt-5.6-sol", "max"),
+            ("gpt-5.4-mini", "xhigh"),
+            ("gpt-5.1", "high"),
+            // Newer than the catalog: the scale every model has.
+            ("gpt-7", "high"),
+        ] {
+            let body = body(&openai, model, Some(ReasoningEffort::Max));
+            assert_eq!(body["reasoning_effort"], wire, "{model}");
+        }
+        assert_eq!(body(&openai, "gpt-5.5", Some(ReasoningEffort::Low))["reasoning_effort"], "low");
+    }
+
+    #[test]
+    fn models_without_reasoning_ignore_the_option_and_keep_temperature() {
+        let openai = provider("openai", "https://api.openai.com/v1");
+        let body = body(&openai, "gpt-4.1", Some(ReasoningEffort::High));
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["temperature"], 0.25);
+        // No reasoning requested: nothing is sent, even to a reasoning model.
+        assert!(self::body(&openai, "gpt-5.5", None).get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn other_servers_get_the_field_only_when_enabled() {
+        let groq = provider("groq", "https://api.groq.com/openai/v1");
+        let ignored = body(&groq, "qwen-qwq-32b", Some(ReasoningEffort::High));
+        assert!(ignored.get("reasoning_effort").is_none());
+        // Nothing is known about the model, so the temperature is passed on.
+        assert_eq!(ignored["temperature"], 0.25);
+        // An OpenAI model name on another server is not looked up in the catalog.
+        assert!(
+            body(&groq, "gpt-5.5", Some(ReasoningEffort::High)).get("reasoning_effort").is_none()
+        );
+
+        let enabled = groq.with_reasoning_effort(true);
+        assert_eq!(
+            body(&enabled, "qwen-qwq-32b", Some(ReasoningEffort::Max))["reasoning_effort"],
+            "high"
+        );
+
+        let disabled = provider("openai", "https://api.openai.com/v1")
+            .with_catalog(None)
+            .with_reasoning_effort(false);
+        assert!(
+            body(&disabled, "gpt-5.5", Some(ReasoningEffort::High))
+                .get("reasoning_effort")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_budget_is_ignored_in_favour_of_the_effort() {
+        let openai = provider("openai", "https://api.openai.com/v1");
+        let mut request = CompletionRequest::new("gpt-5.5", vec![Message::user("hi")]);
+        request.reasoning = Some(ReasoningConfig::new(ReasoningEffort::High).with_budget_tokens(1));
+        let body = request_body(&request, openai.body_options(&request)).unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
+        assert!(body.to_string().find("budget").is_none());
+    }
+}
+
+#[cfg(test)]
 mod usage_tests {
     use super::*;
 
@@ -723,7 +926,13 @@ mod tests {
             description: "Read a file".into(),
             input_schema: json!({"type": "object"}),
         }];
-        let body = request_body(&request, MaxTokensParam::MaxCompletionTokens, true).unwrap();
+        let options = BodyOptions {
+            max_tokens_param: MaxTokensParam::MaxCompletionTokens,
+            stream_usage: true,
+            reasoning_effort: None,
+            send_temperature: true,
+        };
+        let body = request_body(&request, options).unwrap();
         assert_eq!(
             body,
             json!({
@@ -751,7 +960,12 @@ mod tests {
             })
         );
 
-        let body = request_body(&request, MaxTokensParam::MaxTokens, false).unwrap();
+        let options = BodyOptions {
+            max_tokens_param: MaxTokensParam::MaxTokens,
+            stream_usage: false,
+            ..options
+        };
+        let body = request_body(&request, options).unwrap();
         assert_eq!(body["max_tokens"], 512);
         assert!(body.get("max_completion_tokens").is_none());
         assert!(body.get("stream_options").is_none());

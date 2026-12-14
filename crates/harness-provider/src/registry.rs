@@ -606,7 +606,13 @@ impl ProviderRegistry {
             ProviderApi::OpenAiChat => Arc::new(
                 OpenAiProvider::compatible(definition.name.as_str(), key, base_url)
                     .map_err(failed)?
-                    .with_rate_limits(tracker),
+                    .with_rate_limits(tracker)
+                    // Only the entry that serves OpenAI's catalog models may
+                    // interpret model names through the catalog.
+                    .with_catalog(
+                        (definition.catalog_provider == Some(ProviderId::OpenAi))
+                            .then(|| self.catalog.clone()),
+                    ),
             ),
             ProviderApi::OpenAiResponses => Arc::new(
                 OpenAiResponsesProvider::new(key.ok_or_else(missing_key)?, base_url)
