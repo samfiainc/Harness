@@ -188,7 +188,8 @@ fn scan_repository(
             continue;
         }
         scan.files += 1;
-        let path = entry.path().strip_prefix(root).unwrap_or(entry.path()).display().to_string();
+        let path =
+            crate::glob::relative_display(entry.path().strip_prefix(root).unwrap_or(entry.path()));
         for mut symbol in extract_symbols(language, &source) {
             if query.is_some_and(|query| !symbol.name.to_lowercase().contains(query)) {
                 continue;

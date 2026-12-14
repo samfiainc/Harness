@@ -387,7 +387,7 @@ pub(crate) fn suggest_paths(workspace: &Workspace, requested: &str, limit: usize
             .count();
         let directory_penalty =
             parent.components().count() + requested_parent.components().count() - 2 * shared;
-        scored.push((rank, directory_penalty, relative.display().to_string()));
+        scored.push((rank, directory_penalty, crate::glob::relative_display(relative)));
     }
     scored.sort_unstable();
     scored.dedup();
