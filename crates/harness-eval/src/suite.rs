@@ -174,9 +174,13 @@ impl TaskSpec {
     }
 
     /// Required programs that are not on `PATH`, in a stable order.
+    ///
+    /// `git` is always required: the runner snapshots and diffs every
+    /// workspace with it, whatever the task's own source is.
     #[must_use]
     pub fn missing_requirements(&self) -> Vec<String> {
         let mut required: BTreeSet<&str> = self.requires.iter().map(String::as_str).collect();
+        required.insert("git");
         required.extend(self.workspace.required_programs());
         required
             .into_iter()
