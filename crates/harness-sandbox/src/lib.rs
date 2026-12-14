@@ -15,7 +15,7 @@ mod policy;
 mod seatbelt;
 mod seatbelt_profile;
 
-pub use backend::{Availability, NoSandbox, SandboxBackend};
+pub use backend::{Availability, NoSandbox, SandboxBackend, detect, select, select_from};
 pub use bwrap::{
     BWRAP_LOCATIONS, Bubblewrap, FsProbe, LINUX_SYSTEM_READ_ROOTS, PathKind, PathProbe,
     build_args as bwrap_args,

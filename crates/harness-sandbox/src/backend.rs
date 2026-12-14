@@ -96,6 +96,65 @@ impl SandboxBackend for NoSandbox {
     }
 }
 
+/// The sandbox backend native to this platform: Seatbelt on macOS, bubblewrap on Linux, and
+/// [`NoSandbox`] elsewhere.
+///
+/// The result is not probed; call [`SandboxBackend::available`] or use [`select`], which fails
+/// closed when the backend cannot be used.
+#[must_use]
+pub fn detect() -> Box<dyn SandboxBackend> {
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(crate::seatbelt::Seatbelt::new())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(crate::bwrap::Bubblewrap::new())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Box::new(NoSandbox)
+    }
+}
+
+/// Choose the backend that will enforce `policy` on this machine.
+///
+/// [`NoSandbox`] is returned only for [`SandboxMode::DangerFullAccess`]. Any other policy gets
+/// the platform backend, and if that backend is missing or broken the call **fails closed** with
+/// [`SandboxError::Unavailable`] instead of quietly running unconfined.
+///
+/// [`SandboxMode::DangerFullAccess`]: crate::SandboxMode::DangerFullAccess
+pub fn select(policy: &SandboxPolicy) -> Result<Box<dyn SandboxBackend>, SandboxError> {
+    select_from(policy, detect())
+}
+
+/// [`select`] with an explicit platform backend, for callers that configure their own and for
+/// tests.
+pub fn select_from(
+    policy: &SandboxPolicy,
+    platform: Box<dyn SandboxBackend>,
+) -> Result<Box<dyn SandboxBackend>, SandboxError> {
+    if !policy.is_sandboxed() {
+        return Ok(Box::new(NoSandbox));
+    }
+    if platform.name() == NO_SANDBOX {
+        return Err(SandboxError::Unavailable {
+            reason: format!("no sandbox backend exists for {}", std::env::consts::OS),
+            remedy: FULL_ACCESS_REMEDY.into(),
+        });
+    }
+    match platform.available() {
+        Availability::Available => Ok(platform),
+        Availability::Unavailable { reason, remedy } => Err(SandboxError::Unavailable {
+            reason: format!("the `{}` backend cannot be used: {reason}", platform.name()),
+            remedy: format!("{remedy}. {FULL_ACCESS_REMEDY}"),
+        }),
+    }
+}
+
+const FULL_ACCESS_REMEDY: &str = "Alternatively the user can explicitly approve running without \
+                                  a sandbox (`danger-full-access`)";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +188,70 @@ mod tests {
         let policy = SandboxPolicy::danger_full_access();
         let error = NoSandbox.wrap(&SandboxCommand::new("", "/"), &policy).unwrap_err();
         assert!(matches!(error, SandboxError::InvalidCommand(_)));
+    }
+
+    #[derive(Debug)]
+    struct Fake(&'static str, Availability);
+
+    impl SandboxBackend for Fake {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        fn available(&self) -> Availability {
+            self.1.clone()
+        }
+
+        fn wrap(
+            &self,
+            command: &SandboxCommand,
+            policy: &SandboxPolicy,
+        ) -> Result<WrappedCommand, SandboxError> {
+            NoSandbox.wrap(command, policy)
+        }
+    }
+
+    #[test]
+    fn full_access_selects_no_sandbox_even_when_the_platform_backend_is_broken() {
+        let broken = Box::new(Fake("fake", Availability::unavailable("broken", "fix it")));
+        let selected = select_from(&SandboxPolicy::danger_full_access(), broken).unwrap();
+        assert_eq!(selected.name(), "none");
+    }
+
+    #[test]
+    fn confining_policies_select_the_platform_backend_when_it_works() {
+        let working = Box::new(Fake("fake", Availability::Available));
+        let selected = select_from(&SandboxPolicy::read_only(), working).unwrap();
+        assert_eq!(selected.name(), "fake");
+    }
+
+    #[test]
+    fn selection_fails_closed_with_an_actionable_error() {
+        let broken =
+            Box::new(Fake("fake", Availability::unavailable("userns disabled", "Enable it")));
+        let error = select_from(&SandboxPolicy::read_only(), broken).unwrap_err();
+        let SandboxError::Unavailable { reason, remedy } = &error else {
+            panic!("expected Unavailable, got {error}");
+        };
+        assert!(reason.contains("`fake`") && reason.contains("userns disabled"));
+        assert!(remedy.starts_with("Enable it. ") && remedy.contains("danger-full-access"));
+    }
+
+    #[test]
+    fn selection_never_falls_back_to_no_sandbox_for_a_confining_policy() {
+        let error = select_from(&SandboxPolicy::read_only(), Box::new(NoSandbox)).unwrap_err();
+        assert!(matches!(error, SandboxError::Unavailable { .. }));
+    }
+
+    #[test]
+    fn detect_returns_the_platform_backend() {
+        let expected = if cfg!(target_os = "macos") {
+            "seatbelt"
+        } else if cfg!(target_os = "linux") {
+            "bubblewrap"
+        } else {
+            "none"
+        };
+        assert_eq!(detect().name(), expected);
     }
 }
