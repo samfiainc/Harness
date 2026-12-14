@@ -4,6 +4,7 @@
 mod config;
 mod event;
 mod outcome;
+mod runner;
 
 pub use config::{
     DEFAULT_HOOK_TIMEOUT, HOOKS_FILE_NAME, HookCommand, HookConfig, HookEventName, HookFile,
@@ -13,4 +14,7 @@ pub use config::{
 pub use event::{HookEvent, HookInput, MAX_HOOK_PAYLOAD_BYTES};
 pub use outcome::{
     HookDecision, HookOutcome, HookRun, HookStatus, MAX_ADDITIONAL_CONTEXT_BYTES, MAX_REASON_BYTES,
+};
+pub use runner::{
+    COMPAT_PROJECT_DIR_VAR, HOOK_EVENT_VAR, HookLimits, HookRunner, PROJECT_DIR_VAR, PlannedHook,
 };

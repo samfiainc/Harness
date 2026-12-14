@@ -896,12 +896,15 @@ dependencies = [
  "harness-core",
  "harness-tools",
  "regex",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
