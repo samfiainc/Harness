@@ -177,3 +177,47 @@ When the sandbox cannot be set up the message reads `--sandbox Workspace cannot 
 sandbox-exec -p '(version 1)(allow default)(deny process-exec (literal "/usr/bin/sandbox-exec"))' \
   harness run hi --provider mock --sandbox workspace < /dev/null
 ```
+
+## Four hook events are accepted but never fire
+
+`crates/harness-ext/README.md` documents eight hook events, and `hooks.json` accepts all eight. The `harness` binary only raises `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, and `Stop`. A hook under `SessionStart`, `SubagentStop`, `PreCompact`, or `Notification` loads without a diagnostic and never runs. A sub-agent finishing raises `Stop` (with the sub-agent's session id), not `SubagentStop`.
+
+```sh
+cat > "$HARNESS_DATA_DIR/hooks.json" <<EOF
+{"hooks": {
+  "SessionStart":     [{"hooks": [{"type": "command", "command": "echo SessionStart >> $DEMO/fired"}]}],
+  "SubagentStop":     [{"hooks": [{"type": "command", "command": "echo SubagentStop >> $DEMO/fired"}]}],
+  "Stop":             [{"hooks": [{"type": "command", "command": "echo Stop >> $DEMO/fired"}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo UserPromptSubmit >> $DEMO/fired"}]}]
+}}
+EOF
+cat > "$DEMO/script.json" <<'EOF'
+[{"tool_calls":[{"name":"task","arguments":{"description":"d","prompt":"p","agent":"explore"}}]},
+ {"text":"sub done"},{"text":"done"}]
+EOF
+HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness run go --provider mock < /dev/null
+cat "$DEMO/fired"
+```
+
+```text
+UserPromptSubmit
+UserPromptSubmit
+Stop
+Stop
+```
+
+Cause: `ShellHooks` in `crates/harness/src/extensions.rs` implements only `before_tool`, `after_tool`, `on_prompt`, and `on_stop`, and nothing constructs the other `HookEvent` variants.
+
+## Custom slash commands do not work in the terminal UI
+
+The README lists `.harness/commands/*.md` among the ways to extend Harness and describes the terminal UI as having slash commands. Custom commands are expanded by `harness chat` only. In the terminal UI, typing one gives:
+
+```text
+✗ unknown command /review — type /help to list commands
+```
+
+Reproduce: create `.harness/commands/review.md` containing `Review pull request #$1.`, run `harness tui --provider mock` in a terminal, and type `/review 42`. In `harness chat --provider mock` the same line is expanded and sent.
+
+Cause: `crates/harness/src/tui.rs` does not pass the loaded `CommandCatalog` to the UI; only `chat.rs` calls `expand_input`.
+
+Also not applied anywhere in the binary, although parsed and documented in the crate README: the `allowed-tools` and `model` keys of skills and commands, and the `model` key of agent files.
