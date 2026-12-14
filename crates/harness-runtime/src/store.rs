@@ -36,6 +36,8 @@ pub struct SessionSummary {
     pub status: SessionStatus,
     pub updated_at: DateTime<Utc>,
     pub message_count: usize,
+    /// Set for sessions spawned by a sub-agent delegation.
+    pub parent_id: Option<SessionId>,
 }
 
 impl From<&Session> for SessionSummary {
@@ -46,6 +48,7 @@ impl From<&Session> for SessionSummary {
             status: session.status,
             updated_at: session.updated_at,
             message_count: session.messages.len(),
+            parent_id: session.parent_id,
         }
     }
 }
