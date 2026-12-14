@@ -1110,6 +1110,7 @@ name = "harness-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "crossterm",
  "futures",
@@ -1117,10 +1118,12 @@ dependencies = [
  "harness-provider",
  "harness-runtime",
  "harness-tools",
+ "ignore",
  "ratatui",
  "serde_json",
  "tokio",
  "tokio-util",
+ "unicode-segmentation",
  "unicode-width 0.2.0",
 ]
 

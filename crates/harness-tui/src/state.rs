@@ -1,9 +1,37 @@
-use std::{path::PathBuf, time::Duration};
+//! The pure application state: a reducer over runtime [`Event`]s plus interaction state.
+//!
+//! Nothing here performs I/O or reads a clock. The async shell feeds events, key presses
+//! (through [`crate::keys`]), and elapsed time in, and reads actions out, which keeps every
+//! behaviour unit-testable.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use harness_core::{
-    Event, EventKind, FinishReason, Message, MessageId, Role, Session, SessionId, ToolCallId, Usage,
+    Event, EventKind, FinishReason, Message, MessageId, ModelPricing, Role, RunCost, Session,
+    SessionId, ToolCallId, Usage,
 };
 use serde_json::Value;
+
+use crate::{
+    ApprovalModal, ApprovalRequest, Command, Completion, InputState, PromptHistory, Theme,
+    ThemeName, commands, completion,
+};
+
+/// Bytes of output retained per tool call; the rest is dropped and marked truncated.
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+/// Prompts that may wait behind an active run.
+pub const MAX_QUEUED_PROMPTS: usize = 16;
+/// Bytes retained per notice.
+const MAX_NOTICE_BYTES: usize = 16 * 1024;
+/// Rough characters-per-token ratio used for the context estimate.
+const CHARS_PER_TOKEN: u64 = 4;
+/// Period of one spinner frame.
+pub(crate) const ANIMATION_FRAME: Duration = Duration::from_millis(80);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RunState {
@@ -18,6 +46,8 @@ pub enum ToolState {
     Running,
     Succeeded,
     Failed,
+    /// The run ended before the call reported a result.
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +59,10 @@ pub struct ToolStatus {
     pub output: String,
     pub duration: Option<Duration>,
     pub truncated: bool,
+    /// Application clock reading when the call started, for the live elapsed time.
+    pub started_at: Duration,
+    /// Whether this card shows its full output rather than a preview.
+    pub expanded: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,79 +74,24 @@ pub enum NoticeLevel {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TranscriptEntry {
-    Message { id: MessageId, role: Role, text: String, reasoning: String },
-    Notice { level: NoticeLevel, text: String },
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct InputState {
-    value: String,
-    cursor: usize,
-}
-
-impl InputState {
-    #[must_use]
-    pub fn value(&self) -> &str {
-        &self.value
-    }
-
-    #[must_use]
-    pub const fn cursor(&self) -> usize {
-        self.cursor
-    }
-
-    pub fn insert(&mut self, character: char) {
-        self.value.insert(self.cursor, character);
-        self.cursor += character.len_utf8();
-    }
-
-    pub fn insert_str(&mut self, text: &str) {
-        self.value.insert_str(self.cursor, text);
-        self.cursor += text.len();
-    }
-
-    pub fn backspace(&mut self) {
-        if let Some((index, _)) = self.value[..self.cursor].char_indices().last() {
-            self.value.remove(index);
-            self.cursor = index;
-        }
-    }
-
-    pub fn delete(&mut self) {
-        if self.cursor < self.value.len() {
-            self.value.remove(self.cursor);
-        }
-    }
-
-    pub fn left(&mut self) {
-        if let Some((index, _)) = self.value[..self.cursor].char_indices().last() {
-            self.cursor = index;
-        }
-    }
-
-    pub fn right(&mut self) {
-        if let Some(character) = self.value[self.cursor..].chars().next() {
-            self.cursor += character.len_utf8();
-        }
-    }
-
-    pub fn home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn end(&mut self) {
-        self.cursor = self.value.len();
-    }
-
-    pub fn clear(&mut self) {
-        self.value.clear();
-        self.cursor = 0;
-    }
-
-    fn take(&mut self) -> String {
-        self.cursor = 0;
-        std::mem::take(&mut self.value)
-    }
+    Message {
+        id: MessageId,
+        role: Role,
+        text: String,
+        reasoning: String,
+        /// Deltas are still arriving; trailing Markdown may be incomplete.
+        streaming: bool,
+    },
+    Tool(ToolStatus),
+    Notice {
+        level: NoticeLevel,
+        text: String,
+    },
+    /// Unified diff text shown by `/diff`.
+    Diff {
+        title: String,
+        diff: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -124,8 +103,18 @@ pub struct ScrollState {
 
 impl ScrollState {
     #[must_use]
+    pub const fn following() -> Self {
+        Self { offset: 0, max_offset: 0, follow: true }
+    }
+
+    #[must_use]
     pub const fn offset(self) -> usize {
         self.offset
+    }
+
+    #[must_use]
+    pub const fn max_offset(self) -> usize {
+        self.max_offset
     }
 
     #[must_use]
@@ -134,8 +123,8 @@ impl ScrollState {
     }
 
     pub fn up(&mut self, amount: usize) {
-        self.follow = false;
         self.offset = self.offset.saturating_sub(amount);
+        self.follow = self.offset == self.max_offset;
     }
 
     pub fn down(&mut self, amount: usize) {
@@ -143,6 +132,10 @@ impl ScrollState {
         if self.offset == self.max_offset {
             self.follow = true;
         }
+    }
+
+    pub fn top(&mut self) {
+        self.up(usize::MAX);
     }
 
     pub fn bottom(&mut self) {
@@ -160,20 +153,142 @@ impl ScrollState {
     }
 }
 
+/// One row of the session picker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionChoice {
+    pub id: SessionId,
+    pub title: String,
+    /// Secondary text such as age and message count.
+    pub detail: String,
+}
+
+/// The `/sessions` picker: a filterable list.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SessionPicker {
+    choices: Vec<SessionChoice>,
+    filter: String,
+    selected: usize,
+}
+
+impl SessionPicker {
+    #[must_use]
+    pub fn new(choices: Vec<SessionChoice>) -> Self {
+        Self { choices, filter: String::new(), selected: 0 }
+    }
+
+    #[must_use]
+    pub fn filter(&self) -> &str {
+        &self.filter
+    }
+
+    #[must_use]
+    pub const fn selected(&self) -> usize {
+        self.selected
+    }
+
+    /// Choices whose title or id contains the filter, case-insensitively.
+    #[must_use]
+    pub fn visible(&self) -> Vec<&SessionChoice> {
+        let filter = self.filter.to_lowercase();
+        self.choices
+            .iter()
+            .filter(|choice| {
+                filter.is_empty()
+                    || choice.title.to_lowercase().contains(&filter)
+                    || choice.id.to_string().contains(&filter)
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn selected_id(&self) -> Option<SessionId> {
+        self.visible().get(self.selected).map(|choice| choice.id)
+    }
+
+    pub fn select_next(&mut self) {
+        self.selected = (self.selected + 1) % self.visible().len().max(1);
+    }
+
+    pub fn select_previous(&mut self) {
+        self.selected =
+            self.selected.checked_sub(1).unwrap_or(self.visible().len().saturating_sub(1));
+    }
+
+    pub fn push_filter(&mut self, character: char) {
+        if self.filter.len() < 128 && !character.is_control() {
+            self.filter.push(character);
+            self.selected = 0;
+        }
+    }
+
+    pub fn pop_filter(&mut self) {
+        self.filter.pop();
+        self.selected = 0;
+    }
+}
+
+/// A full-screen overlay that captures input while open.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum Overlay {
+    #[default]
+    None,
+    Help,
+    Sessions(SessionPicker),
+}
+
+/// What submitting the editor's contents resulted in.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Submission {
+    /// Nothing to do: empty input, or an invalid command (a notice explains why).
+    Nothing,
+    /// Start a run with this prompt now. The state is already marked running.
+    Run(String),
+    /// A run is active; the prompt was queued behind it.
+    Queued,
+    /// A slash command to execute.
+    Command(Command),
+}
+
 #[derive(Clone, Debug)]
 pub struct AppState {
     session_id: SessionId,
     title: String,
     workspace: PathBuf,
     model: String,
+    git_branch: Option<String>,
+
     transcript: Vec<TranscriptEntry>,
-    tools: Vec<ToolStatus>,
+    revisions: Vec<u64>,
+    next_revision: u64,
+    epoch: u64,
+    tool_index: HashMap<ToolCallId, usize>,
+    message_index: HashMap<MessageId, usize>,
+    cleared_through: u64,
+
     usage: Usage,
+    cost: RunCost,
+    pricing: Option<ModelPricing>,
+    context_window: Option<u64>,
+    context_chars: u64,
     last_finish: Option<FinishReason>,
     run_state: RunState,
+    run_started_at: Option<Duration>,
     last_sequence: u64,
+    clock: Duration,
+
     input: InputState,
+    history: PromptHistory,
+    unsaved_history: Vec<String>,
+    queued: VecDeque<String>,
+    completion: Option<Completion>,
+    files: Arc<Vec<String>>,
     scroll: ScrollState,
+
+    approvals: VecDeque<ApprovalModal>,
+    overlay: Overlay,
+    theme: Theme,
+    show_thinking: bool,
+    expand_tools: bool,
 }
 
 impl AppState {
@@ -184,39 +299,121 @@ impl AppState {
             title: session.title.clone(),
             workspace: session.workspace.clone(),
             model: session.model.clone(),
+            git_branch: None,
             transcript: Vec::new(),
-            tools: Vec::new(),
+            revisions: Vec::new(),
+            next_revision: 1,
+            epoch: 0,
+            tool_index: HashMap::new(),
+            message_index: HashMap::new(),
+            cleared_through: 0,
             usage: Usage::default(),
+            cost: RunCost::new(),
+            pricing: None,
+            context_window: None,
+            context_chars: 0,
             last_finish: None,
             run_state: RunState::Idle,
+            run_started_at: None,
             last_sequence: 0,
+            clock: Duration::ZERO,
             input: InputState::default(),
-            scroll: ScrollState { follow: true, ..ScrollState::default() },
+            history: PromptHistory::default(),
+            unsaved_history: Vec::new(),
+            queued: VecDeque::new(),
+            completion: None,
+            files: Arc::new(Vec::new()),
+            scroll: ScrollState::following(),
+            approvals: VecDeque::new(),
+            overlay: Overlay::None,
+            theme: Theme::default(),
+            show_thinking: false,
+            expand_tools: false,
         }
     }
 
+    /// Builds the state for a stored session. A run that was in flight when the history
+    /// ends has no live task behind it, so it is closed out rather than shown as running.
     #[must_use]
     pub fn resume(session: &Session, events: impl IntoIterator<Item = Event>) -> Self {
         let mut state = Self::new(session);
         state.replay(events);
+        if state.run_state != RunState::Idle {
+            state.finish_run();
+            state.push_notice(
+                NoticeLevel::Warning,
+                "the previous run was interrupted before it finished",
+            );
+        }
         state
     }
 
-    /// Rebuilds history after resuming or after the broadcast channel reports lag.
-    /// Input and the user's scroll preference are deliberately preserved.
+    /// Switches this state to another session, keeping interface preferences (theme,
+    /// history, file index, pricing) and the unsent draft.
+    pub fn switch_session(&mut self, session: &Session, events: impl IntoIterator<Item = Event>) {
+        let mut next = Self::resume(session, events);
+        next.theme = self.theme.clone();
+        next.history = std::mem::take(&mut self.history);
+        next.unsaved_history = std::mem::take(&mut self.unsaved_history);
+        next.input = std::mem::take(&mut self.input);
+        next.files = Arc::clone(&self.files);
+        next.pricing = self.pricing;
+        next.context_window = self.context_window;
+        next.clock = self.clock;
+        next.show_thinking = self.show_thinking;
+        next.expand_tools = self.expand_tools;
+        next.epoch = self.epoch + 1;
+        // Usage recorded before pricing was known must be re-priced.
+        next.cost = RunCost::new();
+        if next.usage != Usage::default() {
+            next.cost.record(next.usage, next.pricing);
+        }
+        *self = next;
+    }
+
+    /// Rebuilds history after the broadcast channel reports lag. Input, scroll position,
+    /// overlays, and preferences are deliberately preserved.
     pub fn replay(&mut self, events: impl IntoIterator<Item = Event>) {
         // The snapshot contains title updates that are not emitted as separate events.
         let title = self.title.clone();
-        self.transcript.clear();
-        self.tools.clear();
+        self.reset_transcript();
         self.usage = Usage::default();
+        self.cost = RunCost::new();
+        self.context_chars = 0;
         self.last_finish = None;
         self.run_state = RunState::Idle;
+        self.run_started_at = None;
         self.last_sequence = 0;
+        self.approvals.clear();
+        let cleared_through = self.cleared_through;
+        let mut hidden = cleared_through > 0;
         for event in events {
+            if hidden && event.sequence > cleared_through {
+                // Everything up to the user's last /clear stays hidden.
+                self.reset_transcript();
+                hidden = false;
+            }
             self.apply(event);
         }
+        if hidden {
+            self.reset_transcript();
+        }
         self.title = title;
+    }
+
+    fn reset_transcript(&mut self) {
+        self.transcript.clear();
+        self.revisions.clear();
+        self.tool_index.clear();
+        self.message_index.clear();
+        self.epoch += 1;
+    }
+
+    /// Hides everything shown so far (`/clear`). The session itself is unchanged.
+    pub fn clear_transcript(&mut self) {
+        self.cleared_through = self.last_sequence;
+        self.reset_transcript();
+        self.scroll = ScrollState::following();
     }
 
     /// Synchronizes snapshot-only metadata after a run returns ownership of the session.
@@ -241,80 +438,126 @@ impl AppState {
             }
             EventKind::RunStarted { model } => {
                 self.model = model;
-                self.run_state = RunState::Running;
-                self.last_finish = None;
+                self.begin_run();
             }
             EventKind::RunFinished { reason, usage } => {
-                self.run_state = RunState::Idle;
-                self.last_finish = Some(reason);
                 self.usage.accumulate(usage);
+                self.cost.record(usage, self.pricing);
+                self.finish_run();
+                self.last_finish = Some(reason);
+                match reason {
+                    FinishReason::Completed
+                    | FinishReason::ProviderError
+                    | FinishReason::ToolError => {}
+                    FinishReason::Cancelled => self.push_notice(NoticeLevel::Info, "run cancelled"),
+                    FinishReason::MaxSteps => self.push_notice(
+                        NoticeLevel::Warning,
+                        "run stopped: reached the step limit — send another prompt to continue",
+                    ),
+                    FinishReason::MaxTokens => self.push_notice(
+                        NoticeLevel::Warning,
+                        "run stopped: the model reached its output token limit",
+                    ),
+                }
             }
             EventKind::RunCancelled => {
-                self.run_state = RunState::Idle;
+                self.finish_run();
                 self.last_finish = Some(FinishReason::Cancelled);
             }
             EventKind::Message(message) => self.apply_message(message),
             EventKind::TextDelta { message_id, delta } => {
-                if let Some(TranscriptEntry::Message { text, .. }) =
-                    self.assistant_entry_mut(message_id)
+                let index = self.assistant_entry(message_id);
+                if let Some(TranscriptEntry::Message { text, streaming, .. }) =
+                    self.transcript.get_mut(index)
                 {
                     text.push_str(&delta);
+                    *streaming = true;
                 }
+                self.touch(index);
             }
             EventKind::ReasoningDelta { message_id, delta } => {
-                if let Some(TranscriptEntry::Message { reasoning, .. }) =
-                    self.assistant_entry_mut(message_id)
+                let index = self.assistant_entry(message_id);
+                if let Some(TranscriptEntry::Message { reasoning, streaming, .. }) =
+                    self.transcript.get_mut(index)
                 {
                     reasoning.push_str(&delta);
+                    *streaming = true;
                 }
+                self.touch(index);
             }
             EventKind::ToolCallStarted(call) => {
+                self.context_chars += call.arguments.to_string().len() as u64;
                 let status = ToolStatus {
-                    id: call.id,
+                    id: call.id.clone(),
                     name: call.name,
                     arguments: call.arguments,
                     state: ToolState::Running,
                     output: String::new(),
                     duration: None,
                     truncated: false,
+                    started_at: self.clock,
+                    expanded: false,
                 };
-                if let Some(existing) = self.tools.iter_mut().find(|tool| tool.id == status.id) {
-                    *existing = status;
-                } else {
-                    self.tools.push(status);
+                match self.tool_index.get(&call.id).copied() {
+                    Some(index) => {
+                        self.transcript[index] = TranscriptEntry::Tool(status);
+                        self.touch(index);
+                    }
+                    None => {
+                        let index = self.push_entry(TranscriptEntry::Tool(status));
+                        self.tool_index.insert(call.id, index);
+                    }
                 }
             }
             EventKind::ToolCallFinished(result) => {
-                if let Some(tool) = self.tools.iter_mut().find(|tool| tool.id == result.call_id) {
+                self.context_chars += result.output.len() as u64;
+                let index = match self.tool_index.get(&result.call_id).copied() {
+                    Some(index) => index,
+                    None => {
+                        let index = self.push_entry(TranscriptEntry::Tool(ToolStatus {
+                            id: result.call_id.clone(),
+                            name: "unknown tool".into(),
+                            arguments: Value::Null,
+                            state: ToolState::Running,
+                            output: String::new(),
+                            duration: None,
+                            truncated: false,
+                            started_at: self.clock,
+                            expanded: false,
+                        }));
+                        self.tool_index.insert(result.call_id.clone(), index);
+                        index
+                    }
+                };
+                if let Some(TranscriptEntry::Tool(tool)) = self.transcript.get_mut(index) {
                     tool.state =
                         if result.is_error { ToolState::Failed } else { ToolState::Succeeded };
-                    tool.output = result.output;
+                    let (output, cut) = bounded(result.output, MAX_TOOL_OUTPUT_BYTES);
+                    tool.output = output;
                     tool.duration = Some(result.duration);
-                    tool.truncated = result.truncated;
-                } else {
-                    self.tools.push(ToolStatus {
-                        id: result.call_id,
-                        name: "unknown tool".into(),
-                        arguments: Value::Null,
-                        state: if result.is_error {
-                            ToolState::Failed
-                        } else {
-                            ToolState::Succeeded
-                        },
-                        output: result.output,
-                        duration: Some(result.duration),
-                        truncated: result.truncated,
-                    });
+                    tool.truncated = result.truncated || cut;
+                }
+                self.touch(index);
+                self.approvals.retain(|modal| modal.request().call_id != result.call_id);
+            }
+            EventKind::ApprovalRequested { call_id, reason } => {
+                if !self.approvals.iter().any(|modal| modal.request().call_id == call_id) {
+                    let tool = self.tool(&call_id);
+                    let request = ApprovalRequest {
+                        tool_name: tool.map(|tool| tool.name.clone()),
+                        arguments: tool.map_or(Value::Null, |tool| tool.arguments.clone()),
+                        call_id,
+                        reason,
+                    };
+                    self.approvals.push_back(ApprovalModal::new(request));
                 }
             }
-            EventKind::ApprovalRequested { reason, .. } => {
-                self.push_notice(NoticeLevel::Info, format!("approval requested: {reason}"));
-            }
-            EventKind::ApprovalResolved { approved, .. } => {
-                self.push_notice(
-                    NoticeLevel::Info,
-                    if approved { "approval granted" } else { "approval denied" },
-                );
+            EventKind::ApprovalResolved { call_id, approved } => {
+                self.approvals.retain(|modal| modal.request().call_id != call_id);
+                if !approved {
+                    let name = self.tool(&call_id).map_or("tool call", |tool| tool.name.as_str());
+                    self.push_notice(NoticeLevel::Info, format!("denied {name}"));
+                }
             }
             EventKind::Warning { message } => self.push_notice(NoticeLevel::Warning, message),
             EventKind::Error { message, .. } => self.push_notice(NoticeLevel::Error, message),
@@ -325,40 +568,387 @@ impl AppState {
         true
     }
 
+    fn apply_message(&mut self, message: Message) {
+        let text = message.text();
+        self.context_chars += text.len() as u64;
+        match message.role {
+            // Tool results are shown on their tool card.
+            Role::Tool => {}
+            Role::Assistant => {
+                if let Some(index) = self.message_index.get(&message.id).copied() {
+                    if let Some(TranscriptEntry::Message { text: shown, streaming, .. }) =
+                        self.transcript.get_mut(index)
+                    {
+                        *shown = text;
+                        *streaming = false;
+                    }
+                    self.touch(index);
+                } else if !text.trim().is_empty() {
+                    let index = self.assistant_entry(message.id);
+                    if let Some(TranscriptEntry::Message { text: shown, streaming, .. }) =
+                        self.transcript.get_mut(index)
+                    {
+                        *shown = text;
+                        *streaming = false;
+                    }
+                }
+            }
+            Role::User | Role::System => {
+                self.push_entry(TranscriptEntry::Message {
+                    id: message.id,
+                    role: message.role,
+                    text,
+                    reasoning: String::new(),
+                    streaming: false,
+                });
+            }
+        }
+    }
+
+    /// Index of the assistant entry for `id`, created (as streaming) if absent.
+    fn assistant_entry(&mut self, id: MessageId) -> usize {
+        if let Some(index) = self.message_index.get(&id) {
+            return *index;
+        }
+        let index = self.push_entry(TranscriptEntry::Message {
+            id,
+            role: Role::Assistant,
+            text: String::new(),
+            reasoning: String::new(),
+            streaming: true,
+        });
+        self.message_index.insert(id, index);
+        index
+    }
+
+    fn push_entry(&mut self, entry: TranscriptEntry) -> usize {
+        self.transcript.push(entry);
+        self.revisions.push(self.next_revision);
+        self.next_revision += 1;
+        self.transcript.len() - 1
+    }
+
+    fn touch(&mut self, index: usize) {
+        if let Some(revision) = self.revisions.get_mut(index) {
+            *revision = self.next_revision;
+            self.next_revision += 1;
+        }
+    }
+
     pub fn begin_run(&mut self) {
+        if self.run_state == RunState::Idle {
+            self.run_started_at = Some(self.clock);
+        }
         self.run_state = RunState::Running;
         self.last_finish = None;
     }
 
     /// Requests cancellation only for an active run and reports whether the state changed.
+    /// Queued prompts are returned to the editor instead of running after the cancel.
     pub fn cancel(&mut self) -> bool {
         if self.run_state != RunState::Running {
             return false;
         }
         self.run_state = RunState::Cancelling;
+        self.unqueue_into_editor();
         true
     }
 
-    pub fn complete_run(&mut self) {
-        self.run_state = RunState::Idle;
+    fn unqueue_into_editor(&mut self) {
+        if self.queued.is_empty() {
+            return;
+        }
+        let mut restored: Vec<String> = self.queued.drain(..).collect();
+        let draft = self.input.take();
+        if !draft.trim().is_empty() {
+            restored.push(draft);
+        }
+        self.input.set(&restored.join("\n\n"));
+        self.refresh_completion();
     }
 
-    /// Takes a non-empty submitted prompt and marks the run active before it is spawned.
-    pub fn take_prompt(&mut self) -> Option<String> {
+    /// Marks the local run task as finished (the shell calls this when the task returns).
+    pub fn complete_run(&mut self) {
+        self.finish_run();
+    }
+
+    fn finish_run(&mut self) {
+        self.run_state = RunState::Idle;
+        self.run_started_at = None;
+        self.approvals.clear();
+        for index in 0..self.transcript.len() {
+            let changed = match &mut self.transcript[index] {
+                TranscriptEntry::Tool(tool) if tool.state == ToolState::Running => {
+                    tool.state = ToolState::Cancelled;
+                    true
+                }
+                TranscriptEntry::Message { streaming, .. } if *streaming => {
+                    *streaming = false;
+                    true
+                }
+                _ => false,
+            };
+            if changed {
+                self.touch(index);
+            }
+        }
+    }
+
+    /// Submits the editor's contents: a slash command, a prompt to run now, or a prompt
+    /// queued behind the active run.
+    pub fn submit(&mut self) -> Submission {
+        let text = self.input.value().trim().to_owned();
+        if text.is_empty() {
+            return Submission::Nothing;
+        }
+        if commands::is_command(&text) {
+            return match commands::parse(&text) {
+                Ok(command) if command.requires_idle() && self.run_state != RunState::Idle => {
+                    self.push_notice(
+                        NoticeLevel::Warning,
+                        format!("{command} is unavailable while a run is active — press Esc to cancel it first"),
+                    );
+                    Submission::Nothing
+                }
+                Ok(command) => {
+                    self.record_history(&text);
+                    self.clear_input();
+                    Submission::Command(command)
+                }
+                Err(error) => {
+                    // The text stays in the editor so the typo can be fixed.
+                    self.push_notice(NoticeLevel::Error, error.to_string());
+                    Submission::Nothing
+                }
+            };
+        }
+        if self.run_state != RunState::Idle {
+            if self.queued.len() >= MAX_QUEUED_PROMPTS {
+                self.push_notice(
+                    NoticeLevel::Warning,
+                    format!("{MAX_QUEUED_PROMPTS} prompts are already queued; wait for the run to catch up"),
+                );
+                return Submission::Nothing;
+            }
+            self.record_history(&text);
+            self.clear_input();
+            self.queued.push_back(text);
+            return Submission::Queued;
+        }
+        self.record_history(&text);
+        self.clear_input();
+        self.begin_run();
+        self.scroll.bottom();
+        Submission::Run(text)
+    }
+
+    /// Takes the next queued prompt once the run is idle, marking the state running.
+    pub fn next_queued(&mut self) -> Option<String> {
         if self.run_state != RunState::Idle {
             return None;
         }
-        let prompt = self.input.take().trim().to_owned();
-        if prompt.is_empty() {
-            return None;
-        }
+        let prompt = self.queued.pop_front()?;
         self.begin_run();
+        self.scroll.bottom();
         Some(prompt)
     }
 
-    pub fn push_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
-        self.transcript.push(TranscriptEntry::Notice { level, text: text.into() });
+    fn record_history(&mut self, text: &str) {
+        if self.history.push(text) {
+            self.unsaved_history.push(text.to_owned());
+        }
     }
+
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.completion = None;
+    }
+
+    /// Prompts recorded since the last call, for the shell to persist.
+    pub fn take_unsaved_history(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.unsaved_history)
+    }
+
+    pub fn set_history(&mut self, history: PromptHistory) {
+        self.history = history;
+    }
+
+    /// Recalls the previous prompt into the editor. Returns whether anything changed.
+    pub fn history_previous(&mut self) -> bool {
+        let Some(entry) = self.history.older(self.input.value()).map(str::to_owned) else {
+            return false;
+        };
+        self.input.set(&entry);
+        self.completion = None;
+        true
+    }
+
+    /// Recalls the next prompt (or the saved draft). Returns whether anything changed.
+    pub fn history_next(&mut self) -> bool {
+        let Some(entry) = self.history.newer() else { return false };
+        self.input.set(&entry);
+        self.completion = None;
+        true
+    }
+
+    pub fn push_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
+        let (text, _) = bounded(text.into(), MAX_NOTICE_BYTES);
+        self.push_entry(TranscriptEntry::Notice { level, text });
+    }
+
+    pub fn push_diff(&mut self, title: impl Into<String>, diff: impl Into<String>) {
+        let (diff, _) = bounded(diff.into(), MAX_TOOL_OUTPUT_BYTES);
+        self.push_entry(TranscriptEntry::Diff { title: title.into(), diff });
+    }
+
+    /// Advances the application clock. Returns whether anything on screen is animating
+    /// and therefore needs a redraw.
+    pub fn tick(&mut self, now: Duration) -> bool {
+        self.clock = self.clock.max(now);
+        self.is_animating()
+    }
+
+    #[must_use]
+    pub fn is_animating(&self) -> bool {
+        self.run_state != RunState::Idle
+    }
+
+    /// The current spinner frame index.
+    #[must_use]
+    pub fn animation_frame(&self) -> u64 {
+        (self.clock.as_millis() / ANIMATION_FRAME.as_millis()) as u64
+    }
+
+    #[must_use]
+    pub const fn clock(&self) -> Duration {
+        self.clock
+    }
+
+    /// How long the active run has been going.
+    #[must_use]
+    pub fn run_elapsed(&self) -> Option<Duration> {
+        self.run_started_at.map(|started| self.clock.saturating_sub(started))
+    }
+
+    // --- completion ---------------------------------------------------------------
+
+    pub fn set_files(&mut self, files: Arc<Vec<String>>) {
+        self.files = files;
+        if self.completion.is_some() {
+            self.refresh_completion();
+        }
+    }
+
+    /// Recomputes the completion popup; call after every edit or cursor movement.
+    pub fn refresh_completion(&mut self) {
+        let selected = self.completion.as_ref().and_then(|popup| popup.selected_item().cloned());
+        self.completion = completion::compute(&self.input, &self.files);
+        // Keep the highlighted item stable while the list narrows.
+        if let (Some(popup), Some(selected)) = (&mut self.completion, selected) {
+            if let Some(index) = popup.items.iter().position(|item| item.label == selected.label) {
+                popup.selected = index;
+            }
+        }
+    }
+
+    pub fn dismiss_completion(&mut self) {
+        self.completion = None;
+    }
+
+    #[must_use]
+    pub const fn completion(&self) -> Option<&Completion> {
+        self.completion.as_ref()
+    }
+
+    pub fn completion_mut(&mut self) -> Option<&mut Completion> {
+        self.completion.as_mut()
+    }
+
+    /// Replaces the completed word with the highlighted item. Returns whether the item
+    /// is a complete command that Enter should run immediately.
+    pub fn accept_completion(&mut self) -> bool {
+        let Some(popup) = self.completion.take() else { return false };
+        let Some(item) = popup.selected_item() else { return false };
+        self.input.replace_range(popup.range.clone(), &item.replacement);
+        item.runnable
+    }
+
+    // --- approvals and overlays ---------------------------------------------------
+
+    #[must_use]
+    pub fn approval(&self) -> Option<&ApprovalModal> {
+        self.approvals.front()
+    }
+
+    pub fn approval_mut(&mut self) -> Option<&mut ApprovalModal> {
+        self.approvals.front_mut()
+    }
+
+    /// Removes the front approval once the user's decision has been handed off.
+    pub fn resolve_approval(&mut self) -> Option<ApprovalRequest> {
+        self.approvals.pop_front().map(|modal| modal.request().clone())
+    }
+
+    #[must_use]
+    pub const fn overlay(&self) -> &Overlay {
+        &self.overlay
+    }
+
+    pub fn overlay_mut(&mut self) -> &mut Overlay {
+        &mut self.overlay
+    }
+
+    pub fn set_overlay(&mut self, overlay: Overlay) {
+        self.overlay = overlay;
+    }
+
+    // --- preferences --------------------------------------------------------------
+
+    #[must_use]
+    pub const fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    pub fn set_theme(&mut self, name: ThemeName) {
+        self.theme = Theme::named(name);
+    }
+
+    pub fn set_pricing(&mut self, pricing: Option<ModelPricing>) {
+        self.pricing = pricing;
+        self.cost = RunCost::new();
+        if self.usage != Usage::default() {
+            self.cost.record(self.usage, pricing);
+        }
+    }
+
+    pub fn set_context_window(&mut self, tokens: Option<u64>) {
+        self.context_window = tokens.filter(|tokens| *tokens > 0);
+    }
+
+    pub fn set_git_branch(&mut self, branch: Option<String>) {
+        self.git_branch = branch;
+    }
+
+    pub fn toggle_thinking(&mut self) {
+        self.show_thinking = !self.show_thinking;
+    }
+
+    pub fn toggle_tool_expansion(&mut self) {
+        self.expand_tools = !self.expand_tools;
+    }
+
+    /// Toggles one tool card between preview and full output. Returns whether `index`
+    /// names a tool card.
+    pub fn toggle_entry(&mut self, index: usize) -> bool {
+        let Some(TranscriptEntry::Tool(tool)) = self.transcript.get_mut(index) else {
+            return false;
+        };
+        tool.expanded = !tool.expanded;
+        self.touch(index);
+        true
+    }
+
+    // --- accessors ----------------------------------------------------------------
 
     #[must_use]
     pub const fn session_id(&self) -> SessionId {
@@ -371,7 +961,7 @@ impl AppState {
     }
 
     #[must_use]
-    pub fn workspace(&self) -> &std::path::Path {
+    pub fn workspace(&self) -> &Path {
         &self.workspace
     }
 
@@ -381,18 +971,83 @@ impl AppState {
     }
 
     #[must_use]
+    pub fn git_branch(&self) -> Option<&str> {
+        self.git_branch.as_deref()
+    }
+
+    #[must_use]
     pub fn transcript(&self) -> &[TranscriptEntry] {
         &self.transcript
     }
 
+    /// A number that changes whenever the entry at `index` changes.
     #[must_use]
-    pub fn tools(&self) -> &[ToolStatus] {
-        &self.tools
+    pub fn entry_revision(&self, index: usize) -> u64 {
+        self.revisions.get(index).copied().unwrap_or(0)
+    }
+
+    /// A number that changes whenever the whole transcript is rebuilt.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Tool calls in the order they started.
+    pub fn tools(&self) -> impl Iterator<Item = &ToolStatus> {
+        self.transcript.iter().filter_map(|entry| match entry {
+            TranscriptEntry::Tool(tool) => Some(tool),
+            _ => None,
+        })
+    }
+
+    #[must_use]
+    pub fn tool(&self, id: &ToolCallId) -> Option<&ToolStatus> {
+        match self.transcript.get(*self.tool_index.get(id)?) {
+            Some(TranscriptEntry::Tool(tool)) => Some(tool),
+            _ => None,
+        }
+    }
+
+    /// Text of the most recent assistant message, for `/copy`.
+    #[must_use]
+    pub fn last_assistant_text(&self) -> Option<&str> {
+        self.transcript.iter().rev().find_map(|entry| match entry {
+            TranscriptEntry::Message { role: Role::Assistant, text, .. }
+                if !text.trim().is_empty() =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
     }
 
     #[must_use]
     pub const fn usage(&self) -> Usage {
         self.usage
+    }
+
+    #[must_use]
+    pub const fn cost(&self) -> RunCost {
+        self.cost
+    }
+
+    #[must_use]
+    pub const fn pricing(&self) -> Option<ModelPricing> {
+        self.pricing
+    }
+
+    /// Estimated tokens currently in the conversation (about four characters each).
+    #[must_use]
+    pub const fn context_tokens(&self) -> u64 {
+        self.context_chars / CHARS_PER_TOKEN
+    }
+
+    /// Estimated share of the model's context window in use, when the window is known.
+    #[must_use]
+    pub fn context_percent(&self) -> Option<u8> {
+        let window = self.context_window?;
+        let percent = self.context_tokens().saturating_mul(100) / window;
+        Some(u8::try_from(percent.min(100)).unwrap_or(100))
     }
 
     #[must_use]
@@ -420,6 +1075,20 @@ impl AppState {
     }
 
     #[must_use]
+    pub const fn history(&self) -> &PromptHistory {
+        &self.history
+    }
+
+    pub fn history_mut(&mut self) -> &mut PromptHistory {
+        &mut self.history
+    }
+
+    /// Prompts waiting behind the active run, oldest first.
+    pub fn queued(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.queued.iter().map(String::as_str)
+    }
+
+    #[must_use]
     pub const fn scroll(&self) -> ScrollState {
         self.scroll
     }
@@ -428,40 +1097,28 @@ impl AppState {
         &mut self.scroll
     }
 
-    fn apply_message(&mut self, message: Message) {
-        if message.role == Role::Tool {
-            return;
-        }
-        if message.role == Role::Assistant {
-            let id = message.id;
-            let next_text = message.text();
-            if let Some(TranscriptEntry::Message { text, .. }) = self.assistant_entry_mut(id) {
-                *text = next_text;
-            }
-            return;
-        }
-        self.transcript.push(TranscriptEntry::Message {
-            id: message.id,
-            role: message.role,
-            text: message.text(),
-            reasoning: String::new(),
-        });
+    #[must_use]
+    pub const fn shows_thinking(&self) -> bool {
+        self.show_thinking
     }
 
-    fn assistant_entry_mut(&mut self, id: MessageId) -> Option<&mut TranscriptEntry> {
-        if let Some(index) = self.transcript.iter().position(|entry| {
-            matches!(entry, TranscriptEntry::Message { id: entry_id, role: Role::Assistant, .. } if *entry_id == id)
-        }) {
-            return self.transcript.get_mut(index);
-        }
-        self.transcript.push(TranscriptEntry::Message {
-            id,
-            role: Role::Assistant,
-            text: String::new(),
-            reasoning: String::new(),
-        });
-        self.transcript.last_mut()
+    #[must_use]
+    pub const fn expands_tools(&self) -> bool {
+        self.expand_tools
     }
+}
+
+/// Truncates `text` to at most `limit` bytes on a character boundary.
+fn bounded(mut text: String, limit: usize) -> (String, bool) {
+    if text.len() <= limit {
+        return (text, false);
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    (text, true)
 }
 
 #[cfg(test)]
@@ -479,6 +1136,22 @@ mod tests {
 
     fn event(session: &Session, sequence: u64, kind: EventKind) -> Event {
         Event::new(session.id, sequence, kind)
+    }
+
+    fn type_text(state: &mut AppState, text: &str) {
+        state.input_mut().insert_str(text);
+        state.refresh_completion();
+    }
+
+    fn notices(state: &AppState) -> Vec<(NoticeLevel, &str)> {
+        state
+            .transcript()
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::Notice { level, text } => Some((*level, text.as_str())),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -500,11 +1173,18 @@ mod tests {
             4,
             EventKind::TextDelta { message_id: message.id, delta: "Hello, ".into() },
         ));
+        assert!(matches!(
+            &state.transcript()[1],
+            TranscriptEntry::Message { streaming: true, text, .. } if text == "Hello, "
+        ));
+        let streaming_revision = state.entry_revision(1);
         state.apply(event(
             &session,
             5,
             EventKind::TextDelta { message_id: message.id, delta: "world.".into() },
         ));
+        assert!(state.entry_revision(1) > streaming_revision, "each delta bumps the revision");
+        assert_eq!(state.entry_revision(0), 1, "other entries keep theirs");
         state.apply(event(&session, 6, EventKind::Message(message.clone())));
         state.apply(event(
             &session,
@@ -515,33 +1195,74 @@ mod tests {
         assert_eq!(state.transcript().len(), 2);
         assert!(matches!(
             &state.transcript()[1],
-            TranscriptEntry::Message { id, role: Role::Assistant, text, reasoning }
+            TranscriptEntry::Message { id, role: Role::Assistant, text, reasoning, streaming: false }
                 if *id == message.id && text == "Hello, world." && reasoning == "Think"
         ));
+        assert_eq!(state.last_assistant_text(), Some("Hello, world."));
         assert_eq!(state.usage(), usage);
         assert_eq!(state.run_state(), RunState::Idle);
         assert_eq!(state.last_finish(), Some(FinishReason::Completed));
     }
 
     #[test]
-    fn tool_events_reduce_to_a_correlated_terminal_status() {
+    fn tool_only_assistant_messages_do_not_create_empty_entries() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        let call = ToolCall::new("read_file", json!({"path": "a"}));
+        let message = Message::assistant("").with_tool_calls(vec![call.clone()]);
+        state.apply(event(&session, 1, EventKind::Message(message)));
+        state.apply(event(&session, 2, EventKind::ToolCallStarted(call.clone())));
+        state.apply(event(
+            &session,
+            3,
+            EventKind::Message(Message::tool(call.id, "read_file", "x")),
+        ));
+        assert_eq!(state.transcript().len(), 1);
+        assert!(matches!(state.transcript()[0], TranscriptEntry::Tool(_)));
+    }
+
+    #[test]
+    fn tool_events_reduce_to_a_correlated_card_in_transcript_order() {
         let session = session();
         let call = ToolCall::new("read_file", json!({"path": "src/lib.rs"}));
         let mut result = ToolResult::failure(call.id.clone(), "permission denied");
         result.duration = Duration::from_millis(17);
         result.truncated = true;
         let mut state = AppState::new(&session);
-        state.apply(event(&session, 1, EventKind::ToolCallStarted(call.clone())));
-        assert_eq!(state.tools()[0].state, ToolState::Running);
-        state.apply(event(&session, 2, EventKind::ToolCallFinished(result)));
+        state.tick(Duration::from_secs(5));
+        state.apply(event(&session, 1, EventKind::Message(Message::user("go"))));
+        state.apply(event(&session, 2, EventKind::ToolCallStarted(call.clone())));
+        let running = state.tool(&call.id).unwrap();
+        assert_eq!(
+            (running.state, running.started_at),
+            (ToolState::Running, Duration::from_secs(5))
+        );
+        state.apply(event(&session, 3, EventKind::ToolCallFinished(result)));
 
-        assert_eq!(state.tools().len(), 1);
-        let tool = &state.tools()[0];
-        assert_eq!(tool.id, call.id);
+        assert_eq!(state.tools().count(), 1);
+        assert!(matches!(state.transcript()[1], TranscriptEntry::Tool(_)));
+        let tool = state.tool(&call.id).unwrap();
         assert_eq!(tool.name, "read_file");
         assert_eq!(tool.state, ToolState::Failed);
         assert_eq!(tool.output, "permission denied");
         assert_eq!(tool.duration, Some(Duration::from_millis(17)));
+        assert!(tool.truncated);
+    }
+
+    #[test]
+    fn orphan_results_and_oversized_output_are_handled() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        let output = "界".repeat(MAX_TOOL_OUTPUT_BYTES);
+        state.apply(event(
+            &session,
+            1,
+            EventKind::ToolCallFinished(ToolResult::success("orphan".into(), output)),
+        ));
+        let tool = state.tool(&"orphan".into()).unwrap();
+        assert_eq!(tool.name, "unknown tool");
+        assert_eq!(tool.state, ToolState::Succeeded);
+        assert!(tool.output.len() <= MAX_TOOL_OUTPUT_BYTES);
         assert!(tool.truncated);
     }
 
@@ -569,17 +1290,46 @@ mod tests {
         let resumed = AppState::resume(&session, events.clone());
         assert_eq!(resumed.title(), "task");
         assert_eq!(resumed.transcript(), live.transcript());
-        assert_eq!(resumed.tools(), live.tools());
         assert_eq!(resumed.usage(), live.usage());
         assert_eq!(resumed.run_state(), live.run_state());
 
         let mut reloaded = resumed;
+        let epoch = reloaded.epoch();
         reloaded.input_mut().insert_str("unsent draft");
+        reloaded.scroll_mut().set_max_offset(10);
         reloaded.scroll_mut().up(3);
         reloaded.replay(events);
         assert_eq!(reloaded.input().value(), "unsent draft");
         assert!(!reloaded.scroll().is_following());
         assert_eq!(reloaded.transcript(), live.transcript());
+        assert!(reloaded.epoch() > epoch, "a rebuild invalidates render caches");
+    }
+
+    #[test]
+    fn resuming_an_interrupted_run_closes_it_out() {
+        let session = session();
+        let call = ToolCall::new("run_command", json!({"command": "sleep"}));
+        let message = Message::assistant("partial");
+        let events = vec![
+            event(&session, 1, EventKind::RunStarted { model: "mock".into() }),
+            event(
+                &session,
+                2,
+                EventKind::TextDelta { message_id: message.id, delta: "par".into() },
+            ),
+            event(&session, 3, EventKind::ToolCallStarted(call.clone())),
+            event(
+                &session,
+                4,
+                EventKind::ApprovalRequested { call_id: call.id.clone(), reason: "why".into() },
+            ),
+        ];
+        let state = AppState::resume(&session, events);
+        assert_eq!(state.run_state(), RunState::Idle);
+        assert!(state.approval().is_none());
+        assert_eq!(state.tool(&call.id).unwrap().state, ToolState::Cancelled);
+        assert!(matches!(state.transcript()[0], TranscriptEntry::Message { streaming: false, .. }));
+        assert!(notices(&state).iter().any(|(_, text)| text.contains("interrupted")));
     }
 
     #[test]
@@ -600,48 +1350,320 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_is_explicit_and_terminal_events_make_input_available() {
+    fn submission_runs_when_idle_and_queues_behind_an_active_run() {
         let session = session();
         let mut state = AppState::new(&session);
-        state.input_mut().insert_str("  investigate  ");
-        assert_eq!(state.take_prompt().as_deref(), Some("investigate"));
+        assert_eq!(state.submit(), Submission::Nothing);
+        type_text(&mut state, "  investigate  ");
+        assert_eq!(state.submit(), Submission::Run("investigate".into()));
         assert_eq!(state.run_state(), RunState::Running);
-        assert!(state.cancel());
-        assert!(!state.cancel());
-        assert_eq!(state.run_state(), RunState::Cancelling);
-        assert!(state.take_prompt().is_none());
+        assert!(state.input().is_empty());
+
+        type_text(&mut state, "second");
+        assert_eq!(state.submit(), Submission::Queued);
+        type_text(&mut state, "third\nline");
+        assert_eq!(state.submit(), Submission::Queued);
+        assert_eq!(state.queued().collect::<Vec<_>>(), ["second", "third\nline"]);
+        assert_eq!(state.next_queued(), None, "nothing dequeues while running");
+
         state.apply(event(
             &session,
             1,
-            EventKind::RunFinished { reason: FinishReason::Cancelled, usage: Usage::default() },
+            EventKind::RunFinished { reason: FinishReason::Completed, usage: Usage::default() },
         ));
+        assert_eq!(state.next_queued().as_deref(), Some("second"));
+        assert_eq!(state.run_state(), RunState::Running);
+        assert_eq!(state.take_unsaved_history(), ["investigate", "second", "third\nline"]);
+        assert!(state.take_unsaved_history().is_empty());
+    }
+
+    #[test]
+    fn the_queue_is_bounded_and_cancel_returns_it_to_the_editor() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        state.begin_run();
+        for index in 0..MAX_QUEUED_PROMPTS {
+            type_text(&mut state, &format!("prompt {index}"));
+            assert_eq!(state.submit(), Submission::Queued);
+        }
+        type_text(&mut state, "one too many");
+        assert_eq!(state.submit(), Submission::Nothing);
+        assert_eq!(state.input().value(), "one too many", "the rejected prompt is not lost");
+        assert_eq!(state.queued().len(), MAX_QUEUED_PROMPTS);
+
+        assert!(state.cancel());
+        assert!(!state.cancel());
+        assert_eq!(state.run_state(), RunState::Cancelling);
+        assert_eq!(state.queued().len(), 0);
+        assert!(state.input().value().starts_with("prompt 0\n\nprompt 1"));
+        assert!(state.input().value().ends_with("one too many"));
+        state.apply(event(&session, 1, EventKind::RunCancelled));
         assert_eq!(state.run_state(), RunState::Idle);
         assert_eq!(state.last_finish(), Some(FinishReason::Cancelled));
     }
 
     #[test]
-    fn input_editing_respects_utf8_boundaries() {
-        let mut input = InputState::default();
-        input.insert('a');
-        input.insert('界');
-        input.insert('b');
-        input.left();
-        input.backspace();
-        assert_eq!(input.value(), "ab");
-        input.left();
-        input.delete();
-        assert_eq!(input.value(), "b");
-        input.home();
-        input.insert('界');
-        input.end();
-        input.insert_str("!");
-        assert_eq!(input.value(), "界b!");
-        assert_eq!(input.cursor(), input.value().len());
+    fn slash_commands_are_parsed_gated_and_reported() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        type_text(&mut state, "/theme light");
+        assert_eq!(state.submit(), Submission::Command(Command::Theme(Some(ThemeName::Light))));
+        assert!(state.input().is_empty());
+
+        type_text(&mut state, "/thme");
+        assert_eq!(state.submit(), Submission::Nothing);
+        assert_eq!(state.input().value(), "/thme", "a typo stays editable");
+        assert!(notices(&state).last().unwrap().1.contains("did you mean /theme"));
+        state.input_mut().clear();
+
+        state.begin_run();
+        type_text(&mut state, "/new");
+        assert_eq!(state.submit(), Submission::Nothing);
+        assert!(notices(&state).last().unwrap().1.contains("while a run is active"));
+        state.input_mut().clear();
+        type_text(&mut state, "/help");
+        assert_eq!(state.submit(), Submission::Command(Command::Help));
+
+        state.input_mut().clear();
+        type_text(&mut state, "/usr/bin/env is missing");
+        assert_eq!(state.submit(), Submission::Queued, "paths are prompts, not commands");
+    }
+
+    #[test]
+    fn history_navigation_recalls_prompts_and_restores_the_draft() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        state
+            .set_history(PromptHistory::from_entries(["older".to_owned(), "newer".to_owned()], 10));
+        type_text(&mut state, "draft");
+        assert!(state.history_previous());
+        assert_eq!(state.input().value(), "newer");
+        assert!(state.history_previous());
+        assert_eq!(state.input().value(), "older");
+        assert!(!state.history_previous());
+        assert!(state.history_next());
+        assert!(state.history_next());
+        assert_eq!(state.input().value(), "draft");
+        assert!(!state.history_next());
+    }
+
+    #[test]
+    fn approvals_queue_resolve_and_clear_with_the_run() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        let first = ToolCall::new("write_file", json!({"path": "a", "content": "x"}));
+        let second = ToolCall::new("run_command", json!({"command": "rm"}));
+        state.apply(event(&session, 1, EventKind::RunStarted { model: "mock".into() }));
+        state.apply(event(&session, 2, EventKind::ToolCallStarted(first.clone())));
+        for (sequence, call) in [(3, &first), (4, &first), (5, &second)] {
+            state.apply(event(
+                &session,
+                sequence,
+                EventKind::ApprovalRequested { call_id: call.id.clone(), reason: "risky".into() },
+            ));
+        }
+        let request = state.approval().unwrap().request();
+        assert_eq!(request.tool_name.as_deref(), Some("write_file"));
+        assert_eq!(request.arguments["path"], "a");
+        assert_eq!(state.resolve_approval().unwrap().call_id, first.id);
+        let unknown = state.approval().unwrap().request();
+        assert_eq!((unknown.tool_name.as_deref(), &unknown.arguments), (None, &Value::Null));
+
+        state.apply(event(
+            &session,
+            6,
+            EventKind::ApprovalResolved { call_id: second.id.clone(), approved: false },
+        ));
+        assert!(state.approval().is_none());
+        assert!(notices(&state).iter().any(|(_, text)| text.starts_with("denied")));
+
+        state.apply(event(
+            &session,
+            7,
+            EventKind::ApprovalRequested { call_id: second.id, reason: "again".into() },
+        ));
+        state.apply(event(&session, 8, EventKind::RunCancelled));
+        assert!(state.approval().is_none(), "a finished run cannot be waiting for approval");
+    }
+
+    #[test]
+    fn cost_and_context_estimates_track_usage() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        state.set_context_window(Some(1_000));
+        assert_eq!(state.context_percent(), Some(0));
+        let usage = Usage { input_tokens: 1_000_000, output_tokens: 500_000, ..Usage::default() };
+        state.apply(event(&session, 1, EventKind::Message(Message::user("x".repeat(2_000)))));
+        state.apply(event(
+            &session,
+            2,
+            EventKind::RunFinished { reason: FinishReason::Completed, usage },
+        ));
+        assert_eq!(state.context_tokens(), 500);
+        assert_eq!(state.context_percent(), Some(50));
+        assert_eq!(state.cost().total_micros(), None, "unpriced usage has no total");
+
+        state.set_pricing(Some(ModelPricing::new(2_000_000, 10_000_000, 0, 0)));
+        assert_eq!(state.cost().total_micros(), Some(7_000_000));
+        state.apply(event(&session, 3, EventKind::Message(Message::user("y".repeat(40_000)))));
+        assert_eq!(state.context_percent(), Some(100), "the estimate is capped");
+        state.set_context_window(Some(0));
+        assert_eq!(state.context_percent(), None);
+    }
+
+    #[test]
+    fn clear_hides_history_even_across_a_lag_replay() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        let events = vec![
+            event(&session, 1, EventKind::Message(Message::user("old"))),
+            event(&session, 2, EventKind::Warning { message: "old warning".into() }),
+        ];
+        for event in events.clone() {
+            state.apply(event);
+        }
+        state.clear_transcript();
+        assert!(state.transcript().is_empty());
+        let newer = event(&session, 3, EventKind::Message(Message::user("new")));
+        let mut all = events;
+        all.push(newer);
+        state.replay(all.clone());
+        assert_eq!(state.transcript().len(), 1);
+        assert!(
+            matches!(&state.transcript()[0], TranscriptEntry::Message { text, .. } if text == "new")
+        );
+        state.replay(all.into_iter().take(2));
+        assert!(state.transcript().is_empty());
+    }
+
+    #[test]
+    fn finish_reasons_that_need_explaining_produce_notices() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        state.apply(event(
+            &session,
+            1,
+            EventKind::RunFinished { reason: FinishReason::MaxSteps, usage: Usage::default() },
+        ));
+        assert_eq!(notices(&state)[0].0, NoticeLevel::Warning);
+        assert!(notices(&state)[0].1.contains("step limit"));
+        state.push_notice(NoticeLevel::Info, "x".repeat(MAX_NOTICE_BYTES * 2));
+        assert_eq!(notices(&state)[1].1.len(), MAX_NOTICE_BYTES);
+    }
+
+    #[test]
+    fn switching_sessions_keeps_preferences_and_the_draft() {
+        let first = session();
+        let second = session();
+        let mut state = AppState::new(&first);
+        state.set_theme(ThemeName::Light);
+        state.set_history(PromptHistory::from_entries(["remembered".to_owned()], 10));
+        state.toggle_thinking();
+        type_text(&mut state, "draft");
+        state.apply(event(&first, 1, EventKind::Message(Message::user("first session"))));
+        let epoch = state.epoch();
+
+        state.switch_session(
+            &second,
+            vec![event(&second, 1, EventKind::Message(Message::user("hello")))],
+        );
+        assert_eq!(state.session_id(), second.id);
+        assert_eq!(state.theme().name, ThemeName::Light);
+        assert_eq!(state.history().entries(), ["remembered"]);
+        assert!(state.shows_thinking());
+        assert_eq!(state.input().value(), "draft");
+        assert_eq!(state.transcript().len(), 1);
+        assert!(state.epoch() > epoch);
+    }
+
+    #[test]
+    fn completion_follows_edits_and_accepting_replaces_the_word() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        state.set_files(Arc::new(vec!["src/lib.rs".into(), "src/main.rs".into()]));
+        type_text(&mut state, "open @ma");
+        assert_eq!(state.completion().unwrap().items[0].label, "src/main.rs");
+        assert!(!state.accept_completion());
+        assert_eq!(state.input().value(), "open @src/main.rs ");
+        assert!(state.completion().is_none());
+
+        state.input_mut().clear();
+        type_text(&mut state, "/c");
+        state.completion_mut().unwrap().select_next();
+        type_text(&mut state, "o");
+        let popup = state.completion().unwrap();
+        assert_eq!(popup.selected_item().unwrap().label, "/compact [focus]", "selection is stable");
+        state.completion_mut().unwrap().select_next();
+        state.completion_mut().unwrap().select_next();
+        assert!(state.accept_completion(), "an argument-less command can run on accept");
+        assert_eq!(state.input().value(), "/copy");
+        state.dismiss_completion();
+        assert!(state.completion().is_none());
+    }
+
+    #[test]
+    fn tool_cards_toggle_individually_and_globally() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        let call = ToolCall::new("read_file", json!({"path": "a"}));
+        state.apply(event(&session, 1, EventKind::Message(Message::user("go"))));
+        state.apply(event(&session, 2, EventKind::ToolCallStarted(call.clone())));
+        let revision = state.entry_revision(1);
+        assert!(!state.toggle_entry(0), "messages are not expandable");
+        assert!(!state.toggle_entry(99));
+        assert!(state.toggle_entry(1));
+        assert!(state.tool(&call.id).unwrap().expanded);
+        assert!(state.entry_revision(1) > revision);
+        state.toggle_tool_expansion();
+        assert!(state.expands_tools());
+    }
+
+    #[test]
+    fn the_clock_drives_animation_only_while_running() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        assert!(!state.tick(Duration::from_millis(500)));
+        state.begin_run();
+        assert!(state.tick(Duration::from_millis(900)));
+        assert_eq!(state.run_elapsed(), Some(Duration::from_millis(400)));
+        assert_eq!(state.animation_frame(), 11);
+        state.tick(Duration::from_millis(100));
+        assert_eq!(state.clock(), Duration::from_millis(900), "the clock never runs backwards");
+        state.complete_run();
+        assert_eq!(state.run_elapsed(), None);
+    }
+
+    #[test]
+    fn session_picker_filters_and_wraps() {
+        let choice = |title: &str| SessionChoice {
+            id: SessionId::new(),
+            title: title.into(),
+            detail: String::new(),
+        };
+        let mut picker =
+            SessionPicker::new(vec![choice("Fix parser"), choice("Add tests"), choice("fix docs")]);
+        assert_eq!(picker.visible().len(), 3);
+        picker.select_previous();
+        assert_eq!(picker.selected(), 2);
+        picker.select_next();
+        assert_eq!(picker.selected(), 0);
+        for character in "FIX".chars() {
+            picker.push_filter(character);
+        }
+        let titles: Vec<&str> =
+            picker.visible().iter().map(|choice| choice.title.as_str()).collect();
+        assert_eq!(titles, ["Fix parser", "fix docs"]);
+        picker.select_next();
+        assert_eq!(picker.selected_id(), Some(picker.visible()[1].id));
+        picker.push_filter('z');
+        assert_eq!(picker.selected_id(), None);
+        picker.pop_filter();
+        assert_eq!(picker.filter(), "FIX");
     }
 
     #[test]
     fn scrolling_clamps_to_bounds_and_returns_to_follow_at_bottom() {
-        let mut scroll = ScrollState { follow: true, ..ScrollState::default() };
+        let mut scroll = ScrollState::following();
         scroll.set_max_offset(20);
         assert_eq!(scroll.offset(), 20);
         scroll.up(5);
@@ -652,9 +1674,14 @@ mod tests {
         assert!(scroll.is_following());
         scroll.set_max_offset(4);
         assert_eq!(scroll.offset(), 4);
-        scroll.up(100);
+        scroll.top();
         assert_eq!(scroll.offset(), 0);
+        scroll.set_max_offset(30);
+        assert_eq!(scroll.offset(), 0, "a scrolled-up view stays put as content grows");
         scroll.bottom();
         assert!(scroll.is_following());
+        let mut empty = ScrollState::following();
+        empty.up(3);
+        assert!(empty.is_following(), "scrolling up with nothing above keeps following");
     }
 }
