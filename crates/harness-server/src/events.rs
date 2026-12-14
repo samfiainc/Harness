@@ -36,11 +36,11 @@ pub(crate) async fn stream_events(
 
     // Subscribe first so events committed while history is read arrive on the live
     // receiver. The cursor checks below remove any duplicates from this handoff.
-    let mut receiver = server.agent.subscribe();
-    let history = server.store.events(session_id).await?;
+    let mut receiver = server.agent().subscribe();
+    let history = server.session_events(session_id).await?;
     validate_cursor(session_id, cursor, &history)?;
     let replay = history.into_iter().filter(|event| event.sequence > cursor).collect::<Vec<_>>();
-    let store = server.store.clone();
+    let store = server.store().clone();
 
     let stream = async_stream::stream! {
         let mut cursor = cursor;

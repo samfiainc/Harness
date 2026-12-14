@@ -89,6 +89,14 @@ impl ApiError {
         Self::not_found("session_not_found", format!("session {id} was not found"))
     }
 
+    pub(crate) fn shutting_down() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_shutting_down",
+            "the server is shutting down and is not accepting new work",
+        )
+    }
+
     #[must_use]
     pub fn status(&self) -> StatusCode {
         self.status
