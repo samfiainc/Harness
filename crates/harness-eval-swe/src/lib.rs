@@ -6,11 +6,21 @@
 
 #![forbid(unsafe_code)]
 
+mod artifact;
+mod attempt;
 mod dataset;
 mod error;
 mod execution;
 mod patch;
 
+pub use artifact::{
+    ARTIFACT_MANIFEST_FILE, ARTIFACT_SCHEMA_VERSION, ArtifactDescriptor, ArtifactManifest,
+    ArtifactRole,
+};
+pub use attempt::{
+    ATTEMPT_MANIFEST_FILE, ATTEMPT_SCHEMA_VERSION, AttemptAction, AttemptManifest, AttemptStatus,
+    AttemptStore,
+};
 pub use dataset::{DATASET_SCHEMA_VERSION, DatasetManifest, SweBenchInstance};
 pub use error::EvalError;
 pub use execution::{CommandDescriptor, ContainerDescriptor, MountDescriptor, NetworkMode};
