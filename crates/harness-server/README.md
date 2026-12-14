@@ -323,7 +323,7 @@ in-memory default, replaceable via `Server::builder`:
 | --- | --- | --- |
 | `ApprovalGateway` | `InMemoryApprovalGateway`: the runtime calls `request(session, call)` and awaits the receiver | persist approvals or bridge to the runtime's approval store |
 | `RunController` | `InMemoryRunController`: a bounded per-run mailbox the runtime drains with `drain(run)` | inject guidance into the live agent loop |
-| `SessionDeleter` | `TombstoneDeleter`: hides sessions for the process lifetime | physically delete session data |
+| `SessionDeleter` | `StoreDeleter`: removes the session through `SessionStore::delete`, hiding it for the process lifetime only if the store cannot delete | archive, soft-delete, or audit deletions (`TombstoneDeleter` only hides) |
 
 ```rust,ignore
 let server = Server::builder(agent)

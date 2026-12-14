@@ -325,7 +325,7 @@ curl -s -X DELETE $BASE/v1/sessions/$SESSION        # 204
 
 List responses carry `next_cursor`; pass it back as `cursor` until it is `null`.
 
-`DELETE` **hides** a session from this server until it restarts. It does not remove anything from disk: the session is still under the data directory, `harness sessions` still lists it, and a restarted server serves it again. To delete a session for good, run [`harness delete SESSION`](sessions.md#delete).
+`DELETE` removes the session from the data directory, as [`harness delete SESSION`](sessions.md#delete) does: its event log and snapshot are gone, `harness sessions` no longer lists it, and a restarted server does not serve it. Sessions it spawned as sub-agents are kept. A session with a run in progress answers `409 session_busy`; one in use by another process, `409 session_locked`.
 
 Sessions created through the API are ordinary sessions. `harness show`, `export`, `verify`, and `--resume` work on them, and the server can run sessions that were started from the command line.
 
