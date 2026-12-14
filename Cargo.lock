@@ -501,6 +501,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-eval-swe"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "harness-provider"
 version = "0.1.0"
 dependencies = [
