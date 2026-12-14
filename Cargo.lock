@@ -894,6 +894,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "tempfile",
+ "thiserror",
 ]
 
 [[package]]
