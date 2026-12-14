@@ -44,7 +44,7 @@ pub use isolation::{
     BaseRevision, IntegrationPlan, IsolationError, OwnedPath, WorktreePlan, WriterSpec,
     create_writer_worktree, plan_git_integration,
 };
-pub use journal::{JournalIssue, JournalRead, read_journal};
+pub use journal::{JournalIssue, JournalRead, read_journal, read_journal_records};
 pub use memory_store::MemoryStore;
 pub use migration::{
     CURRENT_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION, MigrationError, MigrationReport, VersionError,
