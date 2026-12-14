@@ -621,7 +621,9 @@ impl ProviderRegistry {
                     .with_catalog(self.catalog.clone()),
             ),
             ProviderApi::Gemini => Arc::new(
-                GeminiProvider::new(key.ok_or_else(missing_key)?, base_url).map_err(failed)?,
+                GeminiProvider::new(key.ok_or_else(missing_key)?, base_url)
+                    .map_err(failed)?
+                    .with_catalog(self.catalog.clone()),
             ),
             ProviderApi::Ollama => Arc::new(OllamaProvider::new(base_url).map_err(failed)?),
         };

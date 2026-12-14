@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream, StopReason,
-    StreamEvent, http,
+    CompletionRequest, ModelCatalog, ModelProvider, ModelSpec, ProviderError, ProviderErrorKind,
+    ProviderId, ProviderStream, ReasoningControl, StopReason, StreamEvent, TopEffort, http,
 };
 
 pub(crate) const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -28,6 +28,7 @@ pub struct GeminiProvider {
     api_key: SecretString,
     base_url: String,
     thought_signatures: ThoughtSignatures,
+    catalog: ModelCatalog,
 }
 
 impl GeminiProvider {
@@ -42,7 +43,17 @@ impl GeminiProvider {
             api_key,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             thought_signatures: ThoughtSignatures::default(),
+            catalog: ModelCatalog::built_in(),
         })
+    }
+
+    /// Replaces the catalog consulted for each model's thinking control and
+    /// vision support. The default is the built-in catalog. A model the
+    /// catalog does not know is treated as a current one.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.catalog = catalog;
+        self
     }
 
     pub fn from_env() -> Result<Self, ProviderError> {
@@ -70,7 +81,56 @@ impl GeminiProvider {
     fn request_body(&self, request: &CompletionRequest) -> Result<Value, ProviderError> {
         let signatures =
             self.thought_signatures.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        request_body(request, &signatures)
+        request_body(request, &signatures, &self.catalog)
+    }
+}
+
+/// The model's catalog entry; the `models/` resource prefix is not part of
+/// the name the catalog knows.
+fn model_spec<'a>(catalog: &'a ModelCatalog, model: &str) -> Option<&'a ModelSpec> {
+    catalog.find_for_provider(ProviderId::Gemini, model.strip_prefix("models/").unwrap_or(model))
+}
+
+/// The `generationConfig.thinkingConfig` for a request, if any.
+///
+/// Gemini 3 and 4 are steered by `thinkingLevel`; the 2.5 series only by
+/// `thinkingBudget`, which the newer models deprecate and reject when sent
+/// together with a level. `includeThoughts` returns thought summaries, which
+/// the adapter streams as reasoning text.
+/// <https://aistudio.google.com/docs/thinking?generate-content=true#levels-budgets>
+fn thinking_config(request: &CompletionRequest, spec: Option<&ModelSpec>) -> Option<Value> {
+    let reasoning = request.reasoning?;
+    let bare = request.model.strip_prefix("models/").unwrap_or(&request.model);
+    let control = match spec {
+        Some(spec) => spec.reasoning_control,
+        // Not in the catalog: the 2.5 series takes a budget, anything newer
+        // a level on the scale every current model has.
+        None if bare.starts_with("gemini-2.") => ReasoningControl::Budget,
+        None => ReasoningControl::Effort { top: TopEffort::High, on_by_default: true },
+    };
+    match control {
+        ReasoningControl::None => {
+            tracing::debug!(
+                model = %request.model,
+                "model does not support thinking; the reasoning option is ignored"
+            );
+            None
+        }
+        ReasoningControl::Effort { top, .. } => {
+            if reasoning.budget_tokens.is_some() {
+                tracing::debug!(
+                    model = %request.model,
+                    "model is steered by thinkingLevel; the thinking budget is ignored"
+                );
+            }
+            Some(json!({
+                "thinkingLevel": top.wire_name(reasoning.effort),
+                "includeThoughts": true,
+            }))
+        }
+        ReasoningControl::Budget => {
+            Some(json!({ "thinkingBudget": reasoning.budget(), "includeThoughts": true }))
+        }
     }
 }
 
@@ -119,7 +179,9 @@ impl ModelProvider for GeminiProvider {
 fn request_body(
     request: &CompletionRequest,
     thought_signatures: &BTreeMap<String, String>,
+    catalog: &ModelCatalog,
 ) -> Result<Value, ProviderError> {
+    let spec = model_spec(catalog, &request.model);
     let mut system = Vec::new();
     let mut contents = Vec::new();
     for message in &request.messages {
@@ -132,6 +194,9 @@ fn request_body(
     let mut generation_config = json!({ "maxOutputTokens": request.max_output_tokens });
     if let Some(temperature) = request.temperature {
         generation_config["temperature"] = json!(temperature);
+    }
+    if let Some(thinking_config) = thinking_config(request, spec) {
+        generation_config["thinkingConfig"] = thinking_config;
     }
     let mut body = json!({
         "contents": contents,
@@ -495,6 +560,93 @@ fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> P
 }
 
 #[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use crate::{ReasoningConfig, ReasoningEffort};
+
+    fn body(model: &str, reasoning: Option<ReasoningConfig>) -> Value {
+        let mut request = CompletionRequest::new(model, vec![Message::user("hi")]);
+        request.reasoning = reasoning;
+        request.max_output_tokens = 512;
+        request_body(&request, &BTreeMap::new(), &ModelCatalog::built_in()).unwrap()
+    }
+
+    #[test]
+    fn level_models_get_a_thinking_level_and_thought_summaries() {
+        assert_eq!(
+            body("gemini-4-carbon", Some(ReasoningEffort::Low.into())),
+            json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {
+                    "maxOutputTokens": 512,
+                    "thinkingConfig": {"thinkingLevel": "low", "includeThoughts": true},
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn max_effort_is_clamped_to_each_models_scale() {
+        let max = Some(ReasoningConfig::new(ReasoningEffort::Max).with_budget_tokens(9_000));
+        for (model, level) in [
+            ("gemini-4-neon", "xhigh"),
+            ("models/gemini-4-hydrogen", "xhigh"),
+            ("gemini-4-carbon", "high"),
+            ("gemini-3.8-flash", "high"),
+            ("gemini-5-new", "high"),
+        ] {
+            let config = &body(model, max)["generationConfig"]["thinkingConfig"];
+            assert_eq!(
+                config,
+                &json!({"thinkingLevel": level, "includeThoughts": true}),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn budget_models_get_a_thinking_budget_and_never_a_level() {
+        let default = body("gemini-2.5-flash", Some(ReasoningEffort::Medium.into()));
+        assert_eq!(
+            default["generationConfig"]["thinkingConfig"],
+            json!({"thinkingBudget": 8_192, "includeThoughts": true})
+        );
+        let explicit = body(
+            "models/gemini-2.5-pro",
+            Some(ReasoningConfig::new(ReasoningEffort::High).with_budget_tokens(2_000)),
+        );
+        assert_eq!(
+            explicit["generationConfig"]["thinkingConfig"],
+            json!({"thinkingBudget": 2_000, "includeThoughts": true})
+        );
+    }
+
+    #[test]
+    fn no_option_and_models_without_thinking_send_no_thinking_config() {
+        assert!(body("gemini-4-neon", None)["generationConfig"].get("thinkingConfig").is_none());
+
+        use crate::{ModelCapabilities, ModelLimits};
+        let plain = ModelSpec::new(
+            "gemini-plain",
+            ProviderId::Gemini,
+            "gemini-plain",
+            ModelCapabilities {
+                tools: true,
+                vision: true,
+                reasoning: false,
+                streaming_usage: true,
+            },
+            ModelLimits { context_tokens: 32_000, max_output_tokens: 8_192 },
+        );
+        let mut request = CompletionRequest::new("gemini-plain", vec![Message::user("hi")]);
+        request.reasoning = Some(ReasoningEffort::High.into());
+        let catalog = ModelCatalog::built_in().with_models([plain]);
+        let body = request_body(&request, &BTreeMap::new(), &catalog).unwrap();
+        assert!(body["generationConfig"].get("thinkingConfig").is_none());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use harness_core::{Message, ToolCall};
     use secrecy::SecretString;
@@ -578,7 +730,7 @@ mod tests {
             metadata: Value::Null,
             ..CompletionRequest::default()
         };
-        let body = request_body(&request, &BTreeMap::new()).unwrap();
+        let body = request_body(&request, &BTreeMap::new(), &ModelCatalog::built_in()).unwrap();
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "be precise");
         assert_eq!(body["generationConfig"]["maxOutputTokens"], 128);
         assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "read_file");
