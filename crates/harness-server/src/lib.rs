@@ -18,6 +18,7 @@ mod runs;
 mod seams;
 mod server;
 mod sse;
+mod ws;
 
 pub use api::runs::{AdmissionRequest, AdmissionResponse};
 pub use config::{
@@ -33,3 +34,4 @@ pub use seams::{
     TombstoneDeleter,
 };
 pub use server::{Server, ServerBuilder};
+pub use ws::WS_PROTOCOL;

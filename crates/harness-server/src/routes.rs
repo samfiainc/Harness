@@ -16,7 +16,7 @@ use axum::{
 };
 use serde::Serialize;
 
-use crate::{ApiError, Server, api, sse};
+use crate::{ApiError, Server, api, sse, ws};
 
 /// Which time limit applies to a route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,6 +100,7 @@ fn table() -> Vec<Route> {
         route(Method::GET, "/v1/sessions/{session_id}/events", Standard, sse::session_events),
         route(Method::GET, "/v1/sessions/{session_id}/stream", Streaming, sse::session_stream),
         route(Method::GET, "/v1/events", Streaming, sse::global_stream),
+        route(Method::GET, "/v1/ws", Streaming, ws::upgrade),
     ]
 }
 

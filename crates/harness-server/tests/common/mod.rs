@@ -271,3 +271,11 @@ pub fn assert_contiguous(frames: &[Frame], first: u64, last: u64) {
     let expected: Vec<u64> = (first..=last).collect();
     assert_eq!(sequences, expected, "events must arrive exactly once and in order");
 }
+
+/// Serve `app` on an ephemeral loopback port for tests that need real sockets.
+pub async fn serve(app: Router) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    address
+}
