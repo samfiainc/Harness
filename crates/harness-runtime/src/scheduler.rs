@@ -278,10 +278,9 @@ impl TaskScheduler {
                     break;
                 }
 
-                // Dispatch fills all available slots, so a non-empty ready set here means
-                // the executor's accounting is inconsistent rather than that the graph is done.
-                debug_assert!(ready.is_empty(), "ready tasks remain without a running attempt");
-                continue;
+                // Dispatch fills every available slot, and validation guarantees that a DAG
+                // without running attempts still has a ready task unless it is terminal.
+                unreachable!("non-terminal graph has neither running nor ready tasks");
             }
 
             let joined = tokio::select! {
@@ -541,6 +540,16 @@ fn skip_dependents<T, E>(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use tokio::sync::Notify;
+
     use super::*;
 
     fn limits(max_depth: usize, max_fan_out: usize) -> SchedulerLimits {
@@ -596,6 +605,232 @@ mod tests {
             fan_out,
             GraphError::FanOutExceeded { task: "root".into(), fan_out: 2, max_fan_out: 1 }
         );
+    }
+
+    #[tokio::test]
+    async fn starts_ready_tasks_in_deterministic_dependency_order() {
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&started);
+        let scheduler = TaskScheduler::new(
+            SchedulerLimits { max_concurrency: 1, ..SchedulerLimits::default() },
+            FailurePolicy::FailFast,
+        );
+        let report = scheduler
+            .run(
+                vec![
+                    TaskSpec::new("c"),
+                    TaskSpec::new("done").with_dependencies(["c", "a", "b"]),
+                    TaskSpec::new("b"),
+                    TaskSpec::new("a"),
+                ],
+                move |context| {
+                    let observed = Arc::clone(&observed);
+                    async move {
+                        observed.lock().unwrap().push(context.task_id.clone());
+                        Ok::<_, &'static str>(context.task_id)
+                    }
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(*started.lock().unwrap(), ["a", "b", "c", "done"]);
+        assert_eq!(report.outcomes.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn enforces_the_concurrency_limit() {
+        let current = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let observed_current = Arc::clone(&current);
+        let observed_peak = Arc::clone(&peak);
+        let scheduler = TaskScheduler::new(
+            SchedulerLimits { max_concurrency: 2, ..SchedulerLimits::default() },
+            FailurePolicy::FailFast,
+        );
+        let report = scheduler
+            .run(
+                ["a", "b", "c", "d"].into_iter().map(TaskSpec::new).collect(),
+                move |context| {
+                    let current = Arc::clone(&observed_current);
+                    let peak = Arc::clone(&observed_peak);
+                    async move {
+                        let running = current.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(running, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        current.fetch_sub(1, Ordering::SeqCst);
+                        Ok::<_, &'static str>(context.task_id)
+                    }
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcomes.len(), 4);
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert_eq!(current.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn retries_with_fresh_attempt_ids() {
+        let scheduler = TaskScheduler::default();
+        let report = scheduler
+            .run(
+                vec![TaskSpec::new("retry").with_max_attempts(2)],
+                |context| async move {
+                    if context.attempt_id == AttemptId(1) {
+                        Err("try again")
+                    } else {
+                        Ok(context.attempt_id)
+                    }
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            report.outcome("retry"),
+            Some(TaskOutcome::Succeeded { attempt_id: AttemptId(2), output: AttemptId(2) })
+        ));
+    }
+
+    #[tokio::test]
+    async fn fail_fast_cancels_running_and_pending_work() {
+        let scheduler = TaskScheduler::new(
+            SchedulerLimits { max_concurrency: 2, ..SchedulerLimits::default() },
+            FailurePolicy::FailFast,
+        );
+        let report = scheduler
+            .run(
+                vec![TaskSpec::new("a"), TaskSpec::new("b"), TaskSpec::new("c")],
+                |context| async move {
+                    if context.task_id == "a" {
+                        Err("boom")
+                    } else {
+                        context.cancellation.cancelled().await;
+                        Ok(context.task_id)
+                    }
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            report.outcome("a"),
+            Some(TaskOutcome::Failed {
+                attempt_id: AttemptId(1),
+                error: TaskFailure::Execution("boom")
+            })
+        ));
+        assert!(matches!(
+            report.outcome("b"),
+            Some(TaskOutcome::Cancelled { attempt_id: Some(AttemptId(2)) })
+        ));
+        assert!(matches!(report.outcome("c"), Some(TaskOutcome::Cancelled { attempt_id: None })));
+        assert!(!report.cancelled);
+    }
+
+    #[tokio::test]
+    async fn continue_skips_only_dependents_of_failed_tasks() {
+        let scheduler = TaskScheduler::new(
+            SchedulerLimits { max_concurrency: 1, ..SchedulerLimits::default() },
+            FailurePolicy::Continue,
+        );
+        let report = scheduler
+            .run(
+                vec![
+                    TaskSpec::new("a"),
+                    TaskSpec::new("b").with_dependencies(["a"]),
+                    TaskSpec::new("c").with_dependencies(["b"]),
+                    TaskSpec::new("independent"),
+                ],
+                |context| async move {
+                    if context.task_id == "a" { Err("boom") } else { Ok(context.task_id) }
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(report.outcome("a"), Some(TaskOutcome::Failed { .. })));
+        assert!(matches!(
+            report.outcome("b"),
+            Some(TaskOutcome::Skipped { dependency }) if dependency == "a"
+        ));
+        assert!(matches!(
+            report.outcome("c"),
+            Some(TaskOutcome::Skipped { dependency }) if dependency == "b"
+        ));
+        assert!(matches!(
+            report.outcome("independent"),
+            Some(TaskOutcome::Succeeded { output, .. }) if output == "independent"
+        ));
+    }
+
+    #[tokio::test]
+    async fn external_cancellation_propagates_and_cancels_pending_tasks() {
+        let started = Arc::new(Notify::new());
+        let task_started = Arc::clone(&started);
+        let cancellation = CancellationToken::new();
+        let run_cancellation = cancellation.clone();
+        let run = tokio::spawn(async move {
+            TaskScheduler::default()
+                .run(
+                    vec![
+                        TaskSpec::new("running"),
+                        TaskSpec::new("pending").with_dependencies(["running"]),
+                    ],
+                    move |context| {
+                        let task_started = Arc::clone(&task_started);
+                        async move {
+                            task_started.notify_one();
+                            context.cancellation.cancelled().await;
+                            Ok::<_, &'static str>(context.task_id)
+                        }
+                    },
+                    run_cancellation,
+                )
+                .await
+        });
+        started.notified().await;
+        cancellation.cancel();
+        let report = run.await.unwrap().unwrap();
+
+        assert!(report.cancelled);
+        assert!(matches!(
+            report.outcome("running"),
+            Some(TaskOutcome::Cancelled { attempt_id: Some(AttemptId(1)) })
+        ));
+        assert!(matches!(
+            report.outcome("pending"),
+            Some(TaskOutcome::Cancelled { attempt_id: None })
+        ));
+    }
+
+    #[tokio::test]
+    async fn panic_is_an_attempt_failure_instead_of_a_scheduler_panic() {
+        let report = TaskScheduler::default()
+            .run(
+                vec![TaskSpec::new("panic")],
+                |_| async move {
+                    panic!("task panic");
+                    #[allow(unreachable_code)]
+                    Ok::<_, &'static str>(())
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            report.outcome("panic"),
+            Some(TaskOutcome::Failed { error: TaskFailure::Join(message), .. })
+                if message.contains("task panic")
+        ));
     }
 
     #[test]
