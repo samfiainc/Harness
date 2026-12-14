@@ -5,6 +5,7 @@
 mod checkpoint;
 mod edit_file;
 mod error;
+mod file_index;
 mod fs;
 mod list_files;
 mod read_file;
@@ -21,6 +22,7 @@ mod write_file;
 pub use checkpoint::{Checkpoint, CheckpointSummary, RestoreReport};
 pub use edit_file::EditFile;
 pub use error::ToolError;
+pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
 pub use list_files::ListFiles;
 pub use read_file::ReadFile;
 pub use read_files::ReadFiles;
