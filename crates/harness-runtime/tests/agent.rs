@@ -70,6 +70,81 @@ async fn tool_results_feed_the_next_completion() {
     assert_eq!(report.response, "The answer is 42.");
 }
 
+/// Records every request so tests can inspect what the model was sent.
+#[derive(Default)]
+struct RecordingProvider {
+    requests: std::sync::Mutex<Vec<CompletionRequest>>,
+    script: std::sync::Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
+}
+
+impl RecordingProvider {
+    fn new(script: impl IntoIterator<Item = Vec<StreamEvent>>) -> Self {
+        Self {
+            requests: std::sync::Mutex::default(),
+            script: std::sync::Mutex::new(script.into_iter().collect()),
+        }
+    }
+
+    fn requests(&self) -> Vec<CompletionRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl ModelProvider for RecordingProvider {
+    fn id(&self) -> &str {
+        "recording"
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+        _: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        self.requests.lock().unwrap().push(request);
+        let events = self
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| text_response("done", Usage::default()));
+        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+    }
+}
+
+#[tokio::test]
+async fn system_prompt_is_identical_across_steps_and_includes_repository_instructions() {
+    let temp = tempdir().unwrap();
+    tokio::fs::write(temp.path().join("AGENTS.md"), "Always run the linter.").await.unwrap();
+    tokio::fs::write(temp.path().join("a.txt"), "a").await.unwrap();
+    let provider = Arc::new(RecordingProvider::new([
+        vec![
+            StreamEvent::ToolCall(ToolCall::new("read_file", json!({"path":"a.txt"}))),
+            StreamEvent::Done(StopReason::ToolUse),
+        ],
+        text_response("ok", Usage::default()),
+    ]));
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    )
+    .with_prompt_section("Project facts", "The answer is 42.");
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    agent.run(&mut session, "go", CancellationToken::new()).await.unwrap();
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let system = requests[0].messages[0].text();
+    assert_eq!(requests[0].messages[0].role, Role::System);
+    assert_eq!(system, requests[1].messages[0].text(), "prefix must be cache-stable");
+    assert!(system.contains("Always run the linter."));
+    assert!(system.contains("# Project facts\nThe answer is 42."));
+    assert!(system.contains("# Environment"));
+    assert!(session.messages.iter().all(|message| message.role != Role::System));
+}
+
 #[tokio::test]
 async fn max_steps_has_a_terminal_report() {
     let temp = tempdir().unwrap();
