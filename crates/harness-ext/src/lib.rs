@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agents;
 pub mod commands;
 mod diagnostic;
 mod env;
@@ -17,6 +18,7 @@ pub mod hooks;
 mod loader;
 pub mod skills;
 
+pub use agents::{AgentCatalog, AgentDefinition, ToolAccess};
 pub use commands::{
     AttachedFile, Command, CommandCatalog, CommandError, ExpandedCommand, parse_invocation,
 };
