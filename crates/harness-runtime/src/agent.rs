@@ -462,7 +462,15 @@ impl Agent {
                     temperature: self.config.temperature,
                     metadata: json!({"run_id": run_id.to_string(), "step": step}),
                 };
-                match self.complete(request, session, run_id, cancellation.clone()).await {
+                // What the provider says this request cost, which it may do
+                // before a reply that then never completes.
+                let mut spent = Usage::default();
+                let completed =
+                    self.complete(request, session, run_id, cancellation.clone(), &mut spent).await;
+                if completed.is_err() {
+                    usage.accumulate(spent);
+                }
+                match completed {
                     Ok(completion) => break completion,
                     Err(RuntimeError::Cancelled) => {
                         return self.cancelled(session, run_id, usage).await;
@@ -869,6 +877,7 @@ impl Agent {
         session: &mut Session,
         run_id: RunId,
         cancellation: CancellationToken,
+        spent: &mut Usage,
     ) -> Result<Completion, RuntimeError> {
         let mut stream = tokio::select! {
             biased;
@@ -878,7 +887,6 @@ impl Agent {
         let message_id = MessageId::new();
         let mut text = String::new();
         let mut tool_calls = Vec::new();
-        let mut usage = Usage::default();
         let stop_reason = loop {
             let event = tokio::select! {
                 biased;
@@ -900,7 +908,7 @@ impl Agent {
                     .await?;
                 }
                 Some(Ok(StreamEvent::ToolCall(call))) => tool_calls.push(call),
-                Some(Ok(StreamEvent::Usage(next))) => usage = next,
+                Some(Ok(StreamEvent::Usage(next))) => *spent = next,
                 Some(Ok(StreamEvent::Done(reason))) => break reason,
                 Some(Err(error)) => return Err(RuntimeError::Provider(error)),
                 None => {
@@ -921,7 +929,7 @@ impl Agent {
         }
         let mut message = Message::assistant(text).with_tool_calls(tool_calls);
         message.id = message_id;
-        Ok(Completion { message, usage, stop_reason })
+        Ok(Completion { message, usage: *spent, stop_reason })
     }
 
     async fn emit(
