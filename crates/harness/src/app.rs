@@ -6,8 +6,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use harness_core::{RuntimeConfig, Session};
+use harness_core::{RuntimeConfig, Session, ToolKind};
 use harness_ext::CommandCatalog;
+use harness_lsp::{LspManager, lsp_tools};
+use harness_mcp::{McpManager, McpServerState};
 use harness_provider::ProviderRegistry;
 use harness_runtime::{
     Agent, ContextSettings, FileSessionStore, PermissionMode, Permissions, RuleAction, RunOptions,
@@ -23,6 +25,7 @@ use crate::{
     config,
     extensions::{self, ShellHooks},
     input::Input,
+    integrations::{self, LspDiagnostics},
     provider::{self, ModelSelection},
     render::{EventSink, Style},
 };
@@ -30,6 +33,16 @@ use crate::{
 /// Context window assumed for models the catalog does not list. If the real
 /// window is smaller, the provider's overflow error triggers compaction.
 const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
+
+/// The language-server tools; all of them only read.
+const LSP_TOOLS: &[&str] = &[
+    "lsp_diagnostics",
+    "lsp_definition",
+    "lsp_references",
+    "lsp_hover",
+    "lsp_symbols",
+    "lsp_rename",
+];
 
 /// How many recent sessions `--continue` inspects for a workspace match.
 const CONTINUE_SEARCH_LIMIT: usize = 200;
@@ -47,6 +60,8 @@ pub struct App {
     pub interactive: bool,
     /// Custom slash commands from the user and the project.
     pub commands: CommandCatalog,
+    mcp: Option<McpManager>,
+    lsp: Option<Arc<LspManager>>,
 }
 
 impl App {
@@ -109,6 +124,65 @@ impl App {
         }
         let mut registry = standard_registry();
         extensions::register_skill_tool(&extensions, &mut registry);
+
+        // MCP servers contribute tools; language servers contribute tools and
+        // post-edit diagnostics.
+        let mcp = if args.no_mcp {
+            None
+        } else {
+            let setup = integrations::load_mcp(&workspace, &data_dir, resolved.project_trusted);
+            if !quiet {
+                for issue in &setup.servers.issues {
+                    eprintln!("{} {issue}", style.yellow("mcp:"));
+                }
+            }
+            integrations::start_mcp(setup).await
+        };
+        let mut mcp_instructions = String::new();
+        if let Some(manager) = &mcp {
+            let statuses = manager.statuses();
+            if !quiet {
+                for status in &statuses {
+                    if !matches!(status.state, McpServerState::Ready | McpServerState::Disabled) {
+                        eprintln!(
+                            "{} {}",
+                            style.yellow("mcp:"),
+                            integrations::describe_status(status)
+                        );
+                    }
+                }
+            }
+            mcp_instructions = integrations::mcp_instructions(&statuses);
+            for tool in manager.tools() {
+                if let Err(error) = registry.register_shared(tool) {
+                    tracing::warn!(%error, "skipped an MCP tool");
+                }
+            }
+        }
+        let lsp = if args.lsp {
+            match integrations::start_lsp(&workspace, resolved.project_trusted) {
+                Ok(manager) => {
+                    for tool in lsp_tools(manager.clone()) {
+                        if let Err(error) = registry.register_shared(tool) {
+                            tracing::warn!(%error, "skipped an LSP tool");
+                        }
+                    }
+                    registry.classify(ToolKind::Read, LSP_TOOLS);
+                    Some(manager)
+                }
+                Err(error) => {
+                    if !quiet {
+                        eprintln!(
+                            "{} language servers are unavailable: {error:#}",
+                            style.yellow("lsp:")
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let subagents = extensions::subagent_types(&extensions.agents, &registry);
         // Project hooks are commands shipped with the repository, so they run
         // only for projects the user has explicitly trusted.
@@ -132,6 +206,12 @@ impl App {
             .with_prompt_section("", extensions.system_prompt_sections());
         if let Some(hooks) = ShellHooks::new(hook_runner) {
             agent = agent.with_hooks(hooks);
+        }
+        if let Some(manager) = &lsp {
+            agent = agent.with_hooks(LspDiagnostics::new(manager.clone(), &workspace));
+        }
+        if !mcp_instructions.is_empty() {
+            agent = agent.with_prompt_section("MCP servers", mcp_instructions);
         }
         if let Some(approvals) = approvals {
             agent = agent.with_approval_handler(Arc::new(approvals));
@@ -166,7 +246,19 @@ impl App {
             input,
             interactive,
             commands: extensions.commands.clone(),
+            mcp,
+            lsp,
         })
+    }
+
+    /// Stop the MCP and language servers this process started.
+    pub async fn shutdown(&self) {
+        if let Some(manager) = &self.mcp {
+            manager.shutdown().await;
+        }
+        if let Some(manager) = &self.lsp {
+            manager.shutdown().await;
+        }
     }
 
     /// Open the session selected by `--resume` / `--continue`, or create one.

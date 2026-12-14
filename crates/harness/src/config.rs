@@ -49,6 +49,8 @@ pub struct FileSettings {
     pub max_steps: Option<usize>,
     pub max_output_tokens: Option<u32>,
     pub subagents: Option<bool>,
+    pub mcp: Option<bool>,
+    pub lsp: Option<bool>,
     pub checkpoints: Option<bool>,
     pub append_system_prompt: Option<String>,
     /// Only honoured in the user's file.
@@ -158,6 +160,8 @@ pub fn resolve(
         args.max_steps = args.max_steps.or(layer.max_steps);
         args.max_output_tokens = args.max_output_tokens.or(layer.max_output_tokens);
         args.no_subagents |= layer.subagents == Some(false);
+        args.no_mcp |= layer.mcp == Some(false);
+        args.lsp |= layer.lsp == Some(true);
         args.no_checkpoint |= layer.checkpoints == Some(false);
         if args.append_system_prompt.is_none() {
             args.append_system_prompt = layer.append_system_prompt;
@@ -253,10 +257,12 @@ mod tests {
 
     #[test]
     fn switches_turn_features_off_from_any_layer() {
-        let user = parse(r#"{"subagents": false}"#);
+        let user = parse(r#"{"subagents": false, "mcp": false, "lsp": true}"#);
         let project = parse(r#"{"checkpoints": false, "append_system_prompt": "Be brief."}"#);
         let resolved = resolve(AgentArgs::default(), Some(user), Some(project), Path::new("/w"));
         assert!(resolved.args.no_subagents);
+        assert!(resolved.args.no_mcp);
+        assert!(resolved.args.lsp);
         assert!(resolved.args.no_checkpoint);
         assert_eq!(resolved.args.append_system_prompt.as_deref(), Some("Be brief."));
     }

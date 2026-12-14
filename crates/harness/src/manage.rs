@@ -12,7 +12,10 @@ use harness_runtime::{
 use harness_tools::{Checkpoint, SecretRedactor, Workspace};
 use serde_json::json;
 
-use crate::cli::ExportFormat;
+use crate::{
+    cli::{ExportFormat, McpCommand},
+    integrations,
+};
 
 async fn open_store(data_dir: &Path) -> Result<FileSessionStore> {
     FileSessionStore::new(data_dir.join("sessions"))
@@ -334,5 +337,77 @@ pub fn models(as_json: bool) -> Result<()> {
         );
     }
     println!("\nAny other model works as `<provider>/<model-id>`; see `harness doctor`.");
+    Ok(())
+}
+
+pub async fn mcp(
+    workspace: &Path,
+    data_dir: &Path,
+    command: McpCommand,
+    as_json: bool,
+) -> Result<()> {
+    let workspace = Workspace::new(workspace).map_err(|error| anyhow!(error))?;
+    let workspace = workspace.root();
+    match command {
+        McpCommand::Trust { name } => {
+            println!("{}", integrations::set_mcp_trust(workspace, data_dir, &name, true)?);
+        }
+        McpCommand::Untrust { name } => {
+            println!("{}", integrations::set_mcp_trust(workspace, data_dir, &name, false)?);
+        }
+        McpCommand::List => {
+            let setup = integrations::load_mcp(workspace, data_dir, false);
+            let issues: Vec<String> =
+                setup.servers.issues.iter().map(ToString::to_string).collect();
+            let Some(manager) = integrations::start_mcp(setup).await else {
+                if as_json {
+                    println!("{}", json!({ "servers": [], "issues": issues }));
+                } else {
+                    for issue in &issues {
+                        println!("issue: {issue}");
+                    }
+                    println!(
+                        "No MCP servers are configured. Add them to {} or to .mcp.json in the \
+                         workspace.",
+                        data_dir.join("mcp.json").display()
+                    );
+                }
+                return Ok(());
+            };
+            let statuses = manager.statuses();
+            let tools: Vec<String> = manager.tools().iter().map(|tool| tool.spec().name).collect();
+            manager.shutdown().await;
+            if as_json {
+                let servers: Vec<_> = statuses
+                    .iter()
+                    .map(|status| {
+                        json!({
+                            "name": status.name,
+                            "transport": status.transport,
+                            "state": integrations::describe_status(status),
+                            "tool_count": status.tool_count,
+                            "summary": status.summary,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &json!({ "servers": servers, "tools": tools, "issues": issues })
+                    )?
+                );
+            } else {
+                for issue in &issues {
+                    println!("issue: {issue}");
+                }
+                for status in &statuses {
+                    println!("{}", integrations::describe_status(status));
+                }
+                for tool in &tools {
+                    println!("  {tool}");
+                }
+            }
+        }
+    }
     Ok(())
 }

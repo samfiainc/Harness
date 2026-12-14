@@ -7,6 +7,7 @@ mod cli;
 mod config;
 mod extensions;
 mod input;
+mod integrations;
 mod manage;
 mod provider;
 mod render;
@@ -59,7 +60,9 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
                     "interactive chat needs a terminal; use `harness run \"task\"` in scripts"
                 ));
             }
-            chat::run(&app, &args.agent, args.prompt).await
+            let outcome = chat::run(&app, &args.agent, args.prompt).await;
+            app.shutdown().await;
+            outcome
         }
         Command::Sessions { all } => manage::sessions(&data_dir, all, cli.json).await,
         Command::Show { session } => manage::show(&data_dir, session, cli.json).await,
@@ -76,6 +79,7 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
         }
         Command::Doctor => manage::doctor(workspace, &data_dir, cli.json).await,
         Command::Models => manage::models(cli.json),
+        Command::Mcp(command) => manage::mcp(workspace, &data_dir, command, cli.json).await,
     }
     .map(|()| ExitCode::SUCCESS)
 }
@@ -117,6 +121,7 @@ async fn run(
         }
     }
     let outcome = app.run_prompt(&mut session, prompt, Steering::new(), sink.as_deref_mut()).await;
+    app.shutdown().await;
     let report = match outcome {
         Ok(report) => report,
         Err(RuntimeError::Cancelled) => {

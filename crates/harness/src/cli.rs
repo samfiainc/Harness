@@ -75,6 +75,19 @@ pub enum Command {
     Doctor,
     /// List the models in the built-in catalog.
     Models,
+    /// Inspect and trust Model Context Protocol servers.
+    #[command(subcommand)]
+    Mcp(McpCommand),
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum McpCommand {
+    /// Start the configured servers and report their state and tools.
+    List,
+    /// Approve a server defined by this project so it may be started.
+    Trust { name: String },
+    /// Withdraw the approval of a project server.
+    Untrust { name: String },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -128,6 +141,13 @@ pub struct AgentArgs {
     /// Never prune or summarise the conversation; fail when it no longer fits.
     #[arg(long)]
     pub no_compaction: bool,
+    /// Do not start the MCP servers configured in mcp.json files.
+    #[arg(long)]
+    pub no_mcp: bool,
+    /// Start language servers: adds code-navigation tools and appends new
+    /// compiler errors to the result of every edit.
+    #[arg(long)]
+    pub lsp: bool,
     /// Do not offer the model sub-agents to delegate to.
     #[arg(long)]
     pub no_subagents: bool,

@@ -11,6 +11,8 @@ repository.workspace = true
 [dependencies]
 harness-core = { path = "../harness-core" }
 harness-ext = { path = "../harness-ext" }
+harness-lsp = { path = "../harness-lsp" }
+harness-mcp = { path = "../harness-mcp" }
 harness-provider = { path = "../harness-provider" }
 harness-runtime = { path = "../harness-runtime" }
 harness-tools = { path = "../harness-tools" }

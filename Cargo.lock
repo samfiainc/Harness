@@ -853,6 +853,8 @@ dependencies = [
  "futures",
  "harness-core",
  "harness-ext",
+ "harness-lsp",
+ "harness-mcp",
  "harness-provider",
  "harness-runtime",
  "harness-tools",
