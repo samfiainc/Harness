@@ -264,6 +264,81 @@ async fn interrupted_sessions_recover_and_dangling_tool_calls_are_closed() {
 }
 
 #[tokio::test]
+async fn identical_tool_turns_are_warned_about_and_then_stopped() {
+    let temp = tempdir().unwrap();
+    tokio::fs::write(temp.path().join("a.txt"), "a").await.unwrap();
+    let turn = || {
+        vec![
+            StreamEvent::ToolCall(ToolCall::new("read_file", json!({"path": "a.txt"}))),
+            StreamEvent::Done(StopReason::ToolUse),
+        ]
+    };
+    let provider = Arc::new(ScriptedProvider::new((0..6).map(|_| turn())));
+    let store = Arc::new(MemoryStore::new());
+    let agent = Agent::new(provider, store.clone(), standard_registry(), RuntimeConfig::default());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    let error = agent.run(&mut session, "loop", CancellationToken::new()).await.unwrap_err();
+    assert!(matches!(error, RuntimeError::Stalled { repeats: 6 }), "{error}");
+    assert_eq!(session.status, SessionStatus::Idle);
+
+    let results: Vec<String> = session
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .map(Message::text)
+        .collect();
+    assert_eq!(results.len(), 6, "every call, including the unrun last one, has a result");
+    assert!(!results[1].contains("[harness]"));
+    assert!(results[2].contains("[harness]"), "the third identical turn carries the warning");
+    assert!(results[5].contains("Not run"));
+    let events = store.events(session.id).await.unwrap();
+    assert!(matches!(
+        events.last().unwrap().kind,
+        EventKind::RunFinished { reason: FinishReason::ToolError, .. }
+    ));
+}
+
+#[tokio::test]
+async fn varying_tool_calls_never_trip_the_repetition_guard() {
+    let temp = tempdir().unwrap();
+    let turns = (0..8).map(|index| {
+        vec![
+            StreamEvent::ToolCall(ToolCall::new("read_file", json!({"path": format!("{index}")}))),
+            StreamEvent::Done(StopReason::ToolUse),
+        ]
+    });
+    let provider =
+        Arc::new(ScriptedProvider::new(turns.chain([text_response("done", Usage::default())])));
+    let agent = Agent::new(
+        provider,
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    );
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    let report = agent.run(&mut session, "go", CancellationToken::new()).await.unwrap();
+    assert_eq!(report.reason, FinishReason::Completed);
+    assert!(session.messages.iter().all(|message| !message.text().contains("[harness]")));
+}
+
+#[tokio::test]
+async fn an_empty_end_of_turn_completes_the_run() {
+    let temp = tempdir().unwrap();
+    let provider = Arc::new(ScriptedProvider::new([vec![StreamEvent::Done(StopReason::EndTurn)]]));
+    let agent = Agent::new(
+        provider,
+        Arc::new(MemoryStore::new()),
+        ToolRegistry::new(),
+        RuntimeConfig::default(),
+    );
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    let report = agent.run(&mut session, "hi", CancellationToken::new()).await.unwrap();
+    assert_eq!(report.reason, FinishReason::Completed);
+    assert_eq!(report.response, "");
+}
+
+#[tokio::test]
 async fn max_steps_has_a_terminal_report() {
     let temp = tempdir().unwrap();
     let provider = Arc::new(ScriptedProvider::new([vec![
