@@ -70,3 +70,22 @@ The benchmark context allows up to 4 MiB of output so formatting is not dominate
 Each atomic-edit iteration starts from identical content. Restoring that content uses `BatchSize::PerIteration` and is excluded from the timed region; only the actual `EditFile` call is measured. The other operations reuse their generated repository and clone their JSON arguments for each invocation.
 
 The harness measures tool execution, including argument deserialization, workspace path checks, filesystem traversal or parsing, output formatting, and (for edits) durable replacement. It does not measure the tool registry's timeout wrapper, model/provider work, session persistence, CLI rendering, or end-to-end agent latency.
+
+## End-to-end latency of the binary
+
+Measured on 2026-12-14 with a release build (`cargo build --release -p harness`) on Apple Silicon macOS, in an empty git repository, using the offline scripted provider so no network or model time is included:
+
+| Measurement | Result |
+| --- | --- |
+| `harness --version` | under 10 ms |
+| `harness --json run hi --provider mock` (warm file cache) | about 50 ms wall clock |
+| Same command, first run after the build (cold cache) | about 0.9 s |
+| Binary size (`strip`, thin LTO) | 15.8 MB |
+
+The 50 ms covers everything a real run does before and after the model call: loading settings and extensions, building the tool registry, assembling the system prompt, creating a session, checkpoint setup, durable event writes with fsync, and writing the final report. It is a single-machine observation, not a benchmark; reproduce it with:
+
+```sh
+cargo build --release -p harness
+cd "$(mktemp -d)" && git init -q .
+time /path/to/target/release/harness --data-dir ./.h --json run hi --provider mock
+```
