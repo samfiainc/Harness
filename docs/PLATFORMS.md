@@ -90,7 +90,7 @@ A test that is compiled out on Windows has no Windows equivalent yet. The remain
 - **Paths shown to the model** are workspace-relative with forward slashes on every platform (`Workspace::display_path`, search, glob, list, tree, repo map, fuzzy suggestions, checkpoint manifests). Tools accept either separator on Windows.
 - **What `Workspace::resolve` refuses.** Everywhere: absolute paths, `..` escapes, and symlinks leading out of the workspace. On Windows additionally: drive-relative paths (`C:file`), rooted paths (`\file`), UNC and device paths, device names in any directory and with any extension (`NUL`, `con.txt`, `COM1`), components ending in a dot or a space, and components containing a colon (alternate data streams, `file.txt::$DATA`). Win32 silently maps all of the latter to a different file than the name suggests. On Unix those are ordinary file names and stay usable.
 - **Case-insensitive file systems** (the default on macOS and Windows). Escape checks compare canonical paths, which carry the on-disk spelling, so `SRC/../..` tricks do not get past them. Anything that compares path *text* does not know two spellings are one file:
-  - Permission rules such as `Edit(secrets/**)` match the path as the model wrote it. `Secrets/key`, `./secrets/key` and, on Windows, `secrets\key` are different strings. **Do not rely on a path `deny` rule as a security boundary on any platform**; this is a known gap in rule matching, not specific to Windows.
+  - Permission rules such as `edit_file(secrets/**)` resolve dot segments before matching, so `./secrets/key` and `a/../secrets/key` are covered. Letter case is not folded and `\` is not treated as a separator: `Secrets/key` on a case-insensitive filesystem and, on Windows, `secrets\key` are still different strings. **Do not rely on a path `deny` rule as the only protection for a file** on macOS or Windows.
   - Per-file edit locks and checkpoints are keyed by resolved path, so two spellings of one file are locked and snapshotted separately.
 - **8.3 short names** (`GIT~1` for `.git`) are not normalised.
 
@@ -149,4 +149,4 @@ In order of value:
 2. Run the bubblewrap integration tests on a Linux runner with user namespaces.
 3. Windows Job Objects for process-tree containment.
 4. Windows equivalents for the compiled-out process tests (a `cmd` or PowerShell fixture set).
-5. Normalise paths before matching permission rules.
+5. Finish path normalisation for permission rules: dot segments (`./x`, `a/../x`) are resolved before matching, but letter case on case-insensitive filesystems and `\` separators on Windows are not.
