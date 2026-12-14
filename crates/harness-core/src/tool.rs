@@ -12,6 +12,47 @@ pub struct ToolSpec {
     pub input_schema: Value,
 }
 
+/// The broad class of side effect a tool can have.
+///
+/// Runtimes use the kind to decide whether calls may run concurrently and
+/// whether they need user approval. Unclassified tools are [`ToolKind::Other`],
+/// which is always treated conservatively.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+    /// Observes the workspace without changing anything.
+    Read,
+    /// Creates, modifies, moves, or deletes workspace files.
+    Edit,
+    /// Runs a process with arbitrary side effects.
+    Execute,
+    /// Talks to the network.
+    Network,
+    /// Unknown or mixed effects.
+    #[default]
+    Other,
+}
+
+impl ToolKind {
+    /// Whether calls of this kind can never observe each other's effects and
+    /// may therefore run concurrently.
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::Read)
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Execute => "execute",
+            Self::Network => "network",
+            Self::Other => "other",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: ToolCallId,
@@ -80,6 +121,16 @@ mod duration_millis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_read_tools_are_concurrency_safe() {
+        assert!(ToolKind::Read.is_read_only());
+        for kind in [ToolKind::Edit, ToolKind::Execute, ToolKind::Network, ToolKind::Other] {
+            assert!(!kind.is_read_only(), "{kind:?}");
+        }
+        assert_eq!(ToolKind::default(), ToolKind::Other);
+        assert_eq!(serde_json::to_value(ToolKind::Execute).unwrap(), "execute");
+    }
 
     #[test]
     fn duration_is_portable_json_milliseconds() {

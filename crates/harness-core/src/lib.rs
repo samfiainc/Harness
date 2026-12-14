@@ -33,5 +33,5 @@ pub use settings::{
     Profile, ProfileError, SETTINGS_VERSION, SettingField, Settings, SettingsError,
     environment_override,
 };
-pub use tool::{ToolCall, ToolResult, ToolSpec};
+pub use tool::{ToolCall, ToolKind, ToolResult, ToolSpec};
 pub use usage::Usage;
