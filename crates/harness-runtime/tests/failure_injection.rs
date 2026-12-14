@@ -16,7 +16,9 @@ use harness_provider::{
     CompletionRequest, ModelProvider, ProviderError, ProviderStream, ScriptedProvider, StopReason,
     StreamEvent, text_response,
 };
-use harness_runtime::{Agent, MemoryStore, RuntimeError, SessionStore, SessionSummary, StoreError};
+use harness_runtime::{
+    Agent, FileSessionStore, MemoryStore, RuntimeError, SessionStore, SessionSummary, StoreError,
+};
 use harness_tools::ToolRegistry;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
@@ -322,4 +324,116 @@ async fn provider_disconnect_persists_failed_state_and_allows_recovery_run() {
         })
         .collect::<Vec<_>>();
     assert_eq!(terminal_reasons, vec![FinishReason::ProviderError, FinishReason::Completed]);
+}
+
+fn file_agent(provider: Arc<dyn ModelProvider>, store: Arc<FileSessionStore>) -> Agent {
+    Agent::new(provider, store, ToolRegistry::new(), RuntimeConfig::default())
+}
+
+#[tokio::test]
+async fn a_run_on_the_file_store_ends_with_a_current_snapshot_and_a_contiguous_log() {
+    let temp = tempdir().unwrap();
+    let store = Arc::new(FileSessionStore::new(temp.path().join("sessions")).await.unwrap());
+    let agent = file_agent(Arc::new(ScriptedProvider::text("done")), store.clone());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    agent.run(&mut session, "Finish", CancellationToken::new()).await.unwrap();
+
+    // What another process would read from disk right now.
+    let reopened = FileSessionStore::new(temp.path().join("sessions")).await.unwrap();
+    assert_eq!(reopened.load(session.id).await.unwrap(), session);
+    let journal = reopened.journal(session.id).await.unwrap();
+    assert!(journal.is_complete(), "{:?}", journal.recovery);
+    assert_eq!(journal.events.len() as u64 + 1, session.next_sequence);
+    assert!(matches!(
+        journal.events.last().unwrap().kind,
+        EventKind::RunFinished { reason: FinishReason::Completed, .. }
+    ));
+    let listed = reopened.list().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].message_count, session.messages.len());
+    assert_eq!(listed[0].status, SessionStatus::Idle);
+}
+
+#[tokio::test]
+async fn a_failed_stream_on_the_file_store_keeps_its_deltas_and_the_next_run_continues() {
+    let temp = tempdir().unwrap();
+    let store = Arc::new(FileSessionStore::new(temp.path().join("sessions")).await.unwrap());
+    let agent = file_agent(Arc::new(DisconnectOnceProvider::default()), store.clone());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    agent.run(&mut session, "Disconnect", CancellationToken::new()).await.unwrap_err();
+
+    assert_eq!(session.status, SessionStatus::Failed);
+    assert_eq!(store.load(session.id).await.unwrap(), session);
+    let events = store.events(session.id).await.unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event.kind,
+        EventKind::TextDelta { ref delta, .. } if delta == "partial"
+    )));
+
+    agent.run(&mut session, "Retry", CancellationToken::new()).await.unwrap();
+
+    assert_eq!(store.load(session.id).await.unwrap(), session);
+    assert!(store.journal(session.id).await.unwrap().is_complete());
+}
+
+#[tokio::test]
+async fn a_session_whose_process_died_mid_stream_resumes_from_disk() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("sessions");
+    let store = Arc::new(FileSessionStore::new(&root).await.unwrap());
+    let agent = file_agent(Arc::new(ScriptedProvider::text("first")), store.clone());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    agent.run(&mut session, "First", CancellationToken::new()).await.unwrap();
+    // The next response was streaming when the process died: its deltas are
+    // in the log, and the snapshot was last written before them.
+    let message_id = harness_core::MessageId::new();
+    for offset in 0..3 {
+        let delta = EventKind::TextDelta { message_id, delta: format!("token {offset}") };
+        store.append(&Event::new(session.id, session.next_sequence + offset, delta)).await.unwrap();
+    }
+    drop(agent);
+    drop(store);
+
+    let store = Arc::new(FileSessionStore::new(&root).await.unwrap());
+    let mut resumed = store.load(session.id).await.unwrap();
+    assert_eq!(resumed.next_sequence, session.next_sequence + 3);
+    let agent = file_agent(Arc::new(ScriptedProvider::text("second")), store.clone());
+
+    let report = agent.run(&mut resumed, "Second", CancellationToken::new()).await.unwrap();
+
+    assert_eq!(report.response, "second");
+    assert_eq!(store.load(session.id).await.unwrap(), resumed);
+    let journal = store.journal(session.id).await.unwrap();
+    assert!(journal.is_complete(), "{:?}", journal.recovery);
+    assert_eq!(journal.events.len() as u64 + 1, resumed.next_sequence);
+}
+
+#[tokio::test]
+async fn a_run_is_refused_when_its_event_cannot_be_appended_in_sequence() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("sessions");
+    let store = Arc::new(FileSessionStore::new(&root).await.unwrap());
+    let provider = Arc::new(ScriptedProvider::text("not reached"));
+    let agent = file_agent(provider.clone(), store.clone());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    // Another writer got ahead of this copy of the session.
+    let other = FileSessionStore::new(&root).await.unwrap();
+    other
+        .append(&Event::new(
+            session.id,
+            session.next_sequence,
+            EventKind::Checkpoint { label: "written elsewhere".into() },
+        ))
+        .await
+        .unwrap();
+    let before = session.clone();
+
+    let result = agent.run(&mut session, "Do not start", CancellationToken::new()).await;
+
+    assert!(matches!(result, Err(RuntimeError::Store(StoreError::SequenceConflict { .. }))));
+    assert_eq!(provider.requests(), 0);
+    assert_eq!(session, before);
+    assert_eq!(store.events(session.id).await.unwrap().len(), 2);
 }
