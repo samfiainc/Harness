@@ -17,6 +17,7 @@ mod process;
 mod report;
 mod results;
 mod run;
+mod runner;
 mod script;
 pub mod stats;
 mod suite;
@@ -50,6 +51,10 @@ pub use run::{
     ArtifactPaths, CaseReport, EvaluationRunner, RUN_REPORT_SCHEMA_VERSION, RunArtifacts,
     RunReport, RunSummary, ScriptReport, ScriptStatus, StepReport, StepStatus, VerifierOutcome,
     VerifierReport,
+};
+pub use runner::{
+    AttemptProgress, KeepWorkspaces, MAX_STORED_RESPONSE_BYTES, ProgressCallback, RunConfig,
+    RunOutput, run_suite,
 };
 pub use script::{ReferenceScript, ScriptedToolCall, ScriptedTurn};
 pub use suite::{
