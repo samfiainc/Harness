@@ -1,10 +1,14 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use chrono::Utc;
 use futures::StreamExt;
 use harness_core::{
     Event, EventKind, FinishReason, Message, MessageId, Role, RunId, RuntimeConfig, Session,
-    SessionStatus, ToolCall, ToolResult, Usage,
+    SessionId, SessionStatus, ToolCall, ToolResult, Usage,
 };
 use harness_provider::{CompletionRequest, ModelProvider, StopReason, StreamEvent};
 use harness_tools::{Checkpoint, ToolContext, ToolRegistry, Workspace};
@@ -37,6 +41,9 @@ pub struct RunOptions {
     pub cancellation: CancellationToken,
     /// Messages the user sends while the run is in progress.
     pub steering: Steering,
+    /// Record file changes into this checkpoint instead of creating one for
+    /// the run. Sub-agents use it so their edits undo with the parent's run.
+    pub checkpoint: Option<Checkpoint>,
 }
 
 #[derive(Clone)]
@@ -50,6 +57,9 @@ pub struct Agent {
     permissions: Permissions,
     approvals: Option<Arc<dyn ApprovalHandler>>,
     prompt_sections: Arc<Vec<(String, String)>>,
+    /// Token usage spent by sub-agents, keyed by the parent session that
+    /// should account for it.
+    delegated_usage: Arc<Mutex<HashMap<SessionId, Usage>>>,
 }
 
 impl Agent {
@@ -71,6 +81,7 @@ impl Agent {
             permissions: Permissions::allow_all(),
             approvals: None,
             prompt_sections: Arc::new(Vec::new()),
+            delegated_usage: Arc::default(),
         }
     }
 
@@ -143,12 +154,70 @@ impl Agent {
         &self.store
     }
 
+    /// An agent sharing this one's provider, store, permissions, and approval
+    /// handler, but with its own tools, configuration, and event stream.
+    #[must_use]
+    pub(crate) fn derive(&self, tools: ToolRegistry, config: RuntimeConfig) -> Self {
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        Self {
+            tools: Arc::new(tools),
+            config,
+            events,
+            // Derived agents record into the checkpoint handed to their run.
+            checkpoint_root: None,
+            prompt_sections: Arc::new(Vec::new()),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn tools(&self) -> &Arc<ToolRegistry> {
+        &self.tools
+    }
+
+    pub(crate) fn replace_tools(&mut self, tools: ToolRegistry) {
+        self.tools = Arc::new(tools);
+    }
+
+    /// Charge `usage` spent on behalf of `parent` to that session's run.
+    pub(crate) fn charge_delegated(&self, parent: SessionId, usage: Usage) {
+        self.delegated_usage
+            .lock()
+            .expect("delegated usage lock poisoned")
+            .entry(parent)
+            .or_default()
+            .accumulate(usage);
+    }
+
+    fn take_delegated(&self, session: SessionId) -> Usage {
+        self.delegated_usage
+            .lock()
+            .expect("delegated usage lock poisoned")
+            .remove(&session)
+            .unwrap_or_default()
+    }
+
     pub async fn create_session(&self, workspace: PathBuf) -> Result<Session, RuntimeError> {
+        self.create_session_with(workspace, None, None).await
+    }
+
+    /// Create a session, optionally titled and linked to a parent session.
+    pub(crate) async fn create_session_with(
+        &self,
+        workspace: PathBuf,
+        parent: Option<SessionId>,
+        title: Option<String>,
+    ) -> Result<Session, RuntimeError> {
         let workspace = Workspace::new(workspace)
             .map_err(|error| RuntimeError::Workspace(error.to_string()))?;
-        let session = Session::new(workspace.root().to_path_buf(), self.config.model.clone());
+        let root = workspace.root().to_path_buf();
+        let mut session = match parent {
+            Some(parent) => Session::child_of(parent, root, self.config.model.clone()),
+            None => Session::new(root, self.config.model.clone()),
+        };
+        if let Some(title) = title {
+            session.title = title;
+        }
         self.store.save(&session).await?;
-        let mut session = session;
         let created = EventKind::SessionCreated {
             title: session.title.clone(),
             workspace: session.workspace.clone(),
@@ -202,7 +271,7 @@ impl Agent {
         prompt: impl Into<String>,
         options: RunOptions,
     ) -> Result<RunReport, RuntimeError> {
-        let RunOptions { cancellation, steering } = options;
+        let RunOptions { cancellation, steering, checkpoint: shared_checkpoint } = options;
         let run_id = RunId::new();
         if session.status == SessionStatus::Running
             || session.status == SessionStatus::WaitingForApproval
@@ -212,13 +281,14 @@ impl Agent {
         let prompt = prompt.into();
         let workspace = Workspace::new(&session.workspace)
             .map_err(|error| RuntimeError::Workspace(error.to_string()))?;
-        let checkpoint = match &self.checkpoint_root {
-            Some(root) => Some(
+        let checkpoint = match (shared_checkpoint, &self.checkpoint_root) {
+            (Some(shared), _) => Some(shared),
+            (None, Some(root)) => Some(
                 Checkpoint::create(root, workspace.clone(), run_id)
                     .await
                     .map_err(|error| RuntimeError::Checkpoint(error.to_string()))?,
             ),
-            None => None,
+            (None, None) => None,
         };
         self.emit(
             session,
@@ -299,12 +369,15 @@ impl Agent {
                 checkpoint: checkpoint.as_ref(),
                 cancellation: &cancellation,
                 note: (repeats >= WARN_IDENTICAL_TURNS).then_some(REPETITION_NOTE),
+                session_id: session.id,
             };
             if self.execute_tools(session, run_id, tool_calls, &environment).await?
                 == BatchOutcome::Cancelled
             {
+                usage.accumulate(self.take_delegated(session.id));
                 return self.cancelled(session, run_id, usage).await;
             }
+            usage.accumulate(self.take_delegated(session.id));
         }
 
         self.finished(session, run_id, FinishReason::MaxSteps, usage, steps, response).await
@@ -727,6 +800,7 @@ struct ToolEnvironment<'a> {
     cancellation: &'a CancellationToken,
     /// Appended to the last result of the turn to steer the model.
     note: Option<&'static str>,
+    session_id: SessionId,
 }
 
 impl ToolEnvironment<'_> {
@@ -736,6 +810,7 @@ impl ToolEnvironment<'_> {
         context.timeout = config.tool_timeout();
         context.max_output_bytes = config.max_tool_output_bytes;
         context.checkpoint = self.checkpoint.cloned();
+        context.session_id = Some(self.session_id);
         context
     }
 }
