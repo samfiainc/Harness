@@ -8,3 +8,6 @@
 coverage/
 dist/
 *.profraw
+
+# The examples ship their project configuration on purpose.
+!examples/**/.harness/
