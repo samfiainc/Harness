@@ -353,6 +353,8 @@ bash_call "touch c.txt && ls" --allow 'bash(*)'
 check "bash(*) covers a chain" "└ done in"
 bash_call "touch c.txt && ls" --allow bash
 check "a bare tool rule covers a chain" "└ done in"
+bash_call "touch c.txt && ls" --allow 'bash(touch c.txt && ls)'
+check "an exact allow rule covers that chain" "└ done in"
 bash_call "touch c.txt" --allow 'bash(Touch *)'
 check "rules are case-sensitive" "Permission denied: execute tool $REFUSED_ASK"
 bash_call "touch c.txt" --mode plan --allow 'bash(*)'
@@ -368,8 +370,22 @@ rm -f "$W/denied.txt"
 bash_call "touch denied.txt" --mode auto --deny 'bash(touch*)'
 check "deny: simple command refused" 'denied by rule `bash(touch*)`'
 check_no_file "deny: nothing created" "$W/denied.txt"
+for command in "touch denied.txt | cat" "touch denied.txt 2>&1" "touch denied.txt && ls"; do
+    bash_call "$command" --mode auto --deny 'bash(touch*)'
+    check "deny covers a chained command: $command" 'denied by rule `bash(touch*)`'
+done
+for command in "ls && touch denied.txt" "echo hi; touch denied.txt" " touch denied.txt"; do
+    bash_call "$command" --mode auto --deny 'bash(*touch*)'
+    check "deny with a wildcard on both sides: $command" 'denied by rule `bash(*touch*)`'
+done
+bash_call "ls && touch denied.txt" --mode auto --deny 'bash(*)'
+check "deny bash(*) covers a chain" 'denied by rule `bash(*)`'
+check_no_file "deny: still nothing created" "$W/denied.txt"
+bash_call "git status | cat" --ask 'bash(git status*)'
+check "an ask rule covers a chained command" 'rule `bash(git status*)` requires approval'
+# A deny pattern must match the whole line: this is the documented limit.
 bash_call "ls && touch denied.txt" --mode auto --deny 'bash(touch*)'
-check_file "deny does not cover a chain (known issue)" "$W/denied.txt"
+check_file "a prefix deny rule does not match a line that starts otherwise" "$W/denied.txt"
 
 write_call "prod.env" --mode auto --deny 'write_file(*.env)'
 check "path deny: prod.env" 'denied by rule `write_file(*.env)`'
@@ -379,8 +395,23 @@ write_call "prod.env.bak" --mode auto --deny 'write_file(*.env)'
 check "path deny: a pattern must match to the end" "└ done in"
 write_call "secrets/a.txt" --mode auto --deny 'write_file(secrets/*)'
 check "path deny: as written" 'denied by rule `write_file(secrets/*)`'
-write_call "./secrets/b.txt" --mode auto --deny 'write_file(secrets/*)'
-check_file "path deny misses another spelling (known issue)" "$W/secrets/b.txt"
+for path in "./secrets/b.txt" "x/../secrets/b.txt" "secrets//b.txt"; do
+    write_call "$path" --mode auto --deny 'write_file(secrets/*)'
+    check "path deny resolves dot segments: $path" 'denied by rule `write_file(secrets/*)`'
+done
+check_no_file "path deny: nothing written under another spelling" "$W/secrets/b.txt"
+write_call "src/../other.env" --mode auto --deny 'write_file(./*.env)'
+check "path deny: a leading ./ in the pattern is ignored" 'denied by rule `write_file(./*.env)`'
+write_call "UPPER.ENV" --mode auto --deny 'write_file(*.env)'
+check "path rules are case-sensitive (known issue)" "└ done in"
+mkdir -p "$W/secrets"
+echo s > "$W/secrets/n.txt"
+call '{"name":"move_file","arguments":{"source":"secrets/n.txt","destination":"moved.txt"}}' --mode auto --deny 'move_file(secrets/*)'
+check "move_file: the source as written is denied" 'denied by rule `move_file(secrets/*)`'
+call '{"name":"move_file","arguments":{"source":"./secrets/n.txt","destination":"moved.txt"}}' --mode auto --deny 'move_file(secrets/*)'
+check_file "move_file: the source is not normalised (known issue)" "$W/moved.txt"
+call '{"name":"move_file","arguments":{"source":"moved.txt","destination":"secrets/back.txt"}}' --mode auto --deny 'move_file(secrets/*)' --deny 'write_file(secrets/*)'
+check_file "move_file: the destination is not matched (known issue)" "$W/secrets/back.txt"
 call '{"name":"apply_patch","arguments":{"patch":"*** Begin Patch\n*** Add File: patched.env\n+S=1\n*** End Patch"}}' \
     --mode auto --deny 'write_file(*.env)' --deny 'apply_patch(*.env)'
 check_file "apply_patch has no subject to match (known issue)" "$W/patched.env"

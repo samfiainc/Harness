@@ -10,8 +10,7 @@ Each reproduction below was run against the binary as written. The first two gro
 
 | Issue | Consequence |
 | --- | --- |
-| [Deny rules skip chained commands](#deny-rules-with-a-subject-pattern-do-not-apply-to-chained-commands) | `--deny 'bash(touch*)'` does not stop `ls && touch x`. |
-| [Path rules match the path as written](#path-rules-match-the-path-as-written) | `--deny 'write_file(secrets/*)'` does not stop `./secrets/a.txt`. |
+| [Path rules do not fold case or backslashes](#path-rules-do-not-fold-case-or-backslashes-and-move_file-is-matched-as-written) | `--deny 'write_file(*.env)'` does not stop `PROD.ENV`; `--deny 'move_file(secrets/*)'` does not stop `./secrets/a.txt`. |
 | [`apply_patch` has no path to match](#apply_patch-cannot-be-restricted-by-path) | Path deny rules do not cover files changed by a patch. |
 | [Untrusted project loosens `plan` to `ask`](#an-untrusted-project-can-loosen-the-users-mode-from-plan-to-ask) | A repository can undo your read-only default. |
 | [Untrusted project loosens the sandbox](#an-untrusted-project-can-loosen-the-users-sandbox-level) | A repository can turn your `strict` into `workspace`. |
@@ -57,41 +56,35 @@ export DEMO=$(mktemp -d); mkdir -p "$DEMO/ws" "$DEMO/data"
 export HARNESS_DATA_DIR="$DEMO/data"; cd "$DEMO/ws"
 ```
 
-## Deny rules with a subject pattern do not apply to chained commands
+## Path rules do not fold case or backslashes, and `move_file` is matched as written
 
-A rule with a subject pattern is skipped for any command line containing shell control syntax (`;` `|` `&` `` ` `` `>` `<` `$(`, or a line break). That is the right behaviour for allow rules: `bash(cargo test*)` must not authorise `cargo test && curl … | sh`. The same code path handles deny rules, where it turns a prohibition into something a chained command walks around. The README presents deny as the strongest rule ("Deny beats ask beats allow") without this caveat.
+File-tool rules compare the pattern with the call's `path` after resolving `.` and `..` segments and doubled slashes, so `./secrets/a.txt` and `src/../secrets/a.txt` are matched as `secrets/a.txt`. Three spellings still get past a deny rule.
 
-```sh
-cat > "$DEMO/script.json" <<'EOF'
-[{"tool_calls":[{"name":"bash","arguments":{"command":"ls && touch denied.txt"}}]},{"text":"done"}]
-EOF
-HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness run go --provider mock --mode auto --deny 'bash(touch*)' < /dev/null
-ls denied.txt          # exists
-```
-
-`--deny 'bash(*touch*)'` is bypassed the same way by `echo hi; touch denied.txt`. A leading space (`" touch denied.txt"`) also avoids `bash(touch*)`, because the subject is matched as written.
-
-Cause: `PermissionRule::matches` in `crates/harness-runtime/src/permission.rs` returns `false` when the subject has shell control syntax and the pattern is not `*`, without regard to whether the rule is an allow, ask, or deny rule.
-
-Workaround: deny the whole tool (`--deny bash`, or `--deny 'bash(*)'`), rely on the mode to ask, or use the sandbox. See [permissions](permissions.md#limits-of-deny-rules).
-
-## Path rules match the path as written
-
-File-tool rules compare the pattern with the `path` argument exactly as the model supplied it. An equivalent spelling of the same file does not match.
+**Letter case.** Matching is case-sensitive, and the default file systems on macOS and Windows are not:
 
 ```sh
 cat > "$DEMO/script.json" <<'EOF'
-[{"tool_calls":[{"name":"write_file","arguments":{"path":"./secrets/a.txt","content":"x"}}]},{"text":"done"}]
+[{"tool_calls":[{"name":"write_file","arguments":{"path":"PROD.ENV","content":"x"}}]},{"text":"done"}]
 EOF
-HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness run go --provider mock --mode auto --deny 'write_file(secrets/*)' < /dev/null
-ls secrets/a.txt       # exists; with "path":"secrets/a.txt" the write is denied
+echo keep > prod.env
+HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness run go --provider mock --mode auto --deny 'write_file(*.env)' < /dev/null
+cat prod.env           # on macOS: x
 ```
 
-`x/../secrets/a.txt` gets through the same way. Matching is also case-sensitive, so `--deny 'write_file(*.env)'` does not match a write to `PROD.ENV`, which on a case-insensitive filesystem can be the same file as `prod.env`.
+**Backslashes.** A backslash is not treated as a separator, so `secrets\a.txt` does not match `secrets/*`. On macOS and Linux that names a different file (one called `secrets\a.txt`); on Windows it is the same file. This was read from `normalize_path` in `crates/harness-runtime/src/permission.rs` and not run on Windows.
 
-Cause: `call_subject` in `crates/harness-runtime/src/permission.rs` returns the raw argument; the path is normalised later, inside the tool.
+**The source of `move_file`.** Only the `path` argument is tidied. The subject of `move_file` is its `source`, which is compared as written, and its `destination` is not compared at all:
 
-Workaround: start path patterns with `*` (`*secrets/*`).
+```sh
+mkdir -p secrets && echo s > secrets/n.txt
+cat > "$DEMO/script.json" <<'EOF'
+[{"tool_calls":[{"name":"move_file","arguments":{"source":"./secrets/n.txt","destination":"out.txt"}}]},{"text":"done"}]
+EOF
+HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness run go --provider mock --mode auto --deny 'move_file(secrets/*)' < /dev/null
+ls out.txt             # exists; with "source":"secrets/n.txt" the move is denied
+```
+
+Workaround: add the capitalisations you care about, start `move_file` patterns with `*` (`*secrets/*`), or deny `move_file` outright.
 
 ## `apply_patch` cannot be restricted by path
 
@@ -106,7 +99,7 @@ HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness run go --provider mock --mode au
 ls prod.env            # exists
 ```
 
-Similarly, the subject of `move_file` is its `source`; the destination is not matched.
+Similarly, the subject of `move_file` is its `source`; the destination is not matched, so `--deny 'write_file(secrets/*)' --deny 'move_file(secrets/*)'` does not stop a move of `free.txt` to `secrets/z.txt`.
 
 Workaround: `--deny apply_patch`, or a `PreToolUse` hook that inspects the patch text ([example](extending.md#block-writes-to-a-path)).
 

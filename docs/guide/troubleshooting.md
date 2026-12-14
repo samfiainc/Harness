@@ -80,13 +80,13 @@ Commands classified as destructive ask in every mode. Add an explicit allow rule
 ### An allow rule is not being applied
 
 - **The project is not trusted.** Look for ``note: ignoring N `allow` rule(s) from the project settings file`` at startup. Add the workspace to `trusted_projects` in your own settings. See [project trust](configuration.md#project-trust).
-- **The command is chained.** A rule with a pattern never matches a command containing `;`, `|`, `&`, `>`, `<`, backticks, or `$(`. That is deliberate. See [why](permissions.md#why-a-prefix-rule-never-covers-a-chained-command).
+- **The command is chained.** An allow rule with a wildcard never matches a command containing `;`, `|`, `&`, `>`, `<`, backticks, or `$(`. That is deliberate. See [why](permissions.md#why-a-prefix-rule-never-covers-a-chained-command).
 - **The text does not match exactly.** Patterns are case-sensitive, match the whole command, and see the command as the model wrote it, including a leading space or a full path to the program.
 - **The mode is `plan`.**
 
 ### A deny rule is not stopping something
 
-Deny rules with a pattern have real gaps: chained commands, alternative spellings of a path, and `apply_patch`. See [limits of deny rules](permissions.md#limits-of-deny-rules) for what to use instead.
+A deny rule is a pattern that must match the whole command line or path: `bash(touch*)` does not stop `ls && touch x`, and `write_file(*.env)` does not stop `PROD.ENV`. `apply_patch` and the destination of `move_file` cannot be matched by path at all. See [limits of deny rules](permissions.md#limits-of-deny-rules) for what to use instead.
 
 ### `unknown tool: …`
 

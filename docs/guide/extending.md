@@ -416,7 +416,7 @@ The four scripts below are in [`examples/hooks`](../../examples/hooks/README.md)
 
 [`protect-paths.py`](../../examples/hooks/.harness/hooks/protect-paths.py) is a `PreToolUse` hook for the edit tools. It collects every path the call would touch, including the files named inside an `apply_patch` payload, normalises each one, and exits 2 if any matches a protected pattern.
 
-This closes the gaps that [deny rules leave](permissions.md#limits-of-deny-rules): `./secrets/a.txt` and a patch that adds `config/prod.env` are both caught.
+This closes the gaps that [deny rules leave](permissions.md#limits-of-deny-rules): a patch that adds `config/prod.env` is caught, and so is any spelling of a protected path, because the hook compares the path the tool will resolve.
 
 ```text
 ● write_file .env
