@@ -117,14 +117,14 @@ impl InputState {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ScrollState {
-    offset: u16,
-    max_offset: u16,
+    offset: usize,
+    max_offset: usize,
     follow: bool,
 }
 
 impl ScrollState {
     #[must_use]
-    pub const fn offset(self) -> u16 {
+    pub const fn offset(self) -> usize {
         self.offset
     }
 
@@ -133,12 +133,12 @@ impl ScrollState {
         self.follow
     }
 
-    pub fn up(&mut self, amount: u16) {
+    pub fn up(&mut self, amount: usize) {
         self.follow = false;
         self.offset = self.offset.saturating_sub(amount);
     }
 
-    pub fn down(&mut self, amount: u16) {
+    pub fn down(&mut self, amount: usize) {
         self.offset = self.offset.saturating_add(amount).min(self.max_offset);
         if self.offset == self.max_offset {
             self.follow = true;
@@ -150,7 +150,7 @@ impl ScrollState {
         self.offset = self.max_offset;
     }
 
-    pub fn set_max_offset(&mut self, max_offset: u16) {
+    pub fn set_max_offset(&mut self, max_offset: usize) {
         self.max_offset = max_offset;
         if self.follow {
             self.offset = max_offset;
@@ -205,6 +205,8 @@ impl AppState {
     /// Rebuilds history after resuming or after the broadcast channel reports lag.
     /// Input and the user's scroll preference are deliberately preserved.
     pub fn replay(&mut self, events: impl IntoIterator<Item = Event>) {
+        // The snapshot contains title updates that are not emitted as separate events.
+        let title = self.title.clone();
         self.transcript.clear();
         self.tools.clear();
         self.usage = Usage::default();
@@ -214,6 +216,14 @@ impl AppState {
         for event in events {
             self.apply(event);
         }
+        self.title = title;
+    }
+
+    /// Synchronizes snapshot-only metadata after a run returns ownership of the session.
+    pub fn sync_session(&mut self, session: &Session) {
+        self.title = session.title.clone();
+        self.workspace = session.workspace.clone();
+        self.model = session.model.clone();
     }
 
     /// Applies one durable event. Foreign, duplicate, and stale events are ignored.
@@ -537,7 +547,8 @@ mod tests {
 
     #[test]
     fn resume_replay_matches_live_reduction_and_preserves_input_on_reload() {
-        let session = session();
+        let mut session = session();
+        session.push(Message::user("task"));
         let message = Message::assistant("done");
         let events = vec![
             event(&session, 1, EventKind::RunStarted { model: "mock".into() }),
@@ -556,6 +567,7 @@ mod tests {
             live.apply(event);
         }
         let resumed = AppState::resume(&session, events.clone());
+        assert_eq!(resumed.title(), "task");
         assert_eq!(resumed.transcript(), live.transcript());
         assert_eq!(resumed.tools(), live.tools());
         assert_eq!(resumed.usage(), live.usage());
