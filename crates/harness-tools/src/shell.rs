@@ -794,15 +794,19 @@ impl Tool for Bash {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use tempfile::tempdir;
 
     use super::*;
+    #[cfg(unix)]
     use crate::Workspace;
 
+    #[cfg(unix)]
     fn hermetic() -> Bash {
         Bash::new(ShellConfig::new().login(false))
     }
 
+    #[cfg(unix)]
     fn context(root: &Path) -> ToolContext {
         ToolContext::new(Workspace::new(root).unwrap())
     }
