@@ -5,6 +5,7 @@
 mod edit_file;
 mod error;
 mod fs;
+mod instructions;
 mod list_files;
 mod read_file;
 mod registry;
@@ -17,6 +18,10 @@ mod write_file;
 
 pub use edit_file::EditFile;
 pub use error::ToolError;
+pub use instructions::{
+    InstructionFile, MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_FILES,
+    MAX_INSTRUCTION_TOTAL_BYTES, RepositoryInstructions, discover_instructions,
+};
 pub use list_files::ListFiles;
 pub use read_file::ReadFile;
 pub use registry::ToolRegistry;
