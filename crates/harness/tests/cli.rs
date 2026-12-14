@@ -116,6 +116,49 @@ fn deny_rules_hold_in_auto_mode_and_plan_mode_is_read_only() {
 }
 
 #[test]
+fn file_deny_rules_cover_the_files_a_patch_or_move_touches() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("free.txt"), "free\n").unwrap();
+    let patch = |body: &str| {
+        json!({"tool_calls": [{"name": "apply_patch", "arguments": {
+            "patch": format!("*** Begin Patch\n{body}\n*** End Patch")
+        }}]})
+    };
+    let script = json!([
+        patch("*** Add File: prod.env\n+PLACEHOLDER=1"),
+        patch("*** Add File: notes.txt\n+fine\n*** Add File: secrets/a.txt\n+no"),
+        patch("*** Update File: free.txt\n*** Move to: secrets/z.txt"),
+        {"tool_calls": [{"name": "move_file", "arguments": {
+            "source": "free.txt", "destination": "secrets/y.txt"
+        }}]},
+        patch("*** Add File: ok.txt\n+yes"),
+        {"text": "done"}
+    ]);
+    let output = sandbox.harness(
+        Some(&script),
+        &[
+            "run",
+            "go",
+            "--provider",
+            "mock",
+            "--mode",
+            "auto",
+            "--deny",
+            "write_file(*.env)",
+            "--deny",
+            "write_file(secrets/*)",
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!sandbox.path("prod.env").exists());
+    // One denied path refuses the whole patch.
+    assert!(!sandbox.path("notes.txt").exists());
+    assert!(!sandbox.path("secrets").exists());
+    assert!(sandbox.path("free.txt").exists());
+    assert!(sandbox.path("ok.txt").exists());
+}
+
+#[test]
 fn rollback_restores_files_changed_by_a_run() {
     let sandbox = Sandbox::new();
     std::fs::write(sandbox.path("file.txt"), "original").unwrap();
