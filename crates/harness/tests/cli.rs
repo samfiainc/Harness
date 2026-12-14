@@ -775,3 +775,26 @@ fn delete_removes_a_session_for_good() {
     assert!(!sandbox.harness(None, &["show", &id]).status.success());
     assert!(!sandbox.harness(None, &["delete", &id]).status.success(), "already gone");
 }
+
+#[test]
+fn commands_accept_the_short_ids_that_the_listing_prints() {
+    let sandbox = Sandbox::new();
+    let run = sandbox.harness(None, &["--json", "run", "first task", "--provider", "mock"]);
+    assert!(run.status.success(), "{}", stderr(&run));
+    let listing = stdout(&sandbox.harness(None, &["sessions"]));
+    let short = listing.lines().nth(1).unwrap().split_whitespace().next().unwrap().to_owned();
+    assert_eq!(short.len(), 8, "{listing}");
+
+    let shown = sandbox.harness(None, &["show", &short]);
+    assert!(shown.status.success(), "{}", stderr(&shown));
+    assert!(stdout(&shown).contains("first task"));
+    assert!(sandbox.harness(None, &["verify", &short]).status.success());
+    let resumed = sandbox
+        .harness(None, &["--json", "run", "second task", "--provider", "mock", "--resume", &short]);
+    assert!(resumed.status.success(), "{}", stderr(&resumed));
+
+    let missing = sandbox.harness(None, &["show", "ffffffff"]);
+    assert!(stderr(&missing).contains("no session matches"), "{}", stderr(&missing));
+    let malformed = sandbox.harness(None, &["show", "not-an-id"]);
+    assert!(stderr(&malformed).contains("is not a session id"), "{}", stderr(&malformed));
+}
