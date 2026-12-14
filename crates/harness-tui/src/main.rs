@@ -6,6 +6,7 @@ use harness_core::{RuntimeConfig, SessionId};
 use harness_provider::{AnthropicProvider, ModelProvider, OpenAiProvider, ScriptedProvider};
 use harness_runtime::{Agent, FileSessionStore, SessionStore};
 use harness_tools::standard_registry;
+use harness_tui::{ThemeName, TuiOptions};
 
 #[derive(Debug, Parser)]
 #[command(name = "harness-tui", version, about = "Interactive terminal interface for Harness")]
@@ -31,6 +32,16 @@ struct Cli {
     /// Maximum tokens requested per model completion.
     #[arg(long)]
     max_output_tokens: Option<u32>,
+    /// Colour theme: dark, light, or no-color. Defaults to HARNESS_THEME, and to
+    /// no-color when NO_COLOR is set.
+    #[arg(long)]
+    theme: Option<ThemeName>,
+    /// The model's context window in tokens, to show context usage.
+    #[arg(long)]
+    context_window: Option<u64>,
+    /// Do not capture the mouse (keeps the terminal's own text selection).
+    #[arg(long)]
+    no_mouse: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -75,7 +86,12 @@ async fn execute(cli: Cli) -> Result<()> {
         Some(id) => store.load(id).await.with_context(|| format!("load session {id}"))?,
         None => agent.create_session(cli.workspace).await?,
     };
-    harness_tui::run(agent, session).await
+    let options = TuiOptions::default()
+        .with_theme(cli.theme)
+        .with_data_dir(data_dir)
+        .with_context_window(cli.context_window)
+        .with_mouse(!cli.no_mouse);
+    harness_tui::run(agent, session, options).await
 }
 
 fn make_provider(kind: ProviderKind) -> Result<Arc<dyn ModelProvider>> {
