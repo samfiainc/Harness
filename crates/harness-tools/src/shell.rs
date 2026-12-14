@@ -781,3 +781,439 @@ impl Tool for Bash {
             .truncated(truncated))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::Workspace;
+
+    fn hermetic() -> Bash {
+        Bash::new(ShellConfig::new().login(false))
+    }
+
+    fn context(root: &Path) -> ToolContext {
+        ToolContext::new(Workspace::new(root).unwrap())
+    }
+
+    #[test]
+    fn head_tail_keeps_small_streams_intact() {
+        let mut buffer = HeadTail::new(8, 8);
+        buffer.push(b"hello ");
+        buffer.push(b"world");
+        let rendered = buffer.render();
+        assert_eq!(rendered.text, "hello world");
+        assert_eq!(rendered.elided_bytes, 0);
+        assert_eq!(rendered.total_bytes, 11);
+        assert!(!rendered.truncated());
+    }
+
+    #[test]
+    fn head_tail_elides_the_middle_and_counts_it() {
+        let mut buffer = HeadTail::new(4, 4);
+        for chunk in [&b"abcdef"[..], b"ghij", b"klmnopqrstuvwxyz"] {
+            buffer.push(chunk);
+        }
+        let rendered = buffer.render();
+        assert_eq!(rendered.text, "abcd\n… [18 bytes elided] …\nwxyz");
+        assert_eq!(rendered.elided_bytes, 18);
+        assert_eq!(rendered.total_bytes, 26);
+    }
+
+    #[test]
+    fn head_tail_memory_stays_bounded_for_huge_streams() {
+        let mut buffer = HeadTail::new(16, 16);
+        let chunk = [b'x'; 4096];
+        for _ in 0..1024 {
+            buffer.push(&chunk);
+        }
+        assert_eq!(buffer.head.len(), 16);
+        assert_eq!(buffer.tail.len(), 16);
+        assert_eq!(buffer.elided_bytes(), 4096 * 1024 - 32);
+    }
+
+    #[test]
+    fn head_tail_without_a_tail_keeps_only_the_head() {
+        let mut buffer = HeadTail::new(3, 0);
+        buffer.push(b"abcdef");
+        let rendered = buffer.render();
+        assert!(rendered.text.starts_with("abc\n"));
+        assert_eq!(rendered.elided_bytes, 3);
+    }
+
+    #[test]
+    fn head_tail_never_renders_half_a_character_at_the_cut() {
+        // "é" is two bytes; a head of 2 cuts the second one, a tail of 2 starts mid-way.
+        let mut buffer = HeadTail::new(2, 2);
+        buffer.push("aéxxxxéb".as_bytes());
+        let rendered = buffer.render();
+        assert!(!rendered.text.contains('\u{FFFD}'), "{:?}", rendered.text);
+        assert!(rendered.text.starts_with("a\n"));
+        assert!(rendered.text.ends_with("\nb"));
+    }
+
+    #[test]
+    fn sensitive_names_cover_provider_credentials() {
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GH_TOKEN",
+            "github_token",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "CLIENT_SECRET",
+            "DB_PASSWORD",
+            "SSH_PRIVATE_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "API_KEY",
+            "TOKEN",
+        ] {
+            assert!(is_sensitive_env_name(name), "{name} should be scrubbed");
+        }
+        for name in ["PATH", "HOME", "TOKENIZERS_PARALLELISM", "KEYBOARD", "SECRETARY", "LANG"] {
+            assert!(!is_sensitive_env_name(name), "{name} should be inherited");
+        }
+    }
+
+    #[test]
+    fn scrub_removes_credentials_unless_allow_listed() {
+        let inherited =
+            [("PATH", "/bin"), ("OPENAI_API_KEY", "value"), ("GH_TOKEN", "value"), ("HOME", "/h")];
+        let names = |policy: &EnvPolicy| {
+            policy
+                .scrub(inherited)
+                .into_iter()
+                .map(|(name, _)| name.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&EnvPolicy::new()), ["PATH", "HOME"]);
+        let policy = EnvPolicy::new().allow("gh_token");
+        assert_eq!(names(&policy), ["PATH", "GH_TOKEN", "HOME"]);
+        assert!(policy.is_scrubbed("OPENAI_API_KEY"));
+        assert!(!policy.is_scrubbed("GH_TOKEN"));
+    }
+
+    #[test]
+    fn timeout_plan_leaves_room_to_report_partial_output() {
+        let ceiling = Duration::from_secs(120);
+        let (timeout, grace) = plan_timeout(None, ceiling, DEFAULT_KILL_GRACE);
+        assert!(timeout + grace < ceiling);
+        assert_eq!(grace, DEFAULT_KILL_GRACE);
+        let (timeout, _) = plan_timeout(Some(50), ceiling, DEFAULT_KILL_GRACE);
+        assert_eq!(timeout, Duration::from_millis(50));
+        let (timeout, _) = plan_timeout(Some(u64::MAX), ceiling, DEFAULT_KILL_GRACE);
+        assert!(timeout < ceiling);
+        // A tiny ceiling still yields a usable, non-zero plan.
+        let (timeout, grace) = plan_timeout(None, Duration::from_millis(10), DEFAULT_KILL_GRACE);
+        assert!(timeout >= Duration::from_millis(1));
+        assert!(timeout + grace <= Duration::from_millis(10));
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use std::time::Duration;
+
+        use serde_json::json;
+
+        use super::*;
+
+        fn process_alive(pid: &str) -> bool {
+            std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+
+        async fn wait_until_dead(pid: &str) -> bool {
+            for _ in 0..100 {
+                if !process_alive(pid) {
+                    return true;
+                }
+                time::sleep(Duration::from_millis(20)).await;
+            }
+            false
+        }
+
+        #[tokio::test]
+        async fn reports_exit_code_and_preserves_stream_order() {
+            let temp = tempdir().unwrap();
+            let output = hermetic()
+                .execute(
+                    json!({"command": "echo one; echo two >&2; echo three; exit 3"}),
+                    &context(temp.path()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.output, "one\ntwo\nthree\n[exit code 3]");
+            assert_eq!(output.structured["exit_code"], 3);
+            assert_eq!(output.structured["success"], false);
+            assert_eq!(output.structured["timed_out"], false);
+            assert_eq!(output.structured["signal"], Value::Null);
+            assert!(output.structured["duration_ms"].is_u64());
+            assert!(!output.truncated);
+        }
+
+        #[tokio::test]
+        async fn successful_silent_command_says_so() {
+            let temp = tempdir().unwrap();
+            let output = hermetic()
+                .execute(json!({"command": "true"}), &context(temp.path()))
+                .await
+                .unwrap();
+            assert_eq!(output.output, "(no output)");
+            assert_eq!(output.structured["success"], true);
+        }
+
+        #[tokio::test]
+        async fn shell_features_work() {
+            let temp = tempdir().unwrap();
+            let output = hermetic()
+                .execute(
+                    json!({"command": "printf 'b\\na\\n' | sort > sorted.txt && cat sorted.txt"}),
+                    &context(temp.path()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.output, "a\nb");
+            assert!(temp.path().join("sorted.txt").exists());
+        }
+
+        #[tokio::test]
+        async fn default_login_shell_runs_commands() {
+            let temp = tempdir().unwrap();
+            let output = Bash::default()
+                .execute(json!({"command": "echo harness-marker"}), &context(temp.path()))
+                .await
+                .unwrap();
+            assert!(output.output.contains("harness-marker"));
+        }
+
+        #[tokio::test]
+        async fn runs_in_a_validated_subdirectory() {
+            let temp = tempdir().unwrap();
+            std::fs::create_dir(temp.path().join("sub")).unwrap();
+            let context = context(temp.path());
+            let output = hermetic()
+                .execute(json!({"command": "pwd", "cwd": "sub"}), &context)
+                .await
+                .unwrap();
+            assert!(output.output.ends_with("/sub"));
+            assert_eq!(output.structured["cwd"], "sub");
+
+            for cwd in ["..", "/tmp", "missing"] {
+                let error = hermetic()
+                    .execute(json!({"command": "pwd", "cwd": cwd}), &context)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(error, ToolError::OutsideWorkspace(_) | ToolError::Io { .. }),
+                    "{cwd}: {error}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn rejects_malformed_arguments() {
+            let temp = tempdir().unwrap();
+            let context = context(temp.path());
+            for arguments in [
+                json!({}),
+                json!({"command": "   "}),
+                json!({"command": "echo a\u{0}b"}),
+                json!({"command": "true", "timeout_ms": 0}),
+                json!({"command": "true", "unknown": 1}),
+            ] {
+                let error = hermetic().execute(arguments.clone(), &context).await.unwrap_err();
+                assert!(matches!(error, ToolError::InvalidArguments { .. }), "{arguments}");
+            }
+        }
+
+        #[tokio::test]
+        async fn stdin_is_closed_and_environment_is_non_interactive() {
+            let temp = tempdir().unwrap();
+            let output = hermetic()
+                .execute(
+                    json!({"command": "cat; echo \"$CI|$TERM|$NO_COLOR|$GIT_TERMINAL_PROMPT|$PAGER|$HARNESS\""}),
+                    &context(temp.path()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.output, "1|dumb|1|0|cat|1");
+        }
+
+        #[tokio::test]
+        async fn credentials_are_not_inherited_by_children() {
+            let temp = tempdir().unwrap();
+            let fake = ["fake", "value"].concat();
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "echo ${PROVIDER_API_KEY:-unset}/${KEPT:-unset}/${GH_TOKEN:-unset}"]);
+            EnvPolicy::new().allow("GH_TOKEN").apply_from(
+                &mut command,
+                temp.path(),
+                [
+                    ("PATH", std::env::var("PATH").unwrap().as_str()),
+                    ("PROVIDER_API_KEY", fake.as_str()),
+                    ("KEPT", "kept"),
+                    ("GH_TOKEN", "allowed"),
+                ],
+            );
+            let limits = ProcessLimits {
+                timeout: Duration::from_secs(10),
+                kill_grace: Duration::ZERO,
+                stdout: (64, 64),
+                stderr: (0, 0),
+            };
+            let outcome =
+                run_process(command, "sh", Capture::Merged, limits, &CancellationToken::new())
+                    .await
+                    .unwrap();
+            assert_eq!(outcome.stdout.text, "unset/kept/allowed\n");
+        }
+
+        #[tokio::test]
+        async fn large_output_keeps_head_and_tail_only() {
+            let temp = tempdir().unwrap();
+            let mut context = context(temp.path());
+            context.max_output_bytes = 1024;
+            let output = hermetic()
+                .execute(json!({"command": "seq 1 200000; echo last-line >&2"}), &context)
+                .await
+                .unwrap();
+            assert!(output.truncated);
+            assert!(output.output.starts_with("1\n2\n3\n"));
+            assert!(output.output.ends_with("200000\nlast-line"));
+            assert!(output.output.contains("bytes elided"));
+            assert!(output.output.len() < 1024 + 64);
+            assert!(output.structured["elided_bytes"].as_u64().unwrap() > 1_000_000);
+        }
+
+        #[tokio::test]
+        async fn reports_the_signal_that_killed_the_command() {
+            let temp = tempdir().unwrap();
+            let output = hermetic()
+                .execute(json!({"command": "kill -KILL $$"}), &context(temp.path()))
+                .await
+                .unwrap();
+            assert_eq!(output.structured["signal"], 9);
+            assert_eq!(output.structured["exit_code"], Value::Null);
+            assert!(output.output.contains("[killed by signal 9]"));
+        }
+
+        #[tokio::test]
+        async fn timeout_kills_the_whole_process_group_and_keeps_partial_output() {
+            let temp = tempdir().unwrap();
+            let started = Instant::now();
+            let output = hermetic()
+                .execute(
+                    json!({"command": "sleep 300 & echo $!; sleep 300", "timeout_ms": 300}),
+                    &context(temp.path()),
+                )
+                .await
+                .unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10));
+            assert_eq!(output.structured["timed_out"], true);
+            assert_eq!(output.structured["success"], false);
+            assert_eq!(output.structured["timeout_ms"], 300);
+            let pid = output.output.lines().next().unwrap().to_owned();
+            assert!(pid.parse::<u32>().is_ok(), "expected a pid, got {:?}", output.output);
+            assert!(output.output.contains("timed out after 300 ms"));
+            assert!(wait_until_dead(&pid).await, "grandchild {pid} survived the timeout");
+        }
+
+        #[tokio::test]
+        async fn timeout_escalates_when_sigterm_is_ignored() {
+            let temp = tempdir().unwrap();
+            let mut context = context(temp.path());
+            context.timeout = Duration::from_secs(4);
+            let started = Instant::now();
+            let output = hermetic()
+                .execute(
+                    json!({"command": "trap '' TERM; echo armed; while :; do sleep 1; done", "timeout_ms": 200}),
+                    &context,
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.structured["timed_out"], true);
+            assert!(output.output.starts_with("armed"));
+            assert!(started.elapsed() < Duration::from_secs(4));
+        }
+
+        #[tokio::test]
+        async fn cancellation_kills_the_process_group() {
+            let temp = tempdir().unwrap();
+            let context = context(temp.path());
+            let marker = temp.path().join("pid");
+            let cancel = context.cancellation.clone();
+            let watcher = marker.clone();
+            tokio::spawn(async move {
+                while !watcher.exists() {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+                time::sleep(Duration::from_millis(50)).await;
+                cancel.cancel();
+            });
+            let error = hermetic()
+                .execute(json!({"command": "sleep 300 & echo $! > pid; wait"}), &context)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, ToolError::Cancelled));
+            let pid = std::fs::read_to_string(marker).unwrap().trim().to_owned();
+            assert!(wait_until_dead(&pid).await, "grandchild {pid} survived cancellation");
+        }
+
+        #[tokio::test]
+        async fn dropping_the_call_kills_the_process_group() {
+            let temp = tempdir().unwrap();
+            let context = context(temp.path());
+            let marker = temp.path().join("pid");
+            let tool = hermetic();
+            let call =
+                tool.execute(json!({"command": "sleep 300 & echo $! > pid; wait"}), &context);
+            let abandoned = time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    _ = call => panic!("command should still be running"),
+                    () = async {
+                        while !marker.exists() {
+                            time::sleep(Duration::from_millis(10)).await;
+                        }
+                        time::sleep(Duration::from_millis(50)).await;
+                    } => {}
+                }
+            });
+            abandoned.await.unwrap();
+            let pid = std::fs::read_to_string(marker).unwrap().trim().to_owned();
+            assert!(wait_until_dead(&pid).await, "grandchild {pid} survived the dropped call");
+        }
+
+        #[tokio::test]
+        async fn background_children_cannot_hold_the_call_open() {
+            let temp = tempdir().unwrap();
+            let started = Instant::now();
+            let output = hermetic()
+                .execute(json!({"command": "sleep 300 & echo started"}), &context(temp.path()))
+                .await
+                .unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(output.output.starts_with("started"));
+            assert_eq!(output.structured["lingering_children_killed"], true);
+            assert_eq!(output.structured["exit_code"], 0);
+        }
+
+        #[tokio::test]
+        async fn missing_program_is_an_actionable_error() {
+            let temp = tempdir().unwrap();
+            let output = hermetic()
+                .execute(
+                    json!({"command": "definitely-not-a-real-program-xyz"}),
+                    &context(temp.path()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(output.structured["exit_code"], 127);
+            assert!(output.output.contains("not found"));
+        }
+    }
+}
