@@ -22,6 +22,7 @@ pub mod repo_map_java;
 mod run_command;
 mod search;
 mod tool;
+mod tree;
 mod workspace;
 mod write_file;
 
@@ -51,6 +52,7 @@ pub use repo_map::RepositoryMap;
 pub use run_command::RunCommand;
 pub use search::SearchContent;
 pub use tool::{SharedTool, Tool, ToolContext, ToolOutput};
+pub use tree::DirectoryTree;
 pub use workspace::Workspace;
 pub use write_file::WriteFile;
 
@@ -58,6 +60,7 @@ pub use write_file::WriteFile;
 pub fn standard_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     registry.register(ListFiles).expect("list_files registration");
+    registry.register(DirectoryTree).expect("directory_tree registration");
     registry.register(ReadFile).expect("read_file registration");
     registry.register(ReadFiles).expect("read_files registration");
     registry.register(WriteFile).expect("write_file registration");
