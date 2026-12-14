@@ -143,4 +143,88 @@ mod tests {
         assert!(output.truncated);
         assert!(output.output.len() < 256);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_the_command_and_reports_partial_output() {
+        let temp = tempdir().unwrap();
+        let context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        let output = RunCommand
+            .execute(
+                json!({"command":"sh","args":["-c","echo before; sleep 300"],"timeout_ms":200}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(output.output.starts_with("exit code: timed out after 200 ms"));
+        assert!(output.output.contains("before"));
+        assert_eq!(output.structured["timed_out"], true);
+        assert_eq!(output.structured["success"], false);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn arguments_are_passed_verbatim_without_a_shell() {
+        let temp = tempdir().unwrap();
+        let context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        let output = RunCommand
+            .execute(json!({"command":"printf","args":["%s","$HOME; echo * | cat"]}), &context)
+            .await
+            .unwrap();
+        assert!(output.output.contains("$HOME; echo * | cat"));
+        assert_eq!(output.structured["exit_code"], 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn environment_is_scrubbed_and_non_interactive() {
+        let temp = tempdir().unwrap();
+        let context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        let output = RunCommand
+            .execute(json!({"command":"sh","args":["-c","echo $CI-$TERM-$PAGER; cat"]}), &context)
+            .await
+            .unwrap();
+        assert!(output.output.contains("1-dumb-cat"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_output_keeps_head_and_tail_of_each_stream() {
+        let temp = tempdir().unwrap();
+        let mut context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        context.max_output_bytes = 4096;
+        let output = RunCommand
+            .execute(json!({"command":"sh","args":["-c","seq 1 100000"]}), &context)
+            .await
+            .unwrap();
+        assert!(output.truncated);
+        assert_eq!(output.structured["stdout_truncated"], true);
+        assert_eq!(output.structured["stderr_truncated"], false);
+        assert!(output.output.contains("--- stdout ---\n1\n2\n"));
+        assert!(output.output.contains("100000\n--- stderr ---"));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_arguments_and_directories() {
+        let temp = tempdir().unwrap();
+        let context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        for arguments in [
+            json!({"command": ""}),
+            json!({"command": "true", "timeout_ms": 0}),
+            json!({"command": "true", "args": ["a\u{0}b"]}),
+        ] {
+            let error = RunCommand.execute(arguments, &context).await.unwrap_err();
+            assert!(matches!(error, ToolError::InvalidArguments { .. }), "{error}");
+        }
+        let error = RunCommand
+            .execute(json!({"command": "true", "cwd": ".."}), &context)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolError::OutsideWorkspace(_)), "{error}");
+        let error = RunCommand
+            .execute(json!({"command": "definitely-not-a-real-program-xyz"}), &context)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ToolError::Io { .. }), "{error}");
+    }
 }
