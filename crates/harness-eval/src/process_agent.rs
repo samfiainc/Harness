@@ -103,7 +103,7 @@ impl ProcessAgent {
             .args(extra_args.iter().copied())
             .args(["--", "{prompt}"])
             .env("NO_COLOR", "1")
-            .incomplete_exit_code(2)
+            .incomplete_exit_code(3)
     }
 
     /// [`Self::harness`] with the offline `mock` provider replaying each
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(live.args.last().map(String::as_str), Some("{prompt}"));
         assert_eq!(live.args[live.args.len() - 2], "--");
         assert!(live.args.iter().any(|argument| argument == "anthropic/some-model"));
-        assert_eq!(live.incomplete_exit_codes, [2]);
+        assert_eq!(live.incomplete_exit_codes, [3]);
         assert!(live.env_remove.is_empty(), "a live run keeps the configured provider");
 
         let reference = ProcessAgent::harness_reference("harness");
