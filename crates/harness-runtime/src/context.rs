@@ -16,7 +16,7 @@ use harness_context::{
     parse_summary_message,
 };
 use harness_core::{Message, MessageId, ToolSpec, Usage};
-use harness_provider::ModelProvider;
+use harness_provider::{ModelProvider, strip_provider_state};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -34,7 +34,11 @@ impl ContextSettings {
     /// `max_output_tokens` of it for each reply.
     #[must_use]
     pub fn for_window(context_window: u64, max_output_tokens: u64) -> Self {
-        Self { config: ContextConfig::new(ContextBudget::new(context_window, max_output_tokens)) }
+        let mut config = ContextConfig::new(ContextBudget::new(context_window, max_output_tokens));
+        // Every adapter in harness-provider reports input tokens exclusive of
+        // cached tokens, whatever the provider's own wire format does.
+        config.usage_accounting = harness_context::UsageAccounting::CacheExclusive;
+        Self { config }
     }
 
     /// Use an explicit configuration.
@@ -68,9 +72,21 @@ pub(crate) struct ModelView {
 }
 
 impl ModelView {
-    pub fn new(transcript: &[Message], settings: Option<&ContextSettings>) -> Self {
+    /// `keep_provider_state` says whether opaque reasoning state stored on
+    /// earlier assistant turns may be replayed. It is only valid against the
+    /// exact history it was produced for, so it is dropped when this run does
+    /// not use reasoning and whenever the view differs from the transcript.
+    pub fn new(
+        transcript: &[Message],
+        settings: Option<&ContextSettings>,
+        keep_provider_state: bool,
+    ) -> Self {
+        let mut messages = context_view(transcript);
+        if !keep_provider_state || messages.len() != transcript.len() {
+            strip_provider_state(&mut messages);
+        }
         Self {
-            messages: context_view(transcript),
+            messages,
             synced: transcript.len(),
             manager: settings.map(|settings| ContextManager::new(settings.config.clone())),
         }
@@ -129,6 +145,11 @@ impl ModelView {
                 Err(ContextError::NothingToCompact) => {}
                 Err(error) => return Err(error),
             }
+        }
+        if maintenance.pruned.is_some() || maintenance.compaction.is_some() {
+            // Reasoning state is bound to the history it was produced for;
+            // replaying it against a rewritten history is rejected upstream.
+            strip_provider_state(&mut self.messages);
         }
         Ok(maintenance)
     }

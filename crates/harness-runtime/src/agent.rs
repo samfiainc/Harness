@@ -14,7 +14,8 @@ use harness_core::{
     SessionId, SessionStatus, ToolCall, ToolResult, Usage,
 };
 use harness_provider::{
-    CompletionRequest, ModelProvider, StopReason, StreamEvent, invalid_tool_arguments,
+    CompletionRequest, ModelProvider, ProviderStateSink, ReasoningConfig, StopReason, StreamEvent,
+    invalid_tool_arguments,
 };
 use harness_tools::{Checkpoint, ToolContext, ToolRegistry, Workspace};
 use serde_json::json;
@@ -70,6 +71,8 @@ pub struct Agent {
     repository_instructions: bool,
     /// Context-window management; `None` sends the transcript as it is.
     context: Option<ContextSettings>,
+    /// Extended reasoning to request from the model, if any.
+    reasoning: Option<ReasoningConfig>,
     /// Sub-agent runs in flight and the tokens they spent, keyed by the
     /// parent session that should account for them.
     delegations: Arc<Delegations>,
@@ -99,6 +102,7 @@ impl Agent {
             prompt_sections: Arc::new(Vec::new()),
             repository_instructions: true,
             context: None,
+            reasoning: None,
             delegations: Arc::default(),
             subagents: None,
         }
@@ -156,6 +160,15 @@ impl Agent {
         body: impl Into<String>,
     ) -> Self {
         Arc::make_mut(&mut self.prompt_sections).push((title.into(), body.into()));
+        self
+    }
+
+    /// Ask the model to reason before answering. The reasoning state a
+    /// provider returns is stored with each assistant turn and replayed on
+    /// the next step, as providers require across tool calls.
+    #[must_use]
+    pub fn with_reasoning(mut self, reasoning: ReasoningConfig) -> Self {
+        self.reasoning = Some(reasoning);
         self
     }
 
@@ -451,7 +464,8 @@ impl Agent {
         let mut steps = 0;
         let mut repetition = RepetitionGuard::default();
         let mut stop_continuations = 0;
-        let mut view = ModelView::new(&session.messages, self.context.as_ref());
+        let mut view =
+            ModelView::new(&session.messages, self.context.as_ref(), self.reasoning.is_some());
         let specs = self.tools.specs();
 
         for step in 0..self.config.max_steps {
@@ -481,6 +495,7 @@ impl Agent {
                 Err(error) => warn!(%error, "context maintenance failed"),
             }
             let mut recovered_overflow = false;
+            let state = ProviderStateSink::new();
             let completion = loop {
                 let request = CompletionRequest {
                     model: self.config.model.clone(),
@@ -491,7 +506,8 @@ impl Agent {
                     max_output_tokens: self.config.max_output_tokens,
                     temperature: self.config.temperature,
                     metadata: json!({"run_id": run_id.to_string(), "step": step}),
-                    ..CompletionRequest::default()
+                    reasoning: self.reasoning,
+                    provider_state: self.reasoning.map(|_| state.clone()),
                 };
                 // What the provider says this request cost, which it may do
                 // before a reply that then never completes.
@@ -547,6 +563,8 @@ impl Agent {
                 }
             };
             steps += 1;
+            let mut completion = completion;
+            state.attach(&mut completion.message);
             view.record_usage(completion.usage, &specs);
             usage.accumulate(completion.usage);
             response = completion.message.text();
