@@ -5,6 +5,7 @@ mod approval;
 mod chat;
 mod cli;
 mod config;
+mod eval;
 mod extensions;
 mod input;
 mod integrations;
@@ -109,6 +110,7 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Doctor => manage::doctor(workspace, &data_dir, cli.json).await,
         Command::Models => manage::models(cli.json),
         Command::Mcp(command) => manage::mcp(workspace, &data_dir, command, cli.json).await,
+        Command::Eval(command) => return eval::run(command).await,
         Command::Config(args) => setup::show_config(workspace, &data_dir, &args.agent, cli.json),
         Command::Init { force } => setup::init(workspace, force),
         Command::Completions { shell } => {

@@ -82,6 +82,9 @@ pub enum Command {
     /// Inspect and trust Model Context Protocol servers.
     #[command(subcommand)]
     Mcp(McpCommand),
+    /// Measure the agent on a suite of tasks with independent verifiers.
+    #[command(subcommand)]
+    Eval(EvalCommand),
     /// Show the configuration that would be used here, and where each part
     /// comes from, without starting anything.
     Config(ConfigArgs),
@@ -129,6 +132,59 @@ pub enum SandboxLevel {
     Strict,
     /// No writes at all outside a private temporary directory.
     ReadOnly,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum EvalCommand {
+    /// Run a suite. Repeating the command with the same --out resumes it.
+    Run {
+        /// Directory containing `suite.json` and `tasks/`.
+        suite: PathBuf,
+        /// Where results, reports, and per-attempt artifacts are written.
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+        /// A label for what is being measured, e.g. the model name.
+        #[arg(long, default_value = "harness")]
+        subject: String,
+        /// Attempts per task.
+        #[arg(long, default_value_t = 1)]
+        attempts: u32,
+        /// Attempts running at once.
+        #[arg(long, default_value_t = 1)]
+        parallel: usize,
+        /// Run only this task. Repeatable.
+        #[arg(long = "task", value_name = "ID")]
+        tasks: Vec<String>,
+        /// Override every task's time limit, in seconds.
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Keep the workspaces of failed attempts for inspection.
+        #[arg(long)]
+        keep_failed: bool,
+        /// Replay each task's scripted reference solution instead of calling
+        /// a model: an offline regression test of the harness itself.
+        #[arg(long, conflicts_with_all = ["model", "provider"])]
+        reference: bool,
+        /// Model to evaluate, as `provider/model`.
+        #[arg(long, short = 'm')]
+        model: Option<String>,
+        /// Model provider.
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Re-render REPORT.md from a run directory's results.
+    Report { run: PathBuf },
+    /// Compare two runs of the same suite, task by task.
+    Compare {
+        baseline: PathBuf,
+        candidate: PathBuf,
+        /// Where the comparison is written.
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+        /// Significance level for the paired test.
+        #[arg(long, default_value_t = 0.05)]
+        alpha: f64,
+    },
 }
 
 #[derive(Clone, Debug, Subcommand)]
