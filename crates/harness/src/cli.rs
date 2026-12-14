@@ -1,0 +1,172 @@
+//! Command-line surface.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+use harness_core::{RunId, SessionId};
+use harness_runtime::PermissionMode;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "harness",
+    version,
+    about = "A fast, safe, inspectable coding-agent harness",
+    after_help = "Run `harness` with no arguments for an interactive session, or \
+                  `harness run \"task\"` for a one-shot run."
+)]
+pub struct Cli {
+    /// Workspace the agent works in.
+    #[arg(long, short = 'C', global = true, default_value = ".")]
+    pub workspace: PathBuf,
+    /// Directory containing Harness state (defaults to ~/.harness).
+    #[arg(long, global = true, env = "HARNESS_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
+    /// Emit machine-readable results instead of interactive output.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// Increase diagnostic logging (-v or -vv). Logs always go to stderr.
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run one task to completion and exit.
+    Run(RunArgs),
+    /// Start an interactive session (the default command).
+    Chat(ChatArgs),
+    /// List saved sessions, most recently updated first.
+    Sessions,
+    /// Display a saved session transcript.
+    Show { session: SessionId },
+    /// List per-run file checkpoints for this workspace.
+    Checkpoints,
+    /// Restore files changed by a run, refusing later edits unless forced.
+    Rollback {
+        checkpoint: RunId,
+        /// Overwrite changes made after the agent run.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Check local workspace, storage, and provider configuration.
+    Doctor,
+}
+
+/// Options shared by every command that drives the agent.
+#[derive(Clone, Debug, Default, Args)]
+pub struct AgentArgs {
+    /// Model to use, as `provider/model` (for example `anthropic/claude-fable-5-2`)
+    /// or a bare model name together with --provider.
+    #[arg(long, short = 'm', env = "HARNESS_MODEL")]
+    pub model: Option<String>,
+    /// Model provider: anthropic, openai, openai-responses, gemini, ollama, or mock.
+    /// Detected from the configured API keys when omitted.
+    #[arg(long, env = "HARNESS_PROVIDER")]
+    pub provider: Option<String>,
+    /// How much the agent may do without asking: plan, ask, accept-edits, or auto.
+    #[arg(long, env = "HARNESS_MODE", value_name = "MODE")]
+    pub mode: Option<PermissionMode>,
+    /// Always allow tool calls matching this rule, e.g. `bash(cargo test*)`. Repeatable.
+    #[arg(long = "allow", value_name = "RULE")]
+    pub allow: Vec<String>,
+    /// Always ask before tool calls matching this rule. Repeatable.
+    #[arg(long = "ask", value_name = "RULE")]
+    pub ask: Vec<String>,
+    /// Never allow tool calls matching this rule, e.g. `write_file(*.env)`. Repeatable.
+    #[arg(long = "deny", value_name = "RULE")]
+    pub deny: Vec<String>,
+    /// Resume this session instead of creating a new one.
+    #[arg(long, short = 'r', value_name = "SESSION", conflicts_with = "continue_last")]
+    pub resume: Option<SessionId>,
+    /// Resume the most recent session for this workspace.
+    #[arg(long = "continue", short = 'c')]
+    pub continue_last: bool,
+    /// Maximum model/tool iterations per run.
+    #[arg(long)]
+    pub max_steps: Option<usize>,
+    /// Maximum tokens requested per model completion.
+    #[arg(long)]
+    pub max_output_tokens: Option<u32>,
+    /// Disable the automatic per-run file checkpoint.
+    #[arg(long)]
+    pub no_checkpoint: bool,
+    /// Append text to the system prompt.
+    #[arg(long, value_name = "TEXT")]
+    pub append_system_prompt: Option<String>,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct RunArgs {
+    /// Task for the agent. Use `-` to read it from standard input.
+    pub prompt: String,
+    #[command(flatten)]
+    pub agent: AgentArgs,
+}
+
+#[derive(Clone, Debug, Default, Args)]
+pub struct ChatArgs {
+    /// Optional first message.
+    pub prompt: Option<String>,
+    #[command(flatten)]
+    pub agent: AgentArgs,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn command_definition_is_internally_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn bare_invocation_has_no_subcommand() {
+        let cli = Cli::try_parse_from(["harness"]).unwrap();
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn run_parses_modes_rules_and_resume_flags() {
+        let cli = Cli::try_parse_from([
+            "harness",
+            "run",
+            "fix it",
+            "--mode",
+            "accept-edits",
+            "--allow",
+            "bash(cargo test*)",
+            "--allow",
+            "bash(ls*)",
+            "--deny",
+            "write_file(*.env)",
+            "-c",
+            "-m",
+            "openai/gpt-x",
+        ])
+        .unwrap();
+        let Some(Command::Run(run)) = cli.command else { panic!("expected run") };
+        assert_eq!(run.prompt, "fix it");
+        assert_eq!(run.agent.mode, Some(PermissionMode::AcceptEdits));
+        assert_eq!(run.agent.allow.len(), 2);
+        assert_eq!(run.agent.deny, ["write_file(*.env)"]);
+        assert!(run.agent.continue_last);
+        assert_eq!(run.agent.model.as_deref(), Some("openai/gpt-x"));
+    }
+
+    #[test]
+    fn resume_and_continue_conflict() {
+        let id = SessionId::new().to_string();
+        assert!(Cli::try_parse_from(["harness", "run", "x", "-c", "--resume", &id]).is_err());
+    }
+
+    #[test]
+    fn unknown_modes_are_rejected_with_the_valid_choices() {
+        let error = Cli::try_parse_from(["harness", "run", "x", "--mode", "chaos"]).unwrap_err();
+        assert!(error.to_string().contains("accept-edits"));
+    }
+}
