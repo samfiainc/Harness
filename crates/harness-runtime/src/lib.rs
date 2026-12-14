@@ -11,6 +11,7 @@ mod memory_store;
 mod scheduler;
 mod recovery;
 mod replay;
+mod policy;
 mod store;
 mod verify;
 
@@ -32,6 +33,9 @@ pub use recovery::{
 pub use replay::{
     InterruptionKind, RecoveredStream, Recovery, Replay, ReplayError, ReplayWarning, replay,
     replay_json,
+pub use policy::{
+    ArgvMatcher, CommandEffect, EffectMatcher, EffectRequest, NetworkEffect, NetworkMatcher,
+    PathAccess, PathEffect, PathMatcher, Policy, PolicyDecision, PolicyError, PolicyRule,
 };
 pub use store::{SessionStore, SessionSummary, StoreError};
 pub use verify::{
