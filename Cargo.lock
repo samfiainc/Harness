@@ -827,6 +827,7 @@ name = "harness"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "harness-core",
  "harness-provider",
@@ -835,6 +836,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "tracing",
  "tracing-subscriber",
 ]
 
