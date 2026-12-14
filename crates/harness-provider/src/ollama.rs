@@ -229,16 +229,14 @@ fn ollama_stream(
                     usage = Some(value);
                 }
                 let message = value.get("message").unwrap_or(&Value::Null);
-                if let Some(text) = message.get("content").and_then(Value::as_str) {
-                    if !text.is_empty() {
+                if let Some(text) = message.get("content").and_then(Value::as_str)
+                    && !text.is_empty() {
                         yield Ok(StreamEvent::TextDelta(text.to_owned()));
                     }
-                }
-                if let Some(thinking) = message.get("thinking").and_then(Value::as_str) {
-                    if !thinking.is_empty() {
+                if let Some(thinking) = message.get("thinking").and_then(Value::as_str)
+                    && !thinking.is_empty() {
                         yield Ok(StreamEvent::ReasoningDelta(thinking.to_owned()));
                     }
-                }
                 if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
                         if let Err(error) = accumulate_tool_call(&mut pending, call) {

@@ -603,10 +603,10 @@ fn list(lines: &[&str], start: usize, context: Context<'_>) -> (Vec<Line<'static
 /// The rendered marker for a list item, and the item text after any task checkbox.
 fn item_label<'a>(kind: &MarkerKind, first_line: &'a str) -> (String, &'a str) {
     for (checkbox, symbol) in [("[ ]", "☐ "), ("[x]", "☑ "), ("[X]", "☑ ")] {
-        if let Some(rest) = first_line.strip_prefix(checkbox) {
-            if rest.is_empty() || rest.starts_with(' ') {
-                return (symbol.to_owned(), rest.trim_start());
-            }
+        if let Some(rest) = first_line.strip_prefix(checkbox)
+            && (rest.is_empty() || rest.starts_with(' '))
+        {
+            return (symbol.to_owned(), rest.trim_start());
         }
     }
     match kind {

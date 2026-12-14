@@ -141,14 +141,14 @@ pub fn resolve(
             project.permissions.allow.clear();
         }
         // Tightening is always fine; loosening needs trust.
-        if let Some(mode) = project.mode {
-            if !matches!(mode, PermissionMode::Plan | PermissionMode::Ask) {
-                notes.push(format!(
-                    "ignoring `mode: {mode}` from the project settings file; add this project \
+        if let Some(mode) = project.mode
+            && !matches!(mode, PermissionMode::Plan | PermissionMode::Ask)
+        {
+            notes.push(format!(
+                "ignoring `mode: {mode}` from the project settings file; add this project \
                      to `trusted_projects` in your own settings to honour it"
-                ));
-                project.mode = None;
-            }
+            ));
+            project.mode = None;
         }
     }
 

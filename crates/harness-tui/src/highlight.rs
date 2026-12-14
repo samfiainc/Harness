@@ -475,12 +475,12 @@ impl Highlighter {
                 return (TokenKind::Comment, rest.len());
             }
         }
-        if let Some((open, _)) = spec.block_comment {
-            if let Some(body) = rest.strip_prefix(open) {
-                self.state = LexState::BlockComment(1);
-                let (kind, length) = self.block_comment(spec, body, 1);
-                return (kind, open.len() + length);
-            }
+        if let Some((open, _)) = spec.block_comment
+            && let Some(body) = rest.strip_prefix(open)
+        {
+            self.state = LexState::BlockComment(1);
+            let (kind, length) = self.block_comment(spec, body, 1);
+            return (kind, open.len() + length);
         }
         if spec.lifetimes && first == '\'' {
             return rust_quote(rest);
@@ -595,12 +595,12 @@ fn push_token<'a>(
     length: usize,
     kind: TokenKind,
 ) {
-    if let Some((last_kind, last_text)) = tokens.last_mut() {
-        if *last_kind == kind {
-            let start = position - last_text.len();
-            *last_text = &line[start..position + length];
-            return;
-        }
+    if let Some((last_kind, last_text)) = tokens.last_mut()
+        && *last_kind == kind
+    {
+        let start = position - last_text.len();
+        *last_text = &line[start..position + length];
+        return;
     }
     tokens.push((kind, &line[position..position + length]));
 }
@@ -620,8 +620,10 @@ fn mark_keys(tokens: &mut [(TokenKind, &str)], marker: char) {
         // Only the first key-like token on a line is a key; later `a: b` pairs inside
         // values (flow mappings aside) are far more often plain text such as URLs.
         let earlier_content = tokens[..index].iter().any(|(kind, text)| {
-            !text.trim().is_empty()
-                && !(*kind == TokenKind::Punctuation && text.chars().all(|c| "-{[,".contains(c)))
+            let blank = text.trim().is_empty();
+            let list_or_flow_marker =
+                *kind == TokenKind::Punctuation && text.chars().all(|c| "-{[,".contains(c));
+            !blank && !list_or_flow_marker
         });
         if is_key && (marker == ':' && tokens[index].0 == TokenKind::String || !earlier_content) {
             tokens[index].0 = TokenKind::Key;

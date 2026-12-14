@@ -599,10 +599,10 @@ impl<'a> Renderer<'a> {
             "code" | "kbd" | "samp" | "tt" => {
                 if self.pre_depth == 0 {
                     self.marker("`", true);
-                } else if let Some(position) = self.fence_language_at.take() {
-                    if let Some(language) = code_language(attribute(attributes, "class")) {
-                        self.out.insert_str(position, &language);
-                    }
+                } else if let Some(position) = self.fence_language_at.take()
+                    && let Some(language) = code_language(attribute(attributes, "class"))
+                {
+                    self.out.insert_str(position, &language);
                 }
             }
             "strong" | "b" => self.marker("**", true),

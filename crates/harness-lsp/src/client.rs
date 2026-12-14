@@ -1201,10 +1201,10 @@ impl Drop for LspClient {
         if let Some(task) = &self.stderr_task {
             task.abort();
         }
-        if let Some(child) = &self.child {
-            if let Ok(mut child) = child.try_lock() {
-                let _ = child.start_kill();
-            }
+        if let Some(child) = &self.child
+            && let Ok(mut child) = child.try_lock()
+        {
+            let _ = child.start_kill();
         }
     }
 }

@@ -75,7 +75,7 @@ impl SyntheticRepository {
 }
 
 fn source_file(index: usize) -> (&'static str, String) {
-    let needle = if index % 5 == 0 { "benchmark_needle" } else { "ordinary_text" };
+    let needle = if index.is_multiple_of(5) { "benchmark_needle" } else { "ordinary_text" };
     match index % 3 {
         0 => (
             "rs",

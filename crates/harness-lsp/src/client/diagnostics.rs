@@ -16,10 +16,10 @@ impl<V> Lru<V> {
     }
 
     fn insert(&mut self, uri: Url, value: V) {
-        if self.entries.insert(uri.clone(), value).is_some() {
-            if let Some(index) = self.recency.iter().position(|cached| cached == &uri) {
-                self.recency.remove(index);
-            }
+        if self.entries.insert(uri.clone(), value).is_some()
+            && let Some(index) = self.recency.iter().position(|cached| cached == &uri)
+        {
+            self.recency.remove(index);
         }
         self.recency.push_back(uri);
         while self.entries.len() > self.capacity {

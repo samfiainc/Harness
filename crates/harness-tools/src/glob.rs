@@ -77,10 +77,10 @@ impl FileFilter {
     }
 
     pub(crate) fn matches(&self, path: &Path) -> bool {
-        if let Some(types) = &self.types {
-            if !types.matched(path, false).is_whitelist() {
-                return false;
-            }
+        if let Some(types) = &self.types
+            && !types.matched(path, false).is_whitelist()
+        {
+            return false;
         }
         if self.include.is_none() && self.exclude.is_none() {
             return true;

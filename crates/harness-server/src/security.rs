@@ -66,10 +66,10 @@ pub(crate) async fn guard(State(server): State<Server>, request: Request, next: 
         return harden(response, origin);
     }
 
-    if let Some(token) = &config.auth_token {
-        if let Err(error) = authenticate(token, &request) {
-            return harden(error.into_response(), origin);
-        }
+    if let Some(token) = &config.auth_token
+        && let Err(error) = authenticate(token, &request)
+    {
+        return harden(error.into_response(), origin);
     }
     harden(next.run(request).await, origin)
 }
@@ -110,10 +110,10 @@ fn check_host(config: &ServerConfig, headers: &HeaderMap, uri: &Uri) -> Result<(
         }
     }
     // HTTP/2 `:authority` and absolute-form request targets.
-    if let Some(authority) = uri.authority() {
-        if !host_allowed(config, authority.as_str()) {
-            return Err(forbidden());
-        }
+    if let Some(authority) = uri.authority()
+        && !host_allowed(config, authority.as_str())
+    {
+        return Err(forbidden());
     }
     Ok(())
 }

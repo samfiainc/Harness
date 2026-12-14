@@ -202,10 +202,10 @@ fn remove(path: &Path) {
         Ok(_) => std::fs::remove_file(path),
         Err(error) => Err(error),
     };
-    if let Err(error) = result {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(path = %path.display(), %error, "failed to remove sandbox temporary path");
-        }
+    if let Err(error) = result
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), %error, "failed to remove sandbox temporary path");
     }
 }
 

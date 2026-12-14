@@ -242,10 +242,10 @@ impl LspManager {
                 });
             }
         }
-        if entries.is_empty() {
-            if let Some(error) = failure {
-                return Err(error);
-            }
+        if entries.is_empty()
+            && let Some(error) = failure
+        {
+            return Err(error);
         }
         Ok(Listing::bounded(entries, self.inner.options.max_results))
     }

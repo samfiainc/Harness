@@ -192,13 +192,13 @@ fn verify_inner(
         snapshot.map_or_else(|| events.first().map(|event| event.session_id), |s| Some(s.id));
     let mut issues = verify_envelopes(events, &event_hashes, expected_session);
     let recomputed_usage = verify_runs(events, &mut issues);
-    if let Some(expected) = expected_hash {
-        if expected != transcript_hash {
-            issues.push(VerificationIssue::global(
-                IssueCode::HashMismatch,
-                format!("expected transcript hash {expected}, computed {transcript_hash}"),
-            ));
-        }
+    if let Some(expected) = expected_hash
+        && expected != transcript_hash
+    {
+        issues.push(VerificationIssue::global(
+            IssueCode::HashMismatch,
+            format!("expected transcript hash {expected}, computed {transcript_hash}"),
+        ));
     }
     let snapshot_divergences = match snapshot {
         Some(snapshot) => compare_snapshot(snapshot, events)?,
@@ -268,17 +268,17 @@ fn verify_envelopes(
             ));
         }
         expected_sequence = expected_sequence.saturating_add(1);
-        if let Some(expected_session) = expected_session {
-            if event.session_id != expected_session {
-                issues.push(VerificationIssue::at(
-                    IssueCode::SessionMismatch,
-                    event,
-                    format!(
-                        "event belongs to session {}, expected {expected_session}",
-                        event.session_id
-                    ),
-                ));
-            }
+        if let Some(expected_session) = expected_session
+            && event.session_id != expected_session
+        {
+            issues.push(VerificationIssue::at(
+                IssueCode::SessionMismatch,
+                event,
+                format!(
+                    "event belongs to session {}, expected {expected_session}",
+                    event.session_id
+                ),
+            ));
         }
         if let Some(previous_hash) = seen_ids.insert(event.id, &hash.hash) {
             let code = if previous_hash == hash.hash {
@@ -458,17 +458,14 @@ fn verify_runs(events: &[Event], issues: &mut Vec<VerificationIssue>) -> Usage {
                 state.text_deltas.entry(*message_id).or_default().push_str(delta);
             }
             EventKind::Message(message) if message.role == Role::Assistant => {
-                if let Some(delta) = state.text_deltas.remove(&message.id) {
-                    if delta != message.text() {
-                        issues.push(VerificationIssue::at(
-                            IssueCode::TranscriptMismatch,
-                            event,
-                            format!(
-                                "text deltas do not reconstruct assistant message {}",
-                                message.id
-                            ),
-                        ));
-                    }
+                if let Some(delta) = state.text_deltas.remove(&message.id)
+                    && delta != message.text()
+                {
+                    issues.push(VerificationIssue::at(
+                        IssueCode::TranscriptMismatch,
+                        event,
+                        format!("text deltas do not reconstruct assistant message {}", message.id),
+                    ));
                 }
                 for call in &message.tool_calls {
                     if state.declared_calls.insert(call.id.clone(), call.clone()).is_some() {
@@ -621,14 +618,14 @@ fn verify_tool_message(
         ));
         return;
     };
-    if let Some(started) = state.started_calls.get(call_id) {
-        if message.name.as_deref() != Some(started.call.name.as_str()) {
-            issues.push(VerificationIssue::at(
-                IssueCode::ToolMessageMismatch,
-                event,
-                format!("tool message name does not match tool call {call_id}"),
-            ));
-        }
+    if let Some(started) = state.started_calls.get(call_id)
+        && message.name.as_deref() != Some(started.call.name.as_str())
+    {
+        issues.push(VerificationIssue::at(
+            IssueCode::ToolMessageMismatch,
+            event,
+            format!("tool message name does not match tool call {call_id}"),
+        ));
     }
     if message.text() != result.output {
         issues.push(VerificationIssue::at(

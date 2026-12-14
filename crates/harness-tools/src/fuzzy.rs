@@ -248,11 +248,11 @@ pub(crate) fn line_similarity(left: &str, right: &str) -> f32 {
     }
     let mut shared = 0;
     for pair in right.windows(2) {
-        if let Some(count) = bigrams.get_mut(&(pair[0], pair[1])) {
-            if *count > 0 {
-                *count -= 1;
-                shared += 1;
-            }
+        if let Some(count) = bigrams.get_mut(&(pair[0], pair[1]))
+            && *count > 0
+        {
+            *count -= 1;
+            shared += 1;
         }
     }
     (2 * shared) as f32 / (left.len() - 1 + right.len() - 1) as f32
@@ -268,10 +268,10 @@ pub(crate) fn describe_closest(
     let region = closest_region(haystack, needle)?;
     let end = region.start + region.len;
     let mut shown_start = region.start;
-    if region.len > max_lines {
-        if let Some((line, _)) = region.first_difference {
-            shown_start = line.saturating_sub(2).clamp(region.start, end - max_lines);
-        }
+    if region.len > max_lines
+        && let Some((line, _)) = region.first_difference
+    {
+        shown_start = line.saturating_sub(2).clamp(region.start, end - max_lines);
     }
     let shown_end = (shown_start + max_lines).min(end);
     let mut message = format!(

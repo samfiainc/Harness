@@ -112,10 +112,10 @@ async fn connection(server: Server, mut socket: WebSocket) {
                 None
             }
         };
-        if let Some(outgoing) = outgoing {
-            if socket.send(Message::Text(outgoing.to_string().into())).await.is_err() {
-                return;
-            }
+        if let Some(outgoing) = outgoing
+            && socket.send(Message::Text(outgoing.to_string().into())).await.is_err()
+        {
+            return;
         }
     };
     let frame = CloseFrame { code: close_code, reason: "".into() };

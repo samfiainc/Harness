@@ -114,10 +114,10 @@ async fn grandchild_pid(fixture: &Fixture) -> String {
     let path = fixture.dir().join("grandchild.pid");
     let deadline = Instant::now() + PROMPT;
     loop {
-        if let Ok(pid) = fs::read_to_string(&path) {
-            if !pid.trim().is_empty() {
-                return pid;
-            }
+        if let Ok(pid) = fs::read_to_string(&path)
+            && !pid.trim().is_empty()
+        {
+            return pid;
         }
         assert!(Instant::now() < deadline, "hook never started its grandchild");
         tokio::time::sleep(Duration::from_millis(10)).await;

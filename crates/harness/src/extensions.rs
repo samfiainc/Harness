@@ -65,10 +65,10 @@ pub fn subagent_types(agents: &AgentCatalog, registry: &ToolRegistry) -> Vec<Sub
 
 /// Register the `skill` tool when any skill exists.
 pub fn register_skill_tool(extensions: &ExtensionSet, registry: &mut ToolRegistry) {
-    if let Some(tool) = extensions.skill_tool() {
-        if registry.register(tool).is_ok() {
-            registry.classify(ToolKind::Read, &["skill"]);
-        }
+    if let Some(tool) = extensions.skill_tool()
+        && registry.register(tool).is_ok()
+    {
+        registry.classify(ToolKind::Read, &["skill"]);
     }
 }
 

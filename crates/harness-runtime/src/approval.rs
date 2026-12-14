@@ -104,11 +104,12 @@ impl<'de> Deserialize<'de> for EffectFingerprint {
             return Err(D::Error::custom("effect fingerprint must contain 64 hex characters"));
         }
         let mut bytes = [0_u8; 32];
-        for (byte, pair) in bytes.iter_mut().zip(encoded.as_bytes().chunks_exact(2)) {
-            let high = hex_digit(pair[0]).ok_or_else(|| {
+        let (pairs, _) = encoded.as_bytes().as_chunks::<2>();
+        for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
+            let high = hex_digit(*high).ok_or_else(|| {
                 D::Error::custom("effect fingerprint contains non-hex characters")
             })?;
-            let low = hex_digit(pair[1]).ok_or_else(|| {
+            let low = hex_digit(*low).ok_or_else(|| {
                 D::Error::custom("effect fingerprint contains non-hex characters")
             })?;
             *byte = (high << 4) | low;

@@ -424,12 +424,11 @@ impl ResponseState {
                 }
                 let mut events = Vec::new();
                 for part in item.get("content").and_then(Value::as_array).into_iter().flatten() {
-                    if part.get("type").and_then(Value::as_str) == Some("output_text") {
-                        if let Some(text) = part.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
-                                events.push(StreamEvent::TextDelta(text.to_owned()));
-                            }
-                        }
+                    if part.get("type").and_then(Value::as_str) == Some("output_text")
+                        && let Some(text) = part.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        events.push(StreamEvent::TextDelta(text.to_owned()));
                     }
                 }
                 Ok(EventBatch::events(events))
@@ -442,10 +441,10 @@ impl ResponseState {
                 let mut events = Vec::new();
                 for field in ["summary", "content"] {
                     for part in item.get(field).and_then(Value::as_array).into_iter().flatten() {
-                        if let Some(text) = part.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
-                                events.push(StreamEvent::ReasoningDelta(text.to_owned()));
-                            }
+                        if let Some(text) = part.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            events.push(StreamEvent::ReasoningDelta(text.to_owned()));
                         }
                     }
                 }

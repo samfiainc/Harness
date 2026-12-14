@@ -691,10 +691,10 @@ impl TranscriptView {
         // Keep memory bounded: drop wrapped lines of off-screen entries, keeping heights.
         if self.cached_lines > MAX_CACHED_LINES {
             for (index, cached) in self.entries.iter_mut().enumerate() {
-                if index < first_visible || index > last_visible {
-                    if let Some(lines) = cached.lines.take() {
-                        self.cached_lines -= lines.len();
-                    }
+                if (index < first_visible || index > last_visible)
+                    && let Some(lines) = cached.lines.take()
+                {
+                    self.cached_lines -= lines.len();
                 }
             }
         }

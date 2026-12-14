@@ -147,10 +147,10 @@ impl RunHooks for ChainedHooks {
     ) -> Option<String> {
         let mut notes = Vec::new();
         for hooks in self.0.iter().filter(|hooks| hooks.observes_tool(&call.name)) {
-            if let Some(note) = hooks.after_tool(session, call, result, cancellation).await {
-                if !note.trim().is_empty() {
-                    notes.push(note.trim_end().to_owned());
-                }
+            if let Some(note) = hooks.after_tool(session, call, result, cancellation).await
+                && !note.trim().is_empty()
+            {
+                notes.push(note.trim_end().to_owned());
             }
         }
         (!notes.is_empty()).then(|| notes.join("\n\n"))

@@ -197,10 +197,8 @@ fn seed_toolchain_cache(host_tmp: &Path, private_tmp: &Path) {
         let source = host_tmp.join(CACHE);
         let is_regular_file =
             std::fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_file());
-        if is_regular_file {
-            if let Err(error) = std::fs::copy(&source, private_tmp.join(CACHE)) {
-                tracing::debug!(%error, "could not seed the xcrun cache");
-            }
+        if is_regular_file && let Err(error) = std::fs::copy(&source, private_tmp.join(CACHE)) {
+            tracing::debug!(%error, "could not seed the xcrun cache");
         }
     }
 }

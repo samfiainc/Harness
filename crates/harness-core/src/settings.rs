@@ -138,10 +138,10 @@ impl Profile {
         if self.max_output_tokens == 0 {
             return Err(ProfileError::ZeroMaxOutputTokens);
         }
-        if let Some(temperature) = self.temperature {
-            if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
-                return Err(ProfileError::InvalidTemperature(temperature));
-            }
+        if let Some(temperature) = self.temperature
+            && (!temperature.is_finite() || !(0.0..=2.0).contains(&temperature))
+        {
+            return Err(ProfileError::InvalidTemperature(temperature));
         }
         validate_tool_timeout(self.tool_timeout_secs).map_err(|message| {
             ProfileError::InvalidValue { field: "tool_timeout_secs", message }

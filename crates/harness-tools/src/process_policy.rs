@@ -2019,10 +2019,9 @@ fn classify_named(name: &str, args: &Args<'_>, verdict: &mut Verdict, depth: usi
                             | "--dump-header"
                             | "-c"
                             | "--cookie-jar"
-                    ) {
-                        if let Some(target) = args.words.get(index + 1) {
-                            raise_for_write(verdict, target, "curl writes");
-                        }
+                    ) && let Some(target) = args.words.get(index + 1)
+                    {
+                        raise_for_write(verdict, target, "curl writes");
                     }
                 }
             }
@@ -2031,10 +2030,9 @@ fn classify_named(name: &str, args: &Args<'_>, verdict: &mut Verdict, depth: usi
                     if matches!(
                         word.text.as_str(),
                         "-O" | "--output-document" | "-P" | "--directory-prefix"
-                    ) {
-                        if let Some(target) = args.words.get(index + 1) {
-                            raise_for_write(verdict, target, "wget writes");
-                        }
+                    ) && let Some(target) = args.words.get(index + 1)
+                    {
+                        raise_for_write(verdict, target, "wget writes");
                     }
                 }
             }
@@ -2977,10 +2975,13 @@ fn classify_git(args: &Args<'_>, verdict: &mut Verdict) {
         "format-patch" | "archive" | "bundle" => {
             if sub == "archive" && args.has(&["--remote"]) {
                 verdict.raise(Network, "git archive --remote contacts a remote");
-            } else if !(sub == "format-patch" && args.has(&["--stdout"]))
-                && !(sub == "archive" && !args.has(&["-o", "--output"]))
-            {
-                verdict.raise(Mutating, format!("git {sub} writes files"));
+            } else {
+                // Both commands only print when they are not given a file to write.
+                let prints_patch = sub == "format-patch" && args.has(&["--stdout"]);
+                let prints_archive = sub == "archive" && !args.has(&["-o", "--output"]);
+                if !prints_patch && !prints_archive {
+                    verdict.raise(Mutating, format!("git {sub} writes files"));
+                }
             }
         }
         "restore" => {

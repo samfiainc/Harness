@@ -844,10 +844,10 @@ impl AppState {
         let selected = self.completion.as_ref().and_then(|popup| popup.selected_item().cloned());
         self.completion = completion::compute(&self.input, &self.files);
         // Keep the highlighted item stable while the list narrows.
-        if let (Some(popup), Some(selected)) = (&mut self.completion, selected) {
-            if let Some(index) = popup.items.iter().position(|item| item.label == selected.label) {
-                popup.selected = index;
-            }
+        if let (Some(popup), Some(selected)) = (&mut self.completion, selected)
+            && let Some(index) = popup.items.iter().position(|item| item.label == selected.label)
+        {
+            popup.selected = index;
         }
     }
 

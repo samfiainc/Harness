@@ -274,14 +274,14 @@ impl Fold {
                 actual: event.sequence,
             });
         }
-        if let Some(expected) = self.session_id {
-            if event.session_id != expected {
-                return Err(ReplayError::SessionMismatch {
-                    sequence: event.sequence,
-                    expected,
-                    actual: event.session_id,
-                });
-            }
+        if let Some(expected) = self.session_id
+            && event.session_id != expected
+        {
+            return Err(ReplayError::SessionMismatch {
+                sequence: event.sequence,
+                expected,
+                actual: event.session_id,
+            });
         }
         Ok(())
     }

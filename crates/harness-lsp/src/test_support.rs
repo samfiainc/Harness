@@ -313,10 +313,10 @@ fn dispatch(server: &FakeServer, peer: &Peer, message: &Value) -> bool {
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let handler = server.handlers.get(method);
     let Some(id) = message.get("id") else {
-        if let Some(handler) = handler {
-            if matches!(handler(&params, peer), Reply::Crash) {
-                return false;
-            }
+        if let Some(handler) = handler
+            && matches!(handler(&params, peer), Reply::Crash)
+        {
+            return false;
         }
         return method != "exit";
     };

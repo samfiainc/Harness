@@ -930,10 +930,11 @@ fn apply_hunks(
                 }
             }
         }
-        if end == old_len && ends_with_addition {
-            if let (Some(ending), Some(last)) = (final_old_ending, current.last_mut()) {
-                last.ending = ending;
-            }
+        if end == old_len
+            && ends_with_addition
+            && let (Some(ending), Some(last)) = (final_old_ending, current.last_mut())
+        {
+            last.ending = ending;
         }
         cursor = start + replacement_len;
     }

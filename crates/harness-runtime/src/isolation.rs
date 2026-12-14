@@ -224,14 +224,14 @@ impl WorktreePlan {
         &self,
         target_revision: BaseRevision,
     ) -> Result<IntegrationPlan, IsolationError> {
-        if target_revision != self.base_revision {
-            if let Some(writer) = self.writers.first() {
-                return Err(IsolationError::StaleWriter {
-                    writer: writer.id.clone(),
-                    base_revision: self.base_revision.clone(),
-                    target_revision,
-                });
-            }
+        if target_revision != self.base_revision
+            && let Some(writer) = self.writers.first()
+        {
+            return Err(IsolationError::StaleWriter {
+                writer: writer.id.clone(),
+                base_revision: self.base_revision.clone(),
+                target_revision,
+            });
         }
         Ok(IntegrationPlan {
             base_revision: self.base_revision.clone(),

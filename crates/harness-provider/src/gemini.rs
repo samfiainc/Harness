@@ -292,15 +292,14 @@ fn gemini_stream(
             };
             if let Some(parts) = candidate.pointer("/content/parts").and_then(Value::as_array) {
                 for part in parts {
-                    if let Some(text) = part.get("text").and_then(Value::as_str) {
-                        if !text.is_empty() {
+                    if let Some(text) = part.get("text").and_then(Value::as_str)
+                        && !text.is_empty() {
                             if part.get("thought").and_then(Value::as_bool).unwrap_or(false) {
                                 yield Ok(StreamEvent::ReasoningDelta(text.to_owned()));
                             } else {
                                 yield Ok(StreamEvent::TextDelta(text.to_owned()));
                             }
                         }
-                    }
                     let signature = part
                         .get("thoughtSignature")
                         .and_then(Value::as_str)
@@ -323,13 +322,11 @@ fn gemini_stream(
                 finish_reason = Some(reason.to_owned());
             }
         }
-        if let Some(signature) = deferred_thought_signature {
-            if pending.iter().all(|call| call.thought_signature.is_none()) {
-                if let Some(call) = pending.first_mut() {
+        if let Some(signature) = deferred_thought_signature
+            && pending.iter().all(|call| call.thought_signature.is_none())
+                && let Some(call) = pending.first_mut() {
                     call.thought_signature = Some(signature);
                 }
-            }
-        }
         let has_tool_calls = !pending.is_empty();
         for call in pending {
             match call.finish() {
@@ -338,11 +335,10 @@ fn gemini_stream(
                         let mut signatures = thought_signatures
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner);
-                        if signatures.len() >= MAX_RETAINED_THOUGHT_SIGNATURES {
-                            if let Some(key) = signatures.keys().next().cloned() {
+                        if signatures.len() >= MAX_RETAINED_THOUGHT_SIGNATURES
+                            && let Some(key) = signatures.keys().next().cloned() {
                                 signatures.remove(&key);
                             }
-                        }
                         signatures.insert(call.id.0.clone(), signature);
                     }
                     yield Ok(StreamEvent::ToolCall(call));

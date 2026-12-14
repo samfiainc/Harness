@@ -457,10 +457,8 @@ async fn streamable_post(
     }
     let request = recorded.body;
     let is_initialize = request["method"] == "initialize";
-    if !is_initialize {
-        if let Some(rejection) = check_session(&state, &headers) {
-            return rejection;
-        }
+    if !is_initialize && let Some(rejection) = check_session(&state, &headers) {
+        return rejection;
     }
     if request.get("id").is_none() {
         return StatusCode::ACCEPTED.into_response();

@@ -224,16 +224,12 @@ impl AttemptStore {
             Err(ResumeRead::Io(error)) => return Err(error),
             Err(ResumeRead::Corrupt(reason)) => return Ok(corrupt(attempt_id, reason)),
         };
-        if let Some(result) = &result {
-            if result.schema_version != ATTEMPT_SCHEMA_VERSION
+        if let Some(result) = &result
+            && (result.schema_version != ATTEMPT_SCHEMA_VERSION
                 || result.attempt_id != attempt_id
-                || result.task_id != task_id
-            {
-                return Ok(corrupt(
-                    attempt_id,
-                    "verifier result identity or schema does not match",
-                ));
-            }
+                || result.task_id != task_id)
+        {
+            return Ok(corrupt(attempt_id, "verifier result identity or schema does not match"));
         }
         Ok(match (attempt.record.phase, result) {
             (AttemptPhase::AgentRunning, None) => ResumeClassification::ResumeAgent(attempt),

@@ -471,22 +471,21 @@ impl Agent {
                 }
                 // A stop hook can send the model back to work, a bounded
                 // number of times so a hook that never passes cannot loop.
-                if let Some(hooks) = &self.hooks {
-                    if stop_continuations < MAX_STOP_CONTINUATIONS
-                        && completion.stop_reason != StopReason::MaxTokens
-                    {
-                        let feedback =
-                            hooks.on_stop(session.id, stop_continuations > 0, &cancellation).await;
-                        if let Some(feedback) = feedback.filter(|text| !text.trim().is_empty()) {
-                            stop_continuations += 1;
-                            self.emit(
-                                session,
-                                Some(run_id),
-                                EventKind::Message(hook_message(&feedback)),
-                            )
-                            .await?;
-                            continue;
-                        }
+                if let Some(hooks) = &self.hooks
+                    && stop_continuations < MAX_STOP_CONTINUATIONS
+                    && completion.stop_reason != StopReason::MaxTokens
+                {
+                    let feedback =
+                        hooks.on_stop(session.id, stop_continuations > 0, &cancellation).await;
+                    if let Some(feedback) = feedback.filter(|text| !text.trim().is_empty()) {
+                        stop_continuations += 1;
+                        self.emit(
+                            session,
+                            Some(run_id),
+                            EventKind::Message(hook_message(&feedback)),
+                        )
+                        .await?;
+                        continue;
                     }
                 }
                 let reason = if completion.stop_reason == StopReason::MaxTokens {

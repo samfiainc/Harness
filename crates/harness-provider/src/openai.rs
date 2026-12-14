@@ -463,15 +463,15 @@ impl ToolCallAssembler {
             },
         };
         let call = &mut self.calls[slot];
-        if call.id.is_empty() {
-            if let Some(id) = id {
-                call.id.push_str(id);
-            }
+        if call.id.is_empty()
+            && let Some(id) = id
+        {
+            call.id.push_str(id);
         }
-        if call.name.is_empty() {
-            if let Some(name) = name {
-                call.name.push_str(name);
-            }
+        if call.name.is_empty()
+            && let Some(name) = name
+        {
+            call.name.push_str(name);
         }
         if let Some(arguments) = arguments {
             if call.arguments.len().saturating_add(arguments.len()) > MAX_TOOL_ARGUMENT_BYTES {

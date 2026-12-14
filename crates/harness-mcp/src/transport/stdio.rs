@@ -42,10 +42,10 @@ impl ServerProcess {
     /// Wait up to `grace` for the process to exit by itself (its stdin has been closed by now),
     /// then kill and reap it.
     pub(crate) async fn stop(&mut self, grace: Duration) {
-        if time::timeout(grace, self.child.wait()).await.is_err() {
-            if let Err(error) = self.child.kill().await {
-                tracing::debug!(%error, "could not kill MCP server process");
-            }
+        if time::timeout(grace, self.child.wait()).await.is_err()
+            && let Err(error) = self.child.kill().await
+        {
+            tracing::debug!(%error, "could not kill MCP server process");
         }
         if let Some(task) = self.stderr_task.take() {
             finish_or_abort(task, STDERR_DRAIN).await;

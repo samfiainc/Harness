@@ -337,10 +337,10 @@ impl LspManager {
         }));
         slot.last_used.store(self.inner.use_clock.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
 
-        if let SlotState::Running(running) = &*lock(&slot.state) {
-            if !running.client.is_closed() {
-                return Ok(Arc::clone(running));
-            }
+        if let SlotState::Running(running) = &*lock(&slot.state)
+            && !running.client.is_closed()
+        {
+            return Ok(Arc::clone(running));
         }
         let (manager, definition) = (self.clone(), definition.clone());
         let starting = tokio::spawn(async move { manager.acquire(&definition, &key, &slot).await });
