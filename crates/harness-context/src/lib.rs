@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod budget;
+mod files;
 mod tokens;
 mod transcript;
 
@@ -14,9 +15,12 @@ mod transcript;
 mod testkit;
 
 pub use budget::{ContextBudget, ContextStatus};
+pub use files::{
+    FileOp, FileOpKind, FileRecord, FileTracker, RestorationPlan, RestoreFile, file_ops,
+};
 pub use tokens::{
     ContentKind, IMAGE_TOKENS, MESSAGE_OVERHEAD_TOKENS, TokenLedger, UsageAccounting,
     classify_text, estimate_message, estimate_messages, estimate_text, estimate_tools,
     estimate_value,
 };
-pub use transcript::{TranscriptError, validate_transcript};
+pub use transcript::{TranscriptError, tool_result_is_error, validate_transcript};

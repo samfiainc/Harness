@@ -115,6 +115,14 @@ pub fn validate_transcript(messages: &[Message]) -> Result<(), TranscriptError> 
     Ok(())
 }
 
+/// Whether a tool-result message is flagged as a failed tool execution.
+///
+/// The agent loop records the flag as `metadata.is_error`.
+#[must_use]
+pub fn tool_result_is_error(message: &Message) -> bool {
+    message.metadata.get("is_error").and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use harness_core::ToolCall;
@@ -231,6 +239,13 @@ mod tests {
             validate_transcript(&[user]),
             Err(TranscriptError::ToolCallsOnNonAssistant { index: 0, role: Role::User })
         );
+    }
+
+    #[test]
+    fn error_flag_is_read_from_metadata() {
+        assert!(tool_result_is_error(&result("a", "read_file", "boom", true)));
+        assert!(!tool_result_is_error(&result("a", "read_file", "fine", false)));
+        assert!(!tool_result_is_error(&Message::tool("a".into(), "read_file", "no metadata")));
     }
 
     #[test]
