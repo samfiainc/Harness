@@ -4,6 +4,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use harness_core::Session;
+use harness_runtime::PermissionMode;
 
 use crate::ThemeName;
 
@@ -20,6 +21,8 @@ pub enum Command {
     Sessions,
     /// Show the current model, or switch to the named one.
     Model(Option<String>),
+    /// Show the permission mode, or switch to the named one.
+    Mode(Option<PermissionMode>),
     /// Summarise the conversation to free context, with optional focus instructions.
     Compact(Option<String>),
     /// Show the workspace's uncommitted changes.
@@ -46,6 +49,7 @@ impl Command {
             Self::New => "new",
             Self::Sessions => "sessions",
             Self::Model(_) => "model",
+            Self::Mode(_) => "mode",
             Self::Compact(_) => "compact",
             Self::Diff => "diff",
             Self::Undo => "undo",
@@ -132,6 +136,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         argument: "[name]",
         summary: "Show or switch the model",
+    },
+    CommandSpec {
+        name: "mode",
+        aliases: &[],
+        argument: "[plan|ask|accept-edits|auto]",
+        summary: "Show or switch the permission mode",
     },
     CommandSpec {
         name: "compact",
@@ -242,6 +252,15 @@ pub fn parse(input: &str) -> Result<Command, CommandError> {
         "new" => no_argument(Command::New),
         "sessions" => no_argument(Command::Sessions),
         "model" => Ok(Command::Model(argument_text)),
+        "mode" => match argument_text {
+            None => Ok(Command::Mode(None)),
+            Some(name) => name.parse().map(|mode| Command::Mode(Some(mode))).map_err(
+                |error: harness_runtime::PermissionError| CommandError::InvalidArgument {
+                    command: "mode",
+                    message: error.to_string(),
+                },
+            ),
+        },
         "compact" => Ok(Command::Compact(argument_text)),
         "diff" => no_argument(Command::Diff),
         "undo" => no_argument(Command::Undo),
@@ -284,19 +303,32 @@ fn suggest(name: &str) -> Option<&'static str> {
         .map(|(_, name)| name)
 }
 
+/// Edit distance in which swapping two neighbouring letters counts as one edit, the
+/// most common typo (`/modle`).
 fn edit_distance(left: &str, right: &str) -> usize {
-    let right: Vec<char> = right.chars().collect();
-    let mut row: Vec<usize> = (0..=right.len()).collect();
-    for (left_index, left_character) in left.chars().take(32).enumerate() {
-        let mut diagonal = row[0];
-        row[0] = left_index + 1;
+    let left: Vec<char> = left.chars().take(32).collect();
+    let right: Vec<char> = right.chars().take(32).collect();
+    let mut before: Vec<usize> = Vec::new();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    for (left_index, left_character) in left.iter().enumerate() {
+        let mut row = vec![left_index + 1; right.len() + 1];
         for (right_index, right_character) in right.iter().enumerate() {
-            let substitution = diagonal + usize::from(left_character != *right_character);
-            diagonal = row[right_index + 1];
-            row[right_index + 1] = substitution.min(diagonal + 1).min(row[right_index] + 1);
+            let substitution =
+                previous[right_index] + usize::from(left_character != right_character);
+            let mut best =
+                substitution.min(previous[right_index + 1] + 1).min(row[right_index] + 1);
+            if left_index > 0
+                && right_index > 0
+                && *left_character == right[right_index - 1]
+                && left[left_index - 1] == *right_character
+            {
+                best = best.min(before[right_index - 1] + 1);
+            }
+            row[right_index + 1] = best;
         }
+        before = std::mem::replace(&mut previous, row);
     }
-    row[right.len()]
+    previous[right.len()]
 }
 
 /// The result of asking the runtime to carry out a command.
@@ -373,6 +405,14 @@ mod tests {
         );
         assert_eq!(parse("/theme light"), Ok(Command::Theme(Some(ThemeName::Light))));
         assert_eq!(parse("/theme"), Ok(Command::Theme(None)));
+        assert_eq!(parse("/mode"), Ok(Command::Mode(None)));
+        assert_eq!(parse("/mode AUTO"), Ok(Command::Mode(Some(PermissionMode::Auto))));
+        assert_eq!(
+            parse("/mode accept-edits"),
+            Ok(Command::Mode(Some(PermissionMode::AcceptEdits)))
+        );
+        let error = parse("/mode reckless").unwrap_err();
+        assert!(error.to_string().contains("expected plan, ask, accept-edits, or auto"), "{error}");
         assert!(matches!(
             parse("/theme neon"),
             Err(CommandError::InvalidArgument { command: "theme", .. })
@@ -391,6 +431,9 @@ mod tests {
             CommandError::Unknown { name: "modle".into(), suggestion: Some("model") }
         );
         assert!(error.to_string().contains("did you mean /model"));
+        assert_eq!(edit_distance("modle", "model"), 1, "a transposition is one edit");
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
         let error = parse("/zzzzzzzz").unwrap_err();
         assert!(error.to_string().contains("/help"));
     }

@@ -14,7 +14,7 @@ use chrono_free::relative_age;
 use crossterm::event::EventStream;
 use futures::StreamExt;
 use harness_core::{Event, ModelPricing, Session, SessionId};
-use harness_runtime::{Agent, RunReport, RuntimeError};
+use harness_runtime::{Agent, PermissionMode, RunReport, RuntimeError};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::{
     io::AsyncReadExt,
@@ -223,6 +223,7 @@ impl Shell {
         state.set_theme(ThemeName::from_env(options.theme));
         state.set_pricing(options.pricing);
         state.set_context_window(options.context_window);
+        state.set_permission_mode(agent.permissions().mode());
         let shell = Self {
             agent,
             options,
@@ -440,6 +441,10 @@ impl Shell {
             Action::OpenSession(id) => self.open_session(id).await,
             Action::Suspend => return Flow::Suspend,
             Action::Redraw => return Flow::Repaint,
+            Action::CycleMode => {
+                let mode = self.agent.permissions().mode().next();
+                self.set_mode(mode);
+            }
         }
         Flow::Continue
     }
@@ -464,6 +469,21 @@ impl Shell {
                 let model = self.state.model().to_owned();
                 self.state.push_notice(NoticeLevel::Info, format!("model: {model}"));
             }
+            Command::Mode(None) => {
+                let mode = self.agent.permissions().mode();
+                self.state.set_permission_mode(mode);
+                self.state.push_notice(
+                    NoticeLevel::Info,
+                    format!("permission mode: {mode} — {}", mode_summary(mode)),
+                );
+            }
+            Command::Mode(Some(mode)) => {
+                self.set_mode(mode);
+                self.state.push_notice(
+                    NoticeLevel::Info,
+                    format!("permission mode: {mode} — {}", mode_summary(mode)),
+                );
+            }
             Command::Copy => self.copy_last_response(),
             Command::Diff => self.spawn_diff(),
             Command::Sessions => self.open_picker().await,
@@ -473,6 +493,13 @@ impl Shell {
             }
         }
         Flow::Continue
+    }
+
+    /// Switches the permission mode. It takes effect immediately, including for a run
+    /// that is already in progress.
+    fn set_mode(&mut self, mode: PermissionMode) {
+        self.agent.permissions().set_mode(mode);
+        self.state.set_permission_mode(mode);
     }
 
     fn copy_last_response(&mut self) {
@@ -613,6 +640,16 @@ impl Shell {
         self.state.switch_session(&session, events);
         self.session = Some(session);
         self.refresh_workspace();
+    }
+}
+
+/// What a permission mode lets the agent do without asking.
+const fn mode_summary(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Plan => "read-only: edits, commands and network calls are refused",
+        PermissionMode::Ask => "reads run freely; everything else asks first",
+        PermissionMode::AcceptEdits => "reads and file edits run freely; commands and network ask",
+        PermissionMode::Auto => "everything runs without asking (deny rules still apply)",
     }
 }
 
@@ -1020,6 +1057,42 @@ mod tests {
         assert_eq!(harness.submit("/quit").await, Flow::Quit);
         assert_eq!(harness.shell.on_action(Action::Suspend).await, Flow::Suspend);
         assert_eq!(harness.shell.on_action(Action::Redraw).await, Flow::Repaint);
+    }
+
+    #[tokio::test]
+    async fn the_permission_mode_follows_the_runtime_and_changes_it() {
+        let mut harness = harness(ScriptedProvider::text("x"), TuiOptions::default()).await;
+        let permissions = harness.shell.agent.permissions().clone();
+        assert_eq!(permissions.mode(), PermissionMode::Auto, "a bare agent allows everything");
+        assert_eq!(harness.shell.state.permission_mode(), PermissionMode::Auto);
+
+        // Shift+Tab walks the cycle and the runtime sees every step.
+        for expected in [
+            PermissionMode::Plan,
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+        ] {
+            assert_eq!(harness.shell.on_action(Action::CycleMode).await, Flow::Continue);
+            assert_eq!(permissions.mode(), expected);
+            assert_eq!(harness.shell.state.permission_mode(), expected);
+        }
+
+        harness.submit("/mode plan").await;
+        assert_eq!(permissions.mode(), PermissionMode::Plan);
+        assert!(harness.notices().pop().unwrap().starts_with("permission mode: plan — read-only"));
+
+        // A change made elsewhere (the host, a hook) is picked up when asked.
+        permissions.set_mode(PermissionMode::AcceptEdits);
+        harness.submit("/mode").await;
+        assert_eq!(harness.shell.state.permission_mode(), PermissionMode::AcceptEdits);
+        assert!(harness.notices().pop().unwrap().starts_with("permission mode: accept-edits"));
+
+        // The mode can be changed while a run is active.
+        harness.submit("go").await;
+        harness.submit("/mode ask").await;
+        assert_eq!(permissions.mode(), PermissionMode::Ask);
+        harness.settle().await;
     }
 
     #[tokio::test]

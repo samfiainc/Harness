@@ -37,6 +37,8 @@ pub(crate) enum Action {
     Suspend,
     /// Clear and repaint the whole screen.
     Redraw,
+    /// Switch to the next permission mode.
+    CycleMode,
 }
 
 pub(crate) fn handle_event(
@@ -253,6 +255,7 @@ fn perform(action: KeyAction, key: KeyEvent, state: &mut AppState, page_height: 
             state.history_next();
         }
         KeyAction::ShowHelp => state.set_overlay(Overlay::Help),
+        KeyAction::CycleMode => return Action::CycleMode,
         KeyAction::LineStart
         | KeyAction::LineEnd
         | KeyAction::WordLeft
@@ -770,6 +773,17 @@ mod tests {
         assert_eq!(*state.overlay(), Overlay::None);
         key(&mut state, KeyCode::F(1));
         assert_eq!(*state.overlay(), Overlay::Help, "F1 works with a draft");
+    }
+
+    #[test]
+    fn shift_tab_asks_the_shell_to_cycle_the_permission_mode() {
+        let (_, mut state, _) = setup();
+        assert_eq!(press(&mut state, KeyCode::BackTab, KeyModifiers::SHIFT), Action::CycleMode);
+        state.begin_run();
+        assert_eq!(key(&mut state, KeyCode::BackTab), Action::CycleMode, "also during a run");
+        type_text(&mut state, "/th");
+        assert_eq!(key(&mut state, KeyCode::BackTab), Action::CycleMode);
+        assert_eq!(state.input().value(), "/th", "the draft is untouched");
     }
 
     #[test]

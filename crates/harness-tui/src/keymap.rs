@@ -225,6 +225,7 @@ pub(crate) enum KeyAction {
     Backspace,
     Delete,
     ShowHelp,
+    CycleMode,
     // Completion popup.
     CompletionPrevious,
     CompletionNext,
@@ -335,6 +336,12 @@ pub(crate) const BINDINGS: &[Binding] = &[
         KeyAction::DeleteOrQuit,
         "quit when the prompt is empty; otherwise delete forward",
     ),
+    bind(
+        Prompt,
+        &[any(BackTab)],
+        KeyAction::CycleMode,
+        "cycle the permission mode: plan, ask, accept-edits, auto",
+    ),
     bind(Prompt, &[ctrl('o')], KeyAction::ToggleTools, "expand or collapse all tool output"),
     bind(Prompt, &[ctrl('t')], KeyAction::ToggleThinking, "show or hide the model's thinking"),
     bind(Prompt, &[any(Up)], KeyAction::LineUp, "previous line; at the first line, older prompt"),
@@ -438,7 +445,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
 pub(crate) const MOUSE_HELP: &[(&str, &str)] = &[
     ("wheel", "scroll the transcript"),
     ("click a tool card", "expand or collapse it"),
-    ("Shift+drag", "select text natively (Option+drag in iTerm2, Terminal.app)"),
+    ("Shift+drag", "select text natively (Option+drag on macOS)"),
 ];
 
 /// The action bound to `key` in `context`, if any.

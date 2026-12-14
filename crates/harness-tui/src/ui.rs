@@ -298,6 +298,11 @@ fn draw_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     right.extend(status_cost(state));
     let right = right.join(" · ");
 
+    let mode = state.permission_mode();
+    let mode_label = format!(" {mode} ");
+    let mode_style =
+        if mode == harness_runtime::PermissionMode::Auto { theme.mode_auto } else { theme.mode };
+    let mode_width = display_width(&mode_label);
     let mut left = vec![state.model().to_owned(), state.session_id().short()];
     let mut location = short_path(state.workspace());
     if let Some(branch) = state.git_branch() {
@@ -307,17 +312,21 @@ fn draw_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     let left = left.join(" · ");
 
     let right_width = display_width(&right);
-    let line = if right_width + 4 > width {
-        Line::styled(text::truncate(&left, width.saturating_sub(1)), theme.status_bar)
+    // The mode always leads: it decides what the agent may do unasked.
+    let mut spans = vec![Span::styled(text::truncate(&mode_label, width), mode_style)];
+    if mode_width + right_width + 5 > width {
+        let left = text::truncate(&left, width.saturating_sub(mode_width + 1));
+        if !left.is_empty() {
+            spans.push(Span::styled(format!(" {left}"), theme.status_bar));
+        }
     } else {
-        let left = text::truncate(&left, width - right_width - 3);
-        let gap = width - 1 - display_width(&left) - right_width;
-        Line::from(vec![
-            Span::styled(format!(" {left}"), theme.status_bar),
-            Span::raw(" ".repeat(gap.saturating_sub(1))),
-            Span::styled(right, theme.status_bar),
-        ])
-    };
+        let left = text::truncate(&left, width - mode_width - right_width - 3);
+        let gap = width - mode_width - 1 - display_width(&left) - right_width;
+        spans.push(Span::styled(format!(" {left}"), theme.status_bar));
+        spans.push(Span::raw(" ".repeat(gap.saturating_sub(1))));
+        spans.push(Span::styled(right, theme.status_bar));
+    }
+    let line = Line::from(spans);
     frame.render_widget(Paragraph::new(line), area);
 }
 
@@ -760,6 +769,38 @@ mod tests {
         assert!(rows[15].contains("mock-model"), "{rows:#?}");
         assert!(rows[15].contains("projects/harness (main)"));
         assert!(rows[15].ends_with("↑0 ↓0"));
+    }
+
+    #[test]
+    fn the_status_bar_leads_with_the_permission_mode_and_marks_auto() {
+        use harness_runtime::PermissionMode;
+        let (_, mut state) = state();
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        let mut view = TranscriptView::new();
+        let mut styles = Vec::new();
+        for mode in PermissionMode::ALL {
+            state.set_permission_mode(mode);
+            terminal
+                .draw(|frame| {
+                    draw(frame, &mut state, &mut view);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row: String = (0..80).map(|column| buffer[(column, 9)].symbol()).collect();
+            assert!(row.starts_with(&format!(" {mode}  mock-model")), "{row}");
+            styles.push(buffer[(1, 9)].style());
+        }
+        let theme = Theme::default();
+        assert_eq!(styles[3].bg, theme.mode_auto.bg, "auto has its own colour");
+        assert_ne!(styles[3], styles[1]);
+        assert_eq!(styles[0], styles[1], "the other modes share one");
+
+        // Even a narrow status bar keeps the mode.
+        state.set_permission_mode(PermissionMode::AcceptEdits);
+        for width in [8, 14, 20] {
+            let rows = screen(&mut state, width, 5);
+            assert!(rows[4].starts_with(" accept"), "{width}: {rows:?}");
+        }
     }
 
     #[test]

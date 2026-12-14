@@ -15,6 +15,7 @@ use harness_core::{
     Event, EventKind, FinishReason, Message, MessageId, ModelPricing, Role, RunCost, Session,
     SessionId, ToolCallId, Usage,
 };
+use harness_runtime::PermissionMode;
 use serde_json::Value;
 
 use crate::{
@@ -256,6 +257,7 @@ pub struct AppState {
     workspace: PathBuf,
     model: String,
     git_branch: Option<String>,
+    permission_mode: PermissionMode,
 
     transcript: Vec<TranscriptEntry>,
     revisions: Vec<u64>,
@@ -301,6 +303,7 @@ impl AppState {
             workspace: session.workspace.clone(),
             model: session.model.clone(),
             git_branch: None,
+            permission_mode: PermissionMode::default(),
             transcript: Vec::new(),
             revisions: Vec::new(),
             next_revision: 1,
@@ -361,6 +364,7 @@ impl AppState {
         next.files = Arc::clone(&self.files);
         next.pricing = self.pricing;
         next.context_window = self.context_window;
+        next.permission_mode = self.permission_mode;
         next.clock = self.clock;
         next.show_thinking = self.show_thinking;
         next.expand_tools = self.expand_tools;
@@ -946,6 +950,18 @@ impl AppState {
 
     pub fn set_git_branch(&mut self, branch: Option<String>) {
         self.git_branch = branch;
+    }
+
+    /// Records the permission mode for display. The runtime's
+    /// [`Permissions`](harness_runtime::Permissions) remain the source of truth; the
+    /// shell copies the mode here whenever it changes.
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        self.permission_mode = mode;
+    }
+
+    #[must_use]
+    pub const fn permission_mode(&self) -> PermissionMode {
+        self.permission_mode
     }
 
     pub fn toggle_thinking(&mut self) {
