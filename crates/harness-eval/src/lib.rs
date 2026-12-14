@@ -1,9 +1,22 @@
-//! Deterministic evaluation manifests, runs, verdicts, and paired comparisons.
+//! Evaluation infrastructure for Harness.
 //!
-//! This crate is independent of the agent runtime. Scripts invoke executables
-//! directly, run serially in manifest order, and persist their output as
-//! artifacts. Reports contain no timestamps or random identifiers so identical
-//! scripted inputs produce identical JSON.
+//! Two layers live here, both independent of the agent runtime:
+//!
+//! * **Agent task suites** (the main one). A [`Suite`] of [`TaskSpec`]s is
+//!   run by [`run_suite`] against an [`EvalAgent`]: N attempts per task with
+//!   bounded parallelism, an isolated workspace and a deadline per attempt,
+//!   resumable runs, and durable per-attempt artifacts. [`Verifier`]s decide
+//!   success after the agent has finished. Results aggregate into
+//!   [`SuiteResults`] (`results.json`) and [`render_report`] (`REPORT.md`),
+//!   and [`compare_results`] compares two runs pairwise.
+//! * **Scripted command evaluations** (the original one):
+//!   [`EvaluationManifest`] and [`EvaluationRunner`] run fixed command
+//!   scripts serially, and [`PairedComparisonRecord`] pairs independently
+//!   written verdicts. Those reports contain no timestamps or random
+//!   identifiers, so identical inputs produce identical JSON.
+//!
+//! The crate measures; it does not ship measurements. See the README for how
+//! to connect an agent and what the numbers do and do not mean.
 
 #![forbid(unsafe_code)]
 
