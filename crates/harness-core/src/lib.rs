@@ -7,6 +7,7 @@
 
 mod config;
 mod effect;
+mod cost;
 mod event;
 mod id;
 mod message;
@@ -20,6 +21,7 @@ pub use effect::{
     NetworkDestination, NetworkEffect, NetworkProtocol, ParseEffectFingerprintError,
     PreparedEffect, ProcessEffect,
 };
+pub use cost::{Cost, MICROS_PER_MINOR_UNIT, ModelPricing, RunCost, TOKENS_PER_PRICE_UNIT};
 pub use event::{Event, EventKind, FinishReason};
 pub use id::{EventId, MessageId, RunId, SessionId, TaskId, ToolCallId};
 pub use message::{ContentPart, Message, Role};
