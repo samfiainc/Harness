@@ -14,6 +14,7 @@ mod scheduler;
 mod recovery;
 mod replay;
 mod policy;
+mod migration;
 mod store;
 mod verify;
 
@@ -47,6 +48,9 @@ pub use replay::{
 pub use policy::{
     ArgvMatcher, CommandEffect, EffectMatcher, EffectRequest, NetworkEffect, NetworkMatcher,
     PathAccess, PathEffect, PathMatcher, Policy, PolicyDecision, PolicyError, PolicyRule,
+pub use migration::{
+    CURRENT_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION, MigrationError, MigrationReport, VersionError,
+    detect_schema_version, migrate_events_file, migrate_session_file,
 };
 pub use store::{SessionStore, SessionSummary, StoreError};
 pub use verify::{
