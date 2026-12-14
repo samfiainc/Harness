@@ -187,6 +187,31 @@ async fn sub_agents_obey_the_parents_permissions() {
 }
 
 #[tokio::test]
+async fn sub_agents_obey_permissions_configured_after_delegation_was_enabled() {
+    let temp = tempdir().unwrap();
+    let provider = Script::new([
+        calls([task("general", "Create new.txt")]),
+        calls([ToolCall::new("write_file", json!({"path": "new.txt", "content": "x"}))]),
+        text_response("I was not permitted to write.", Usage::default()),
+        text_response("Could not do it.", Usage::default()),
+    ]);
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    )
+    .with_subagents(builtin_subagents())
+    .with_permissions(Permissions::new(PermissionMode::Ask));
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    agent.run(&mut session, "go", CancellationToken::new()).await.unwrap();
+    assert!(!temp.path().join("new.txt").exists(), "the builder order must not matter");
+    let child_saw = provider.requests()[2].messages.last().unwrap().text();
+    assert!(child_saw.contains("Permission denied"), "{child_saw}");
+}
+
+#[tokio::test]
 async fn invalid_delegations_are_reported_to_the_model() {
     let temp = tempdir().unwrap();
     let provider = Script::new([

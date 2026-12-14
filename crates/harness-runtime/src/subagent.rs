@@ -292,6 +292,10 @@ impl Agent {
     /// requested in one turn run concurrently; each sub-agent's own tool calls
     /// are still individually gated by the shared permissions.
     ///
+    /// Sub-agents inherit this agent's permissions, approval handler, hooks,
+    /// and context settings as they are when a run starts, whether those were
+    /// configured before or after this call.
+    ///
     /// # Panics
     /// If the agent already has a tool named `task`.
     #[must_use]
@@ -299,9 +303,21 @@ impl Agent {
         if types.is_empty() {
             return self;
         }
-        let template = self.clone();
-        let mut tools = self.tools().subset(|_, _| true);
-        tools.register(TaskTool::new(template, types)).expect("an agent has at most one task tool");
+        assert!(!self.tools().contains(TASK_TOOL), "an agent has at most one task tool");
+        self.set_subagent_types(Some(Arc::new(types)));
+        self.install_task_tool()
+    }
+
+    /// (Re)build the `task` tool from this agent's current configuration.
+    pub(crate) fn install_task_tool(mut self) -> Self {
+        let Some(types) = self.subagent_types().cloned() else { return self };
+        let mut tools = self.tools().subset(|name, _| name != TASK_TOOL);
+        let mut template = self.clone();
+        template.replace_tools(tools.subset(|_, _| true));
+        template.set_subagent_types(None);
+        tools
+            .register(TaskTool { template, types })
+            .expect("the previous task tool was just removed");
         tools.classify(ToolKind::Read, &[TASK_TOOL]);
         self.replace_tools(tools);
         self

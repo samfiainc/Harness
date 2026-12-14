@@ -25,7 +25,7 @@ use tracing::{debug, instrument, warn};
 use crate::{
     ApprovalHandler, ApprovalRequest, ApprovalResponse, ContextSettings, PermissionMode,
     PermissionOutcome, Permissions, PromptContext, PromptGate, RunHooks, RuntimeError,
-    SessionStore, Steering, ToolGate, build_system_prompt, call_subject,
+    SessionStore, Steering, SubagentType, ToolGate, build_system_prompt, call_subject,
     context::{Maintenance, ModelView},
     hooks::ChainedHooks,
 };
@@ -73,6 +73,8 @@ pub struct Agent {
     /// Sub-agent runs in flight and the tokens they spent, keyed by the
     /// parent session that should account for them.
     delegations: Arc<Delegations>,
+    /// The sub-agent types behind this agent's `task` tool, if it has one.
+    subagents: Option<Arc<Vec<SubagentType>>>,
 }
 
 impl Agent {
@@ -98,6 +100,7 @@ impl Agent {
             repository_instructions: true,
             context: None,
             delegations: Arc::default(),
+            subagents: None,
         }
     }
 
@@ -115,7 +118,7 @@ impl Agent {
     #[must_use]
     pub fn with_permissions(mut self, permissions: Permissions) -> Self {
         self.permissions = permissions;
-        self
+        self.refresh_subagents()
     }
 
     /// Ask `handler` whenever permissions require approval. Without a handler
@@ -123,7 +126,7 @@ impl Agent {
     #[must_use]
     pub fn with_approval_handler(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
         self.approvals = Some(handler);
-        self
+        self.refresh_subagents()
     }
 
     /// Run `hooks` at the lifecycle points of every run. Calling this more
@@ -134,7 +137,7 @@ impl Agent {
             Some(existing) => Arc::new(ChainedHooks(vec![existing, hooks])),
             None => hooks,
         });
-        self
+        self.refresh_subagents()
     }
 
     /// The live permission state, shared with every clone of this agent.
@@ -160,7 +163,7 @@ impl Agent {
     #[must_use]
     pub fn with_context(mut self, settings: ContextSettings) -> Self {
         self.context = Some(settings);
-        self
+        self.refresh_subagents()
     }
 
     /// Turn the built-in discovery of repository instruction files on or off.
@@ -169,7 +172,7 @@ impl Agent {
     #[must_use]
     pub fn with_repository_instructions(mut self, enabled: bool) -> Self {
         self.repository_instructions = enabled;
-        self
+        self.refresh_subagents()
     }
 
     #[must_use]
@@ -214,6 +217,8 @@ impl Agent {
             checkpoint_root: None,
             approvals: self.approvals.clone().filter(|handler| handler.serves_subagents()),
             prompt_sections: Arc::new(Vec::new()),
+            // Derived agents cannot delegate further.
+            subagents: None,
             ..self.clone()
         }
     }
@@ -224,6 +229,20 @@ impl Agent {
 
     pub(crate) fn replace_tools(&mut self, tools: ToolRegistry) {
         self.tools = Arc::new(tools);
+    }
+
+    pub(crate) fn subagent_types(&self) -> Option<&Arc<Vec<SubagentType>>> {
+        self.subagents.as_ref()
+    }
+
+    pub(crate) fn set_subagent_types(&mut self, types: Option<Arc<Vec<SubagentType>>>) {
+        self.subagents = types;
+    }
+
+    /// Rebuild the `task` tool after a setting sub-agents inherit changed, so
+    /// they never run with what the agent had when delegation was enabled.
+    fn refresh_subagents(self) -> Self {
+        if self.subagents.is_some() { self.install_task_tool() } else { self }
     }
 
     /// Announce a sub-agent run made on behalf of `parent`. The returned
