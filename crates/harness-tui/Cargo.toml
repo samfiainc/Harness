@@ -1,0 +1,24 @@
+[package]
+name = "harness-tui"
+description = "Interactive Ratatui frontend for Harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+harness-provider = { path = "../harness-provider" }
+harness-runtime = { path = "../harness-runtime" }
+harness-tools = { path = "../harness-tools" }
+anyhow.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+futures.workspace = true
+ratatui.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+unicode-width.workspace = true
