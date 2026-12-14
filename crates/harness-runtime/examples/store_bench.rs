@@ -142,6 +142,14 @@ async fn bench_snapshot(root: &Path, repetitions: u64) {
     .len();
     println!("  after  (FileSessionStore) {}, {after_len} bytes", per_op(after, repetitions));
 
+    // The floor: the same save for a session with no transcript at all.
+    let empty = Session::new("/workspace/project".into(), "mock");
+    let started = Instant::now();
+    for _ in 0..repetitions {
+        store.save(&empty).await.unwrap();
+    }
+    println!("  empty session, for scale  {}", per_op(started.elapsed(), repetitions));
+
     let started = Instant::now();
     for _ in 0..repetitions {
         std::hint::black_box(serde_json::to_vec_pretty(&session).unwrap());

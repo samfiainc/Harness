@@ -186,7 +186,9 @@ impl FileSessionStore {
 impl SessionStore for FileSessionStore {
     async fn save(&self, session: &Session) -> Result<(), StoreError> {
         let directory = self.session_dir(session.id);
-        let mut bytes = serde_json::to_vec_pretty(session)?;
+        // Compact JSON: the snapshot is rewritten in full after every durable
+        // event, and indentation is a fifth of a pretty-printed transcript.
+        let mut bytes = serde_json::to_vec(session)?;
         bytes.push(b'\n');
         let summary = SessionSummary::from(session);
         blocking(move || {
@@ -339,7 +341,9 @@ pub(crate) fn write_atomic(
             File::create(&temporary).map_err(|error| StoreError::io(&temporary, error))?;
         file.write_all(bytes).map_err(|error| StoreError::io(&temporary, error))?;
         if durability == Durability::Synced {
-            file.sync_all().map_err(|error| StoreError::io(&temporary, error))?;
+            // Data and the size needed to read it back; a new file has no
+            // other metadata worth a second journal write.
+            file.sync_data().map_err(|error| StoreError::io(&temporary, error))?;
         }
         // Taken from the handle, so it describes these bytes even if another
         // writer replaces the file right after the rename.
