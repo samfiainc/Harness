@@ -349,3 +349,266 @@ fn hostile_text_is_neutralised_everywhere_it_can_appear() {
     assert_cells_are_inert(&screen, "prompt");
     assert!(rows.join("\n").contains("safe"), "the readable part is still shown");
 }
+
+/// A session that exercises every kind of transcript entry and both pinned panels.
+fn busy_state() -> (Session, AppState) {
+    let session = Session::new("/home/dev/acme".into(), "claude-sonnet");
+    let task = ToolCall::new(
+        "task",
+        json!({"agent": "explore", "description": "Map the parser", "prompt": "Read src/parse.rs"}),
+    );
+    let mut task_result =
+        ToolResult::success(task.id.clone(), "## Findings\n\n- `parse_range` is off by one\n");
+    task_result.structured = json!({"agent": "explore", "steps": 4, "usage": {"input_tokens": 2100, "output_tokens": 90}});
+    let todo = ToolCall::new("todo_write", json!({"todos": []}));
+    let mut todo_result = ToolResult::success(todo.id.clone(), "Todos");
+    todo_result.structured = json!({"todos": [
+        {"id": "1", "content": "Read the parser", "status": "completed"},
+        {"id": "2", "content": "Fix the 界 range bug 👨\u{200d}👩\u{200d}👧", "status": "in_progress"},
+        {"id": "3", "content": "Run the tests", "status": "pending"},
+    ]});
+    let running = ToolCall::new("run_command", json!({"command": "cargo", "args": ["test"]}));
+    let mut hook = Message::user("Remember to run cargo fmt.");
+    hook.metadata = json!({"source": "hook"});
+    let mut summary = Message::user("## Goals\n\nFix the parser.");
+    summary.metadata = json!({"compaction": {"kept_from": null}});
+    let kinds = vec![
+        EventKind::RunStarted { model: "claude-sonnet".into() },
+        EventKind::Message(Message::user("Fix the range parser — שלום, مرحبا, 界, e\u{301}.")),
+        EventKind::Message(hook),
+        EventKind::ToolCallStarted(task.clone()),
+        EventKind::ToolCallFinished(task_result),
+        EventKind::ToolCallStarted(todo.clone()),
+        EventKind::ToolCallFinished(todo_result),
+        EventKind::Message(summary),
+        EventKind::Warning { message: "context compacted: 12 earlier messages summarised".into() },
+        EventKind::Message(Message::assistant(
+            "Done:\n\n```rust\nlet end = start + len;\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        )),
+        EventKind::Warning { message: "the provider is rate limiting requests".into() },
+        EventKind::ToolCallStarted(running),
+    ];
+    let mut state = AppState::new(&session);
+    for (index, kind) in kinds.into_iter().enumerate() {
+        state.apply(Event::new(session.id, index as u64 + 1, kind));
+    }
+    state.set_context_window(Some(200_000));
+    state.set_git_branch(Some("fix/range".into()));
+    (session, state)
+}
+
+/// Draws `state` at every size up to the given bounds, reusing one terminal the way a
+/// real resize does, and checks the cursor always lands inside the screen.
+fn draw_at_every_size(state: &mut AppState, max_width: u16, max_height: u16, context: &str) {
+    let mut screen = Screen::new(1, 1);
+    for width in 0..=max_width {
+        for height in 0..=max_height {
+            screen.terminal.backend_mut().resize(width, height);
+            let mut cursor = None;
+            screen
+                .terminal
+                .draw(|frame| {
+                    cursor = draw(frame, state, &mut screen.view);
+                })
+                .unwrap();
+            if let Some(cursor) = cursor {
+                assert!(
+                    cursor.x < width && cursor.y < height,
+                    "{context} at {width}x{height}: cursor {cursor:?} is off screen"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_mode_of_the_interface_survives_every_small_and_zero_size() {
+    use harness_tui::{Overlay, SessionChoice, SessionPicker};
+    let (session, mut state) = busy_state();
+    type Setup = Box<dyn Fn(&mut AppState)>;
+    let variants: Vec<(&str, Setup)> = vec![
+        ("running", Box::new(|_| {})),
+        ("collapsed tasks", Box::new(AppState::toggle_todos)),
+        (
+            "thinking and tools expanded",
+            Box::new(|state| {
+                state.toggle_thinking();
+                state.toggle_tool_expansion();
+            }),
+        ),
+        (
+            "completion popup",
+            Box::new(|state| {
+                state.input_mut().set("/");
+                state.refresh_completion();
+            }),
+        ),
+        (
+            "multi-line draft",
+            Box::new(|state| {
+                state.dismiss_completion();
+                state.input_mut().set(&"a long line of draft text 界 \n".repeat(30));
+            }),
+        ),
+        (
+            "history search",
+            Box::new(|state| {
+                state.set_history(harness_tui::PromptHistory::from_entries(
+                    ["earlier prompt\nwith two lines".to_owned()],
+                    10,
+                ));
+                state.start_history_search();
+                state.update_history_search(|search, history| search.push('e', history));
+            }),
+        ),
+        (
+            "help",
+            Box::new(|state| {
+                state.cancel_history_search();
+                state.set_overlay(Overlay::Help);
+                state.scroll_help(7);
+            }),
+        ),
+        (
+            "session picker",
+            Box::new(move |state| {
+                let choices = (0..40)
+                    .map(|n| SessionChoice {
+                        id: session.id,
+                        title: format!("Session {n} 界"),
+                        detail: "2h ago · 4 msgs".into(),
+                    })
+                    .collect();
+                state.set_overlay(Overlay::Sessions(SessionPicker::new(choices)));
+            }),
+        ),
+        (
+            "no colour",
+            Box::new(|state| {
+                state.set_overlay(Overlay::None);
+                state.set_theme(ThemeName::NoColor);
+            }),
+        ),
+        ("scrolled up", Box::new(|state| state.scroll_mut().top())),
+    ];
+    for (name, apply) in variants {
+        apply(&mut state);
+        draw_at_every_size(&mut state, 26, 14, name);
+    }
+
+    // An approval on top of everything, with feedback being typed.
+    let call = ToolCall::new("write_file", json!({"path": "a.rs", "content": "x\n".repeat(50)}));
+    let next = state.last_sequence() + 1;
+    state.apply(Event::new(state.session_id(), next, EventKind::ToolCallStarted(call.clone())));
+    state.apply(Event::new(
+        state.session_id(),
+        next + 1,
+        EventKind::ApprovalRequested { call_id: call.id, reason: "writes a new file".repeat(20) },
+    ));
+    draw_at_every_size(&mut state, 26, 14, "approval");
+    state.approval_mut().unwrap().choose(3);
+    state.approval_mut().unwrap().feedback_mut().unwrap().insert_str(&"no ".repeat(100));
+    draw_at_every_size(&mut state, 26, 14, "approval feedback");
+}
+
+#[test]
+fn a_resize_storm_through_the_whole_interface_keeps_every_frame_consistent() {
+    let (_, mut state) = busy_state();
+    let mut screen = Screen::new(80, 24);
+    let expected = screen.draw(&mut state);
+    // A deterministic walk through sizes, including nothing at all and a single cell.
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |limit: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % limit) as u16
+    };
+    for step in 0..600 {
+        let (width, height) = match step % 50 {
+            0 => (0, 0),
+            1 => (1, 1),
+            2 => (0, next(40)),
+            3 => (next(200), 0),
+            _ => (next(220), next(70)),
+        };
+        screen.terminal.backend_mut().resize(width, height);
+        let rows = screen.draw(&mut state);
+        assert_eq!(rows.len(), usize::from(height));
+        if height >= 4 && width >= 40 {
+            let status = rows.last().unwrap();
+            assert!(status.starts_with(" ask  claude-sonnet"), "{width}x{height}: {status:?}");
+        }
+    }
+    // Back at the original size the screen is exactly what it was before the storm.
+    screen.terminal.backend_mut().resize(80, 24);
+    assert_eq!(screen.draw(&mut state), expected);
+}
+
+#[test]
+fn replacement_characters_noncharacters_and_megabyte_lines_render_within_bounds() {
+    let session = Session::new("/w".into(), "mock");
+    // What lossy decoding and broken tools produce: U+FFFD runs, noncharacters,
+    // private-use and unassigned code points, lone combining marks, variation
+    // selectors, C1 controls, and a NUL-riddled binary dump.
+    let odd = [
+        "\u{fffd}\u{fffd}\u{fffd} half a \u{fffd}rune",
+        "\u{ffff}\u{fffe}\u{10ffff}\u{1fffe} noncharacters",
+        "\u{e000}\u{f8ff}\u{100000} private use \u{378}\u{e01ef} unassigned",
+        "\u{301}\u{302}\u{303} marks first, then ️\u{fe0f}\u{fe0e} selectors",
+        "c1 \u{80}\u{85}\u{9f}\u{9b}31m and nul \u{0}\u{0}\u{1}\u{2} bytes",
+        "\u{1f1e6} lone regional indicator, \u{200d}\u{200d} lone joiners, \u{d7ff}",
+        "ȧ̷̛͓b̶̼̈́c̴̱͝ zalgo e\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}",
+    ];
+    let megabyte_line = "0123456789abcdef".repeat(65_536);
+    let mut state = AppState::new(&session);
+    let mut sequence = 0;
+    let mut apply = |state: &mut AppState, kind| {
+        sequence += 1;
+        state.apply(Event::new(session.id, sequence, kind));
+    };
+    for text in odd.iter().copied().chain([megabyte_line.as_str()]) {
+        apply(&mut state, EventKind::Message(Message::user(text)));
+        apply(&mut state, EventKind::Message(Message::assistant(format!("**{text}** `{text}`"))));
+        let call = ToolCall::new("run_command", json!({"command": text}));
+        apply(&mut state, EventKind::ToolCallStarted(call.clone()));
+        apply(&mut state, EventKind::ToolCallFinished(ToolResult::success(call.id, text)));
+        apply(&mut state, EventKind::Warning { message: text.into() });
+    }
+    assert_eq!(megabyte_line.len(), 1024 * 1024);
+
+    for (width, height) in [(120, 40), (64, 16)] {
+        let mut screen = Screen::new(width, height);
+        for position in 0..6 {
+            match position {
+                0 => state.scroll_mut().top(),
+                5 => state.scroll_mut().bottom(),
+                _ => state.scroll_mut().down(usize::from(height) * 3),
+            }
+            let rows = screen.draw(&mut state);
+            assert_cells_are_inert(&screen, &format!("{width}x{height} at step {position}"));
+            assert_eq!(rows.len(), usize::from(height));
+        }
+        while screen.view.is_settling() {
+            screen.draw(&mut state);
+        }
+    }
+    // The megabyte of tool output is a small card, not thousands of rows: page up from
+    // the end (past the megabyte notice, which is capped at 16 KiB) until it shows.
+    state.scroll_mut().bottom();
+    let mut screen = Screen::new(120, 40);
+    let mut card = None;
+    for _ in 0..40 {
+        let rows = screen.draw(&mut state);
+        if let Some(header) = rows.iter().position(|row| row.starts_with("$ run_command 0123"))
+            && header + 5 < rows.len()
+        {
+            card = Some(rows[header..header + 5].to_vec());
+            break;
+        }
+        state.scroll_mut().up(20);
+    }
+    let card = card.expect("the megabyte tool card was not found near the end");
+    assert!(card[3].ends_with("more characters on this line"), "{card:#?}");
+    assert_eq!(card[4], "    … output truncated", "the state keeps 256 KiB and says so");
+}
