@@ -699,6 +699,14 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+name = "harness-eval"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
