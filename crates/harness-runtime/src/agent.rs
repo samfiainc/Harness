@@ -7,7 +7,7 @@ use harness_core::{
     SessionStatus, ToolCall, Usage,
 };
 use harness_provider::{CompletionRequest, ModelProvider, StopReason, StreamEvent};
-use harness_tools::{ToolContext, ToolRegistry, Workspace};
+use harness_tools::{Checkpoint, ToolContext, ToolRegistry, Workspace};
 use serde_json::json;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +24,7 @@ pub struct RunReport {
     pub usage: Usage,
     pub steps: usize,
     pub response: String,
+    pub checkpoint_id: Option<RunId>,
 }
 
 #[derive(Clone)]
@@ -33,6 +34,7 @@ pub struct Agent {
     tools: Arc<ToolRegistry>,
     config: RuntimeConfig,
     events: broadcast::Sender<Event>,
+    checkpoint_root: Option<PathBuf>,
 }
 
 impl Agent {
@@ -44,7 +46,13 @@ impl Agent {
         config: RuntimeConfig,
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        Self { provider, store, tools: Arc::new(tools), config, events }
+        Self { provider, store, tools: Arc::new(tools), config, events, checkpoint_root: None }
+    }
+
+    #[must_use]
+    pub fn with_checkpoint_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.checkpoint_root = Some(root.into());
+        self
     }
 
     #[must_use]
@@ -88,6 +96,14 @@ impl Agent {
         let prompt = prompt.into();
         let workspace = Workspace::new(&session.workspace)
             .map_err(|error| RuntimeError::Workspace(error.to_string()))?;
+        let checkpoint = match &self.checkpoint_root {
+            Some(root) => Some(
+                Checkpoint::create(root, workspace.clone(), run_id)
+                    .await
+                    .map_err(|error| RuntimeError::Checkpoint(error.to_string()))?,
+            ),
+            None => None,
+        };
         self.emit(
             session,
             Some(run_id),
@@ -147,6 +163,7 @@ impl Agent {
                 context.cancellation = cancellation.clone();
                 context.timeout = self.config.tool_timeout();
                 context.max_output_bytes = self.config.max_tool_output_bytes;
+                context.checkpoint = checkpoint.clone();
                 let result = self.tools.execute(call.clone(), context).await;
                 let tool_message = tool_result_message(&call, &result);
                 self.emit(session, Some(run_id), EventKind::ToolCallFinished(result)).await?;
@@ -256,7 +273,14 @@ impl Agent {
         response: String,
     ) -> Result<RunReport, RuntimeError> {
         self.emit(session, Some(run_id), EventKind::RunFinished { reason, usage }).await?;
-        Ok(RunReport { run_id, reason, usage, steps, response })
+        Ok(RunReport {
+            run_id,
+            reason,
+            usage,
+            steps,
+            response,
+            checkpoint_id: self.checkpoint_root.as_ref().map(|_| run_id),
+        })
     }
 
     async fn cancelled(

@@ -13,6 +13,8 @@ pub enum RuntimeError {
     InvalidState(harness_core::SessionStatus),
     #[error("invalid workspace: {0}")]
     Workspace(String),
+    #[error("checkpoint failed: {0}")]
+    Checkpoint(String),
     #[error("provider protocol error: {0}")]
     Protocol(String),
     #[error("run cancelled")]

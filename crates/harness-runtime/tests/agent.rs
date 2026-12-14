@@ -10,7 +10,7 @@ use harness_provider::{
     StreamEvent, text_response,
 };
 use harness_runtime::{Agent, MemoryStore, RuntimeError, SessionStore};
-use harness_tools::{ToolRegistry, standard_registry};
+use harness_tools::{Checkpoint, ToolRegistry, Workspace, standard_registry};
 use serde_json::json;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
@@ -86,6 +86,51 @@ async fn max_steps_has_a_terminal_report() {
     assert_eq!(report.reason, FinishReason::MaxSteps);
     assert_eq!(report.steps, 1);
     assert!(session.messages[2].text().contains("unknown tool"));
+}
+
+#[tokio::test]
+async fn run_checkpoint_restores_agent_writes() {
+    let workspace = tempdir().unwrap();
+    let checkpoints = tempdir().unwrap();
+    tokio::fs::write(workspace.path().join("file.txt"), "original").await.unwrap();
+    let provider = Arc::new(ScriptedProvider::new([
+        vec![
+            StreamEvent::ToolCall(ToolCall::new(
+                "write_file",
+                json!({"path":"file.txt","content":"agent edit"}),
+            )),
+            StreamEvent::Done(StopReason::ToolUse),
+        ],
+        text_response("Edited.", Usage::default()),
+    ]));
+    let agent = Agent::new(
+        provider,
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    )
+    .with_checkpoint_root(checkpoints.path());
+    let mut session = agent.create_session(workspace.path().to_path_buf()).await.unwrap();
+
+    let report = agent.run(&mut session, "Edit the file", CancellationToken::new()).await.unwrap();
+    assert_eq!(
+        tokio::fs::read_to_string(workspace.path().join("file.txt")).await.unwrap(),
+        "agent edit"
+    );
+    let id = report.checkpoint_id.unwrap();
+    let restored = Checkpoint::restore(
+        checkpoints.path(),
+        &Workspace::new(workspace.path()).unwrap(),
+        id,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.restored, vec!["file.txt"]);
+    assert_eq!(
+        tokio::fs::read_to_string(workspace.path().join("file.txt")).await.unwrap(),
+        "original"
+    );
 }
 
 struct PendingProvider;

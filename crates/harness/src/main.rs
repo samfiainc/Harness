@@ -1,11 +1,16 @@
-use std::{io::Write, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use harness_core::{Event, EventKind, RuntimeConfig, SessionId};
+use harness_core::{Event, EventKind, RunId, RuntimeConfig, SessionId};
 use harness_provider::{AnthropicProvider, ModelProvider, OpenAiProvider, ScriptedProvider};
 use harness_runtime::{Agent, FileSessionStore, RunReport, SessionStore};
-use harness_tools::standard_registry;
+use harness_tools::{Checkpoint, Workspace, standard_registry};
 use serde_json::json;
 use tokio::{signal, sync::broadcast::error::RecvError};
 use tokio_util::sync::CancellationToken;
@@ -38,6 +43,15 @@ enum Command {
     Sessions,
     /// Display a saved session transcript.
     Show { session: SessionId },
+    /// List per-run file checkpoints for this workspace.
+    Checkpoints,
+    /// Restore files changed by a run, refusing later edits unless forced.
+    Rollback {
+        checkpoint: RunId,
+        /// Overwrite changes made after the agent run.
+        #[arg(long)]
+        force: bool,
+    },
     /// Check local workspace, storage, and provider configuration.
     Doctor,
 }
@@ -61,6 +75,9 @@ struct RunArgs {
     /// Maximum tokens requested per model completion.
     #[arg(long)]
     max_output_tokens: Option<u32>,
+    /// Disable the automatic per-run file checkpoint.
+    #[arg(long)]
+    no_checkpoint: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -91,14 +108,23 @@ async fn execute(cli: Cli) -> Result<()> {
             .with_context(|| format!("open session store at {}", data_dir.display()))?,
     );
     match &cli.command {
-        Command::Run(args) => run(&cli, store, args.clone()).await,
+        Command::Run(args) => run(&cli, store, args.clone(), &data_dir).await,
         Command::Sessions => sessions(&cli, store).await,
         Command::Show { session } => show(&cli, store, *session).await,
+        Command::Checkpoints => checkpoints(&cli, &data_dir).await,
+        Command::Rollback { checkpoint, force } => {
+            rollback(&cli, &data_dir, *checkpoint, *force).await
+        }
         Command::Doctor => doctor(&cli, &data_dir).await,
     }
 }
 
-async fn run(cli: &Cli, store: Arc<FileSessionStore>, args: RunArgs) -> Result<()> {
+async fn run(
+    cli: &Cli,
+    store: Arc<FileSessionStore>,
+    args: RunArgs,
+    data_dir: &Path,
+) -> Result<()> {
     let model = args.model.unwrap_or_else(|| match args.provider {
         ProviderKind::Mock => "mock".into(),
         ProviderKind::Openai => "gpt-4.1-mini".into(),
@@ -111,7 +137,10 @@ async fn run(cli: &Cli, store: Arc<FileSessionStore>, args: RunArgs) -> Result<(
         ..RuntimeConfig::default()
     };
     let provider = make_provider(args.provider)?;
-    let agent = Agent::new(provider, store.clone(), standard_registry(), config);
+    let mut agent = Agent::new(provider, store.clone(), standard_registry(), config);
+    if !args.no_checkpoint {
+        agent = agent.with_checkpoint_root(data_dir.join("checkpoints"));
+    }
     let mut session = match args.session {
         Some(id) => store.load(id).await.with_context(|| format!("load session {id}"))?,
         None => agent.create_session(cli.workspace.clone()).await?,
@@ -226,7 +255,49 @@ async fn show(cli: &Cli, store: Arc<FileSessionStore>, id: SessionId) -> Result<
     Ok(())
 }
 
-async fn doctor(cli: &Cli, data_dir: &PathBuf) -> Result<()> {
+async fn checkpoints(cli: &Cli, data_dir: &Path) -> Result<()> {
+    let workspace = Workspace::new(&cli.workspace).map_err(|error| anyhow!(error))?;
+    let checkpoints = Checkpoint::list(data_dir.join("checkpoints"), &workspace)
+        .await
+        .map_err(|error| anyhow!(error))?;
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&checkpoints)?);
+        return Ok(());
+    }
+    if checkpoints.is_empty() {
+        println!("No checkpoints for {}.", workspace.root().display());
+        return Ok(());
+    }
+    for checkpoint in checkpoints {
+        println!(
+            "{}\t{} files\t{}",
+            checkpoint.id,
+            checkpoint.file_count,
+            checkpoint.updated_at.format("%Y-%m-%d %H:%M:%S"),
+        );
+    }
+    Ok(())
+}
+
+async fn rollback(cli: &Cli, data_dir: &Path, id: RunId, force: bool) -> Result<()> {
+    let workspace = Workspace::new(&cli.workspace).map_err(|error| anyhow!(error))?;
+    let report = Checkpoint::restore(data_dir.join("checkpoints"), &workspace, id, force)
+        .await
+        .map_err(|error| anyhow!(error))?;
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.restored.is_empty() {
+        println!("Checkpoint {id} contains no file changes.");
+    } else {
+        println!("Restored {} file(s) from {id}:", report.restored.len());
+        for path in report.restored {
+            println!("  {path}");
+        }
+    }
+    Ok(())
+}
+
+async fn doctor(cli: &Cli, data_dir: &Path) -> Result<()> {
     let workspace = std::fs::canonicalize(&cli.workspace)
         .with_context(|| format!("canonicalize workspace {}", cli.workspace.display()))?;
     let metadata = tokio::fs::metadata(data_dir)
@@ -304,6 +375,7 @@ fn report_json(session: &SessionId, report: &RunReport) -> serde_json::Value {
     json!({
         "session_id": session,
         "run_id": report.run_id,
+        "checkpoint_id": report.checkpoint_id,
         "finish_reason": report.reason,
         "steps": report.steps,
         "response": report.response,
