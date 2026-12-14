@@ -1,12 +1,12 @@
 //! End-to-end checks of the process, planning, web and Git tools through the registry,
 //! the way the agent loop drives them.
 
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 use harness_core::{ToolCall, ToolResult};
 use harness_tools::{
-    CommandRisk, SessionToolState, ToolContext, ToolRegistry, Workspace, classify_argv,
-    classify_command, session_tools, standard_registry,
+    CommandRisk, ToolContext, ToolRegistry, Workspace, classify_argv, classify_command,
+    standard_registry,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -133,7 +133,12 @@ async fn web_fetch_refuses_private_destinations_by_default() {
 
 #[cfg(unix)]
 mod unix {
-    use std::{process::Command, time::Instant};
+    use std::{
+        process::Command,
+        time::{Duration, Instant},
+    };
+
+    use harness_tools::{SessionToolState, session_tools};
 
     use super::*;
 

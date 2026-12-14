@@ -739,10 +739,9 @@ impl OutputBuffer {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
+    #[cfg(unix)]
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
     #[test]
