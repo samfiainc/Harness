@@ -80,7 +80,7 @@ Notes:
 - A base URL without a scheme, such as `OLLAMA_HOST=gpu-box:11434`, gets
   `http://`. Anything other than `http` or `https` is rejected.
 - A missing key is reported when the spec is resolved, naming the variable:
-  `provider `groq` is not configured: set GROQ_API_KEY to your API key`.
+  ``provider `groq` is not configured: set GROQ_API_KEY to your API key``.
 - Register further OpenAI-compatible servers in code:
   `registry.with_openai_compatible("lab", "http://lab.internal/v1", Some("LAB_API_KEY"))`.
   `LAB_BASE_URL` then overrides the URL.
