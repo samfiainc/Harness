@@ -28,6 +28,9 @@ pub struct Session {
     #[serde(default)]
     pub usage: Usage,
     pub next_sequence: u64,
+    /// The session that spawned this one as a sub-agent, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<SessionId>,
 }
 
 impl Session {
@@ -45,7 +48,14 @@ impl Session {
             messages: Vec::new(),
             usage: Usage::default(),
             next_sequence: 1,
+            parent_id: None,
         }
+    }
+
+    /// A session spawned by `parent` to carry out a delegated task.
+    #[must_use]
+    pub fn child_of(parent: SessionId, workspace: PathBuf, model: impl Into<String>) -> Self {
+        Self { parent_id: Some(parent), ..Self::new(workspace, model) }
     }
 
     pub fn push(&mut self, message: Message) {
@@ -70,6 +80,20 @@ fn make_title(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_links_are_optional_and_backward_compatible() {
+        let root = Session::new(PathBuf::from("/workspace"), "mock");
+        let json = serde_json::to_value(&root).unwrap();
+        assert!(json.get("parent_id").is_none(), "old readers never see the field");
+        let decoded: Session = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.parent_id, None);
+
+        let child = Session::child_of(root.id, PathBuf::from("/workspace"), "mock");
+        let decoded: Session =
+            serde_json::from_value(serde_json::to_value(&child).unwrap()).unwrap();
+        assert_eq!(decoded.parent_id, Some(root.id));
+    }
 
     #[test]
     fn first_user_message_creates_compact_unicode_safe_title() {

@@ -303,6 +303,9 @@ impl Fold {
                 messages: Vec::new(),
                 usage: Usage::default(),
                 next_sequence: 1,
+                // The parent link is snapshot metadata; the event log of a
+                // session describes only that session.
+                parent_id: None,
             });
             return Ok(());
         }
