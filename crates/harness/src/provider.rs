@@ -124,7 +124,10 @@ fn default_spec(entry: &ProviderDescription, registry: &ProviderRegistry) -> Res
                 entry.name
             )
         })?;
-    Ok(format!("{}/{}", entry.name, flagship.id.as_str()))
+    // Current OpenAI flagship models only call tools through the Responses
+    // API, so that is the adapter to use when the user did not pick one.
+    let provider = if entry.name == "openai" { "openai-responses" } else { entry.name.as_str() };
+    Ok(format!("{provider}/{}", flagship.id.as_str()))
 }
 
 /// Resolve `--provider` / `--model` into a provider ready to call.
@@ -281,7 +284,14 @@ mod tests {
         assert_eq!(fake_key(), ANTHROPIC[0].1);
         let spec = spec_for(None, None, &registry(ANTHROPIC)).unwrap();
         assert_eq!(spec, "anthropic/claude-fable-5-2");
-        assert!(spec_for(None, None, &registry(OPENAI)).unwrap().starts_with("openai/"));
+        let openai = spec_for(None, None, &registry(OPENAI)).unwrap();
+        assert!(openai.starts_with("openai-responses/"), "{openai}");
+        assert!(select(None, None, &registry(OPENAI)).is_ok(), "the default must resolve");
+        // An explicit choice of adapter is respected.
+        assert_eq!(
+            spec_for(None, Some("openai/gpt-x"), &registry(OPENAI)).unwrap(),
+            "openai/gpt-x"
+        );
 
         let error = spec_for(None, None, &registry(&[])).unwrap_err().to_string();
         assert!(error.contains("ANTHROPIC_API_KEY"), "{error}");
