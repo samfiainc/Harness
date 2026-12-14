@@ -14,6 +14,7 @@ use harness_provider::ProviderRegistry;
 use harness_runtime::{
     Agent, ApprovalHandler, ContextSettings, FileSessionStore, PermissionMode, Permissions,
     RuleAction, RunOptions, RunReport, RuntimeError, SessionStore, Steering, builtin_subagents,
+    standard_command_classifier,
 };
 use harness_tools::{Workspace, standard_registry};
 use tokio::{signal, sync::broadcast::error::RecvError};
@@ -383,6 +384,7 @@ impl App {
 pub fn permissions(args: &AgentArgs) -> Result<Permissions> {
     let mode = args.mode.unwrap_or(PermissionMode::Ask);
     let permissions = Permissions::new(mode)
+        .with_command_classifier(standard_command_classifier())
         .with_rules(args.allow.iter().map(String::as_str), RuleAction::Allow)?
         .with_rules(args.ask.iter().map(String::as_str), RuleAction::Ask)?
         .with_rules(args.deny.iter().map(String::as_str), RuleAction::Deny)?;
