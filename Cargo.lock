@@ -510,6 +510,7 @@ dependencies = [
 name = "harness-eval-terminal"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "libc",
  "serde",
  "serde_json",
@@ -517,6 +518,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
