@@ -14,6 +14,7 @@ mod file_ops;
 mod fs;
 mod fuzzy;
 mod git;
+mod glob;
 mod instructions;
 mod list_files;
 mod multi_edit;
@@ -48,6 +49,7 @@ pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
 pub use file_ops::{DeleteFile, MoveFile};
 pub use git::{GitDiff, GitStatus};
+pub use glob::Glob;
 pub use instructions::{
     InstructionFile, MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_FILES,
     MAX_INSTRUCTION_TOTAL_BYTES, RepositoryInstructions, discover_instructions,
@@ -87,6 +89,7 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(MoveFile).expect("move_file registration");
     registry.register(RunCommand).expect("run_command registration");
     registry.register(SearchContent).expect("search_content registration");
+    registry.register(Glob).expect("glob registration");
     registry.register(RepositoryMap).expect("repository_map registration");
     registry.register(GitStatus).expect("git_status registration");
     registry.register(GitDiff).expect("git_diff registration");
