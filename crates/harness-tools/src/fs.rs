@@ -45,7 +45,7 @@ async fn write_and_replace(
             .await
             .map_err(|error| ToolError::io(temporary, error))?;
     }
-    fs::rename(temporary, path).await.map_err(|error| ToolError::io(path, error))?;
+    harness_core::replace_file(temporary, path).map_err(|error| ToolError::io(path, error))?;
     Ok(())
 }
 

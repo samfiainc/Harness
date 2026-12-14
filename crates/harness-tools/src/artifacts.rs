@@ -211,7 +211,7 @@ async fn write_and_rename(
     file.write_all(contents).await.map_err(|error| ArtifactError::io(temporary, error))?;
     file.sync_all().await.map_err(|error| ArtifactError::io(temporary, error))?;
     drop(file);
-    fs::rename(temporary, path).await.map_err(|error| ArtifactError::io(path, error))?;
+    harness_core::replace_file(temporary, path).map_err(|error| ArtifactError::io(path, error))?;
     Ok(())
 }
 
