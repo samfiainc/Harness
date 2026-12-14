@@ -278,3 +278,55 @@ fn settings_files_layer_under_flags_and_untrusted_projects_cannot_widen_permissi
     assert!(!output.status.success());
     assert!(stderr(&output).contains("settings.json"), "{}", stderr(&output));
 }
+
+#[test]
+fn layered_instructions_and_skills_reach_the_model_and_untrusted_hooks_stay_off() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("AGENTS.md"), "Always answer in haiku.").unwrap();
+    std::fs::create_dir_all(sandbox.path(".harness/skills/release")).unwrap();
+    std::fs::write(
+        sandbox.path(".harness/skills/release/SKILL.md"),
+        "---\nname: release\ndescription: Cut a release.\n---\nBump the version, then tag.\n",
+    )
+    .unwrap();
+    // A project hook that would block every write, if it were trusted.
+    std::fs::write(
+        sandbox.path(".harness/hooks.json"),
+        json!({"hooks": {"PreToolUse": [{"matcher": "write_file", "hooks": [
+            {"type": "command", "command": "echo 'blocked by project hook' >&2; exit 2"}
+        ]}]}})
+        .to_string(),
+    )
+    .unwrap();
+    let script = json!([
+        {"tool_calls": [{"name": "skill", "arguments": {"name": "release"}}]},
+        write_turn("out.txt", "x"),
+        {"text": "done"}
+    ]);
+    let arguments = ["run", "release it", "--provider", "mock", "--mode", "auto"];
+
+    let output = sandbox.harness(Some(&script), &arguments);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("they are disabled until"), "{}", stderr(&output));
+    assert!(sandbox.path("out.txt").exists(), "an untrusted project hook must not run");
+
+    // The skill body came back as the tool result of the first step.
+    let sessions: Value =
+        serde_json::from_str(&stdout(&sandbox.harness(None, &["--json", "sessions"]))).unwrap();
+    let id = sessions[0]["id"].as_str().unwrap().to_owned();
+    let shown = stdout(&sandbox.harness(None, &["show", &id]));
+    assert!(shown.contains("Bump the version, then tag."), "{shown}");
+
+    // Once trusted, the project's hook blocks the write.
+    std::fs::remove_file(sandbox.path("out.txt")).unwrap();
+    let workspace = std::fs::canonicalize(sandbox.workspace.path()).unwrap();
+    std::fs::write(
+        sandbox.data.path().join("settings.json"),
+        json!({"trusted_projects": [workspace]}).to_string(),
+    )
+    .unwrap();
+    let output = sandbox.harness(Some(&script), &arguments);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!sandbox.path("out.txt").exists());
+    assert!(stderr(&output).contains("blocked by project hook"), "{}", stderr(&output));
+}
