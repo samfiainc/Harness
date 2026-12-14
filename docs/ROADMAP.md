@@ -64,6 +64,9 @@ A checkmark means the code exists, is wired into the `harness` binary, and has t
 10. **Sandbox the remaining process spawns** (git tools, hooks, MCP stdio servers) and add Landlock as a second Linux backend.
 11. **ratatui 0.30**, removing the three advisory exceptions in `deny.toml`.
 12. **Images** in prompts and tool results.
+13. **Permission subjects for multi-path tools.** `read_files`, `apply_patch`, and `git_commit` have no single subject, so path rules do not apply to them; "always allow" on a tool without a subject (typical for MCP tools) grants the whole tool.
+14. **Run accounting on abnormal endings.** Cancelled and failed runs do not report their step count, and a prompt blocked by a hook is recorded as a provider failure; both need small additions to the core event types.
+15. **A hook that both rewrites and asks.** One hook set cannot express both at once, so the shell-hook adapter keeps the request to ask and drops the rewrite.
 
 ## Explicit non-goals
 
