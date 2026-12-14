@@ -275,6 +275,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zero_limit_admits_only_empty_artifacts() {
+        let temp = tempdir().unwrap();
+        let store = ArtifactStore::with_max_bytes(temp.path(), 0).await.unwrap();
+        let reference = store.store(&[]).await.unwrap();
+        assert_eq!(reference.size_bytes, 0);
+        assert_eq!(store.load(&reference).await.unwrap(), Vec::<u8>::new());
+        assert!(matches!(
+            store.store(b"nonempty").await,
+            Err(ArtifactError::TooLarge { size_bytes: 8, max_bytes: 0 })
+        ));
+    }
+
+    #[tokio::test]
     async fn rejects_invalid_and_missing_references() {
         let temp = tempdir().unwrap();
         let store = ArtifactStore::new(temp.path()).await.unwrap();
