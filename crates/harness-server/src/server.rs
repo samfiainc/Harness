@@ -2,13 +2,13 @@ use std::{path::PathBuf, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use harness_core::{Event, EventKind, RunId, Session, SessionId};
-use harness_runtime::{Agent, RunReport, SessionStore};
+use harness_runtime::{Agent, RunOptions, RunReport, SessionStore};
 use tokio::sync::{broadcast::error::RecvError, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ApiError, ApprovalGateway, InMemoryApprovalGateway, InMemoryRunController, RunController,
-    ServerConfig, ServerConfigError, SessionDeleter, TombstoneDeleter,
+    ApiError, ApprovalGateway, InMemoryApprovalGateway, RunController, ServerConfig,
+    ServerConfigError, SessionDeleter, SteeringController, TombstoneDeleter,
     runs::{CancelOutcome, RunManager, RunView, run_from_events},
 };
 
@@ -25,6 +25,9 @@ struct Inner {
     runs: RunManager,
     approvals: Arc<dyn ApprovalGateway>,
     controller: Arc<dyn RunController>,
+    /// The built-in controller, when no custom one was supplied: runs attach
+    /// their steering queue to it.
+    steering: Option<Arc<SteeringController>>,
     deleter: Arc<dyn SessionDeleter>,
     /// Cancelled during shutdown so long-lived streams end and connections drain.
     streams: CancellationToken,
@@ -109,6 +112,12 @@ impl Server {
             config.max_retained_runs,
             config.run_retry_after,
         );
+        let steering = controller.is_none().then(|| Arc::new(SteeringController::new()));
+        let controller = match (controller, &steering) {
+            (Some(controller), _) => controller,
+            (None, Some(steering)) => steering.clone() as Arc<dyn RunController>,
+            (None, None) => unreachable!("a steering controller exists whenever none was given"),
+        };
         Self {
             inner: Arc::new(Inner {
                 agent,
@@ -116,7 +125,8 @@ impl Server {
                 config,
                 runs,
                 approvals: approvals.unwrap_or_else(|| Arc::new(InMemoryApprovalGateway::new())),
-                controller: controller.unwrap_or_else(|| Arc::new(InMemoryRunController::new())),
+                controller,
+                steering,
                 deleter: deleter.unwrap_or_else(|| Arc::new(TombstoneDeleter::new())),
                 streams: CancellationToken::new(),
             }),
@@ -212,7 +222,17 @@ impl Server {
             let mut started_tx = Some(started_tx);
             let mut assigned: Option<RunId> = None;
             let result = {
-                let run = server.inner.agent.run(&mut session, prompt, admission.cancel.clone());
+                let options = RunOptions {
+                    cancellation: admission.cancel.clone(),
+                    steering: server
+                        .inner
+                        .steering
+                        .as_ref()
+                        .map(|steering| steering.attach(session_id))
+                        .unwrap_or_default(),
+                    ..RunOptions::default()
+                };
+                let run = server.inner.agent.run_with(&mut session, prompt, options);
                 tokio::pin!(run);
                 let mut listening = true;
                 loop {
@@ -265,6 +285,9 @@ impl Server {
             server.inner.runs.finished(session_id, assigned, &outcome);
             if let Some(run_id) = assigned {
                 server.inner.controller.run_finished(session_id, run_id);
+            }
+            if let Some(steering) = &server.inner.steering {
+                steering.detach(session_id);
             }
             if let Some(started_tx) = started_tx.take() {
                 // No run id was ever assigned: the run was rejected before it began.

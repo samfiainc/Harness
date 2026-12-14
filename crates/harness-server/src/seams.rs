@@ -1,18 +1,18 @@
-//! Integration seams for capabilities the runtime `Agent` does not expose yet.
+//! Integration seams between the HTTP surface and the runtime.
 //!
-//! The server talks to these traits; the in-memory defaults make the HTTP
-//! surface fully functional in-process, and an integrator can replace any of
-//! them with an adapter over the runtime (durable approvals, live steering,
-//! physical session deletion) without touching the routes.
+//! The server talks to these traits. The defaults connect them to the
+//! runtime `Agent` in-process ([`SteeringController`], [`GatewayApprovals`]);
+//! an integrator can replace any of them (durable approvals, physical
+//! session deletion) without touching the routes.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
 use harness_core::{RunId, SessionId, ToolCallId};
-use harness_runtime::StoreError;
+use harness_runtime::{Steering, StoreError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::oneshot;
@@ -231,6 +231,111 @@ impl RunController for InMemoryRunController {
 
     fn run_finished(&self, _session_id: SessionId, run_id: RunId) {
         lock(&self.queues).remove(&run_id);
+    }
+}
+
+/// The default [`RunController`]: delivers steering messages straight into
+/// the [`Steering`] queue of the session's live run, where the agent picks
+/// them up at its next step boundary.
+#[derive(Debug)]
+pub struct SteeringController {
+    live: Mutex<HashMap<SessionId, Steering>>,
+    max_messages_per_run: usize,
+}
+
+impl Default for SteeringController {
+    fn default() -> Self {
+        Self {
+            live: Mutex::new(HashMap::new()),
+            max_messages_per_run: DEFAULT_MAX_STEERING_MESSAGES,
+        }
+    }
+}
+
+impl SteeringController {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The steering queue for the run that is about to start in `session_id`.
+    #[must_use]
+    pub fn attach(&self, session_id: SessionId) -> Steering {
+        let steering = Steering::new();
+        lock(&self.live).insert(session_id, steering.clone());
+        steering
+    }
+
+    /// Forget the queue of a session whose run has ended.
+    pub fn detach(&self, session_id: SessionId) {
+        lock(&self.live).remove(&session_id);
+    }
+}
+
+#[async_trait]
+impl RunController for SteeringController {
+    async fn steer(
+        &self,
+        session_id: SessionId,
+        _run_id: RunId,
+        message: String,
+    ) -> Result<(), RunControlError> {
+        let live = lock(&self.live);
+        let Some(steering) = live.get(&session_id) else {
+            return Err(RunControlError::Unavailable("the run is no longer active".into()));
+        };
+        if steering.len() >= self.max_messages_per_run {
+            return Err(RunControlError::QueueFull);
+        }
+        steering.push(message);
+        Ok(())
+    }
+
+    fn run_finished(&self, session_id: SessionId, _run_id: RunId) {
+        self.detach(session_id);
+    }
+}
+
+/// Lets a runtime [`Agent`](harness_runtime::Agent) ask API clients for tool
+/// approvals: each request is parked in the gateway until a client answers
+/// it through `POST /v1/sessions/{id}/approvals/{call_id}`.
+///
+/// Give the same gateway to [`ServerBuilder::approval_gateway`] and this
+/// handler to [`Agent::with_approval_handler`].
+///
+/// [`ServerBuilder::approval_gateway`]: crate::ServerBuilder::approval_gateway
+/// [`Agent::with_approval_handler`]: harness_runtime::Agent::with_approval_handler
+#[derive(Clone, Debug)]
+pub struct GatewayApprovals {
+    gateway: Arc<InMemoryApprovalGateway>,
+}
+
+impl GatewayApprovals {
+    #[must_use]
+    pub fn new(gateway: Arc<InMemoryApprovalGateway>) -> Self {
+        Self { gateway }
+    }
+}
+
+#[async_trait]
+impl harness_runtime::ApprovalHandler for GatewayApprovals {
+    async fn request(
+        &self,
+        request: harness_runtime::ApprovalRequest,
+    ) -> harness_runtime::ApprovalResponse {
+        use harness_runtime::ApprovalResponse as Runtime;
+        let Ok(answer) = self.gateway.request(request.session_id, request.call.id.clone()) else {
+            // Too many pending approvals, or a duplicate: fail closed.
+            return Runtime::Deny { feedback: None };
+        };
+        match answer.await {
+            Ok(ApprovalResponse { decision: ApprovalVerdict::Approve, .. }) => Runtime::AllowOnce,
+            Ok(ApprovalResponse { decision: ApprovalVerdict::Deny, reason }) => {
+                Runtime::Deny { feedback: reason }
+            }
+            // The gateway was dropped: nobody can answer any more.
+            Err(_) => Runtime::Deny { feedback: None },
+        }
     }
 }
 

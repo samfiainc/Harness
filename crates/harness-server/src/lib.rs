@@ -70,9 +70,9 @@ pub use openapi::OPENAPI_JSON;
 pub use routes::{RouteInfo, RouteTimeout};
 pub use runs::{RunStatus, RunView};
 pub use seams::{
-    ApprovalGateway, ApprovalGatewayError, ApprovalResponse, ApprovalVerdict,
+    ApprovalGateway, ApprovalGatewayError, ApprovalResponse, ApprovalVerdict, GatewayApprovals,
     InMemoryApprovalGateway, InMemoryRunController, RunControlError, RunController, SessionDeleter,
-    TombstoneDeleter,
+    SteeringController, TombstoneDeleter,
 };
 pub use security::WS_BEARER_PROTOCOL_PREFIX;
 pub use serve::{ServeError, ServerHandle, ShutdownReport};
