@@ -64,7 +64,7 @@ where
     let (inbound_tx, inbound) = mpsc::channel(limits.inbound_capacity);
     let tasks = vec![
         tokio::spawn(write_loop(writer, outbound_rx, inbound_tx.clone(), cancel.clone())),
-        tokio::spawn(read_loop(reader, inbound_tx, limits.max_message_bytes)),
+        tokio::spawn(read_loop(reader, inbound_tx, limits.max_message_bytes, cancel.clone())),
     ];
     Transport { outbound, inbound, guard: TransportGuard::new(cancel, tasks) }
 }
@@ -152,8 +152,12 @@ async fn write_loop<W>(
     let _ = writer.shutdown().await;
 }
 
-async fn read_loop<R>(reader: R, inbound: mpsc::Sender<Incoming>, max_message_bytes: usize)
-where
+async fn read_loop<R>(
+    reader: R,
+    inbound: mpsc::Sender<Incoming>,
+    max_message_bytes: usize,
+    cancel: CancellationToken,
+) where
     R: AsyncRead + Unpin,
 {
     let mut reader = BufReader::new(reader);
@@ -171,6 +175,9 @@ where
         };
         let closed = matches!(incoming, Incoming::Closed(_));
         if inbound.send(incoming).await.is_err() || closed {
+            // Nothing more will be read, so stop writing too. That closes the server's stdin,
+            // which is how a stdio server learns it should exit.
+            cancel.cancel();
             return;
         }
     }
