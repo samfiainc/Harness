@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "id": "add-cli-flag",
+  "title": "Add a command-line flag",
+  "category": "feature",
+  "tags": [
+    "python",
+    "cli"
+  ],
+  "prompt": "Add a --shout flag to greet.py. With --shout the greeting is printed in upper case; without it the output is unchanged. The flag takes no value and must be listed by --help.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "requires": [
+    "python3"
+  ],
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "command",
+        "command": {
+          "program": "sh",
+          "args": [
+            "{task_dir}/verify.sh"
+          ]
+        },
+        "timeout_ms": 60000
+      },
+      {
+        "type": "diff",
+        "allowed": [
+          "greet.py"
+        ],
+        "require_changes": true
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}

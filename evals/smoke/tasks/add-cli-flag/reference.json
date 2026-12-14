@@ -1,0 +1,52 @@
+[
+  {
+    "tool_calls": [
+      {
+        "name": "read_file",
+        "arguments": {
+          "path": "greet.py"
+        }
+      }
+    ]
+  },
+  {
+    "text": "Adding the flag and applying it when printing.",
+    "tool_calls": [
+      {
+        "name": "multi_edit",
+        "arguments": {
+          "path": "greet.py",
+          "edits": [
+            {
+              "old_string": "    parser.add_argument(\"--name\", default=\"world\", help=\"who to greet\")\n",
+              "new_string": "    parser.add_argument(\"--name\", default=\"world\", help=\"who to greet\")\n    parser.add_argument(\"--shout\", action=\"store_true\", help=\"print in upper case\")\n"
+            },
+            {
+              "old_string": "    print(render(args.name))\n",
+              "new_string": "    greeting = render(args.name)\n    print(greeting.upper() if args.shout else greeting)\n"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "name": "run_command",
+        "arguments": {
+          "command": "python3",
+          "args": [
+            "greet.py",
+            "--name",
+            "Ada",
+            "--shout"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "text": "Added --shout: a store_true flag that upper-cases the greeting."
+  }
+]

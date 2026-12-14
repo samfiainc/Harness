@@ -1,0 +1,91 @@
+[
+  {
+    "text": "Finding every use of the name.",
+    "tool_calls": [
+      {
+        "name": "search_content",
+        "arguments": {
+          "query": "\\bcalc_total\\b",
+          "regex": true
+        }
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "name": "multi_edit",
+        "arguments": {
+          "path": "billing/invoice.py",
+          "edits": [
+            {
+              "old_string": "def calc_total(lines):",
+              "new_string": "def compute_total(lines):"
+            },
+            {
+              "old_string": "return calc_total(lines) *",
+              "new_string": "return compute_total(lines) *"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "name": "multi_edit",
+        "arguments": {
+          "path": "billing/report.py",
+          "edits": [
+            {
+              "old_string": "import calc_total, calc_total_tax",
+              "new_string": "import compute_total, calc_total_tax"
+            },
+            {
+              "old_string": "calc_total(lines)",
+              "new_string": "compute_total(lines)",
+              "replace_all": true
+            }
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "name": "edit_file",
+        "arguments": {
+          "path": "main.py",
+          "old_string": "calc_total",
+          "new_string": "compute_total",
+          "replace_all": true
+        }
+      },
+      {
+        "name": "edit_file",
+        "arguments": {
+          "path": "README.md",
+          "old_string": "`calc_total(lines)`",
+          "new_string": "`compute_total(lines)`"
+        }
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "name": "search_content",
+        "arguments": {
+          "query": "\\bcalc_total\\b",
+          "regex": true,
+          "output_mode": "count"
+        }
+      }
+    ]
+  },
+  {
+    "text": "Renamed calc_total to compute_total in billing/invoice.py, billing/report.py, main.py and README.md. calc_total_tax is unchanged."
+  }
+]

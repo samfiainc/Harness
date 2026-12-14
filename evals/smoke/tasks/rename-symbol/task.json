@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "rename-symbol",
+  "title": "Rename a function across files",
+  "category": "refactor",
+  "tags": [
+    "python",
+    "multi-file"
+  ],
+  "prompt": "Rename the function calc_total to compute_total everywhere it is defined, imported, called or documented. A different function, calc_total_tax, must keep its name. Do not change behaviour.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "command",
+        "command": {
+          "program": "sh",
+          "args": [
+            "{task_dir}/verify.sh"
+          ]
+        }
+      },
+      {
+        "type": "diff",
+        "allowed": [
+          "billing/**",
+          "main.py",
+          "README.md"
+        ],
+        "require_changes": true
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}
