@@ -20,8 +20,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, instrument, warn};
 
 use crate::{
-    ApprovalHandler, ApprovalRequest, ApprovalResponse, PermissionOutcome, Permissions,
-    PromptContext, RuntimeError, SessionStore, Steering, build_system_prompt, call_subject,
+    ApprovalHandler, ApprovalRequest, ApprovalResponse, PermissionMode, PermissionOutcome,
+    Permissions, PromptContext, PromptGate, RunHooks, RuntimeError, SessionStore, Steering,
+    ToolGate, build_system_prompt, call_subject,
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -58,6 +59,7 @@ pub struct Agent {
     checkpoint_root: Option<PathBuf>,
     permissions: Permissions,
     approvals: Option<Arc<dyn ApprovalHandler>>,
+    hooks: Option<Arc<dyn RunHooks>>,
     prompt_sections: Arc<Vec<(String, String)>>,
     /// Token usage spent by sub-agents, keyed by the parent session that
     /// should account for it.
@@ -82,6 +84,7 @@ impl Agent {
             checkpoint_root: None,
             permissions: Permissions::allow_all(),
             approvals: None,
+            hooks: None,
             prompt_sections: Arc::new(Vec::new()),
             delegated_usage: Arc::default(),
         }
@@ -109,6 +112,13 @@ impl Agent {
     #[must_use]
     pub fn with_approval_handler(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
         self.approvals = Some(handler);
+        self
+    }
+
+    /// Run `hooks` at the lifecycle points of every run.
+    #[must_use]
+    pub fn with_hooks(mut self, hooks: Arc<dyn RunHooks>) -> Self {
+        self.hooks = Some(hooks);
         self
     }
 
@@ -305,7 +315,21 @@ impl Agent {
             message.metadata = json!({ "is_error": true, "synthetic": true });
             self.emit(session, Some(run_id), EventKind::Message(message)).await?;
         }
+        let prompt_context = match &self.hooks {
+            Some(hooks) => match hooks.on_prompt(session.id, &prompt, &cancellation).await {
+                PromptGate::Proceed => None,
+                PromptGate::AddContext(context) => Some(context),
+                PromptGate::Block(reason) => {
+                    let error = RuntimeError::PromptBlocked(reason);
+                    return self.failed(session, run_id, Usage::default(), error).await;
+                }
+            },
+            None => None,
+        };
         self.emit(session, Some(run_id), EventKind::Message(Message::user(prompt))).await?;
+        if let Some(context) = prompt_context.filter(|context| !context.trim().is_empty()) {
+            self.emit(session, Some(run_id), EventKind::Message(hook_message(&context))).await?;
+        }
 
         // Assembled once so every step of the run shares a cacheable prefix.
         let system = Message::system(self.system_prompt(&workspace));
@@ -313,6 +337,7 @@ impl Agent {
         let mut response = String::new();
         let mut steps = 0;
         let mut repetition = RepetitionGuard::default();
+        let mut stop_continuations = 0;
 
         for step in 0..self.config.max_steps {
             if cancellation.is_cancelled() {
@@ -352,6 +377,26 @@ impl Agent {
                 // The model is done, but the user queued more: keep going.
                 if !steering.is_empty() && completion.stop_reason != StopReason::MaxTokens {
                     continue;
+                }
+                // A stop hook can send the model back to work, a bounded
+                // number of times so a hook that never passes cannot loop.
+                if let Some(hooks) = &self.hooks {
+                    if stop_continuations < MAX_STOP_CONTINUATIONS
+                        && completion.stop_reason != StopReason::MaxTokens
+                    {
+                        let feedback =
+                            hooks.on_stop(session.id, stop_continuations > 0, &cancellation).await;
+                        if let Some(feedback) = feedback.filter(|text| !text.trim().is_empty()) {
+                            stop_continuations += 1;
+                            self.emit(
+                                session,
+                                Some(run_id),
+                                EventKind::Message(hook_message(&feedback)),
+                            )
+                            .await?;
+                            continue;
+                        }
+                    }
                 }
                 let reason = if completion.stop_reason == StopReason::MaxTokens {
                     FinishReason::MaxTokens
@@ -447,8 +492,22 @@ impl Agent {
             index += 1;
             self.emit(session, Some(run_id), EventKind::ToolCallStarted(call.clone())).await?;
             let result = match self.authorize(session, run_id, call, environment).await? {
-                Authorization::Granted => {
-                    self.tools.execute(call.clone(), environment.context(&self.config)).await
+                Authorization::Granted(effective) => {
+                    let effective = effective.unwrap_or_else(|| call.clone());
+                    let mut result = self
+                        .tools
+                        .execute(effective.clone(), environment.context(&self.config))
+                        .await;
+                    if let Some(hooks) = self.observing_hooks(&call.name) {
+                        let extra = hooks
+                            .after_tool(session.id, &effective, &result, environment.cancellation)
+                            .await;
+                        if let Some(extra) = extra.filter(|text| !text.trim().is_empty()) {
+                            result.output.push_str("\n\n");
+                            result.output.push_str(extra.trim_end());
+                        }
+                    }
+                    result
                 }
                 Authorization::Refused(message) => ToolResult::failure(call.id.clone(), message),
             };
@@ -464,8 +523,14 @@ impl Agent {
     fn runs_concurrently(&self, call: &ToolCall) -> bool {
         let kind = self.tools.kind(&call.name);
         kind.is_read_only()
+            && self.observing_hooks(&call.name).is_none()
             && invalid_tool_arguments(&call.arguments).is_none()
             && self.permissions.evaluate(call, kind) == PermissionOutcome::Allow
+    }
+
+    /// The hooks, if any of them care about `tool`.
+    fn observing_hooks(&self, tool: &str) -> Option<&Arc<dyn RunHooks>> {
+        self.hooks.as_ref().filter(|hooks| hooks.observes_tool(tool))
     }
 
     async fn record_result(
@@ -497,7 +562,7 @@ impl Agent {
         // Nothing to approve: the registry reports the unknown tool itself,
         // which tells the model what went wrong instead of blaming permissions.
         if !self.tools.contains(&call.name) {
-            return Ok(Authorization::Granted);
+            return Ok(Authorization::Granted(None));
         }
         // The provider could not parse what the model streamed (usually a
         // response cut off mid-call). Running the tool on a marker object
@@ -510,8 +575,41 @@ impl Agent {
             )));
         }
         let kind = self.tools.kind(&call.name);
-        let reason = match self.permissions.evaluate(call, kind) {
-            PermissionOutcome::Allow => return Ok(Authorization::Granted),
+        let gate = match self.observing_hooks(&call.name) {
+            Some(hooks) => hooks.before_tool(session.id, call, environment.cancellation).await,
+            None => ToolGate::Proceed,
+        };
+        let mut rewritten = None;
+        let mut hook_approved = false;
+        let mut hook_asks = None;
+        match gate {
+            ToolGate::Proceed => {}
+            ToolGate::Rewrite(arguments) => {
+                rewritten = Some(ToolCall { arguments, ..call.clone() });
+            }
+            ToolGate::Approve => hook_approved = true,
+            ToolGate::Ask(reason) => hook_asks = Some(reason),
+            ToolGate::Block(reason) => {
+                return Ok(Authorization::Refused(format!("Blocked by a hook: {reason}")));
+            }
+        }
+        let call = rewritten.as_ref().unwrap_or(call);
+        let outcome = match (self.permissions.evaluate(call, kind), hook_asks) {
+            (PermissionOutcome::Deny { reason }, _) => PermissionOutcome::Deny { reason },
+            (_, Some(reason)) => {
+                PermissionOutcome::Ask { reason: format!("a hook asked: {reason}") }
+            }
+            // A hook's approval replaces the prompt, except in plan mode,
+            // which stays read-only no matter what.
+            (PermissionOutcome::Ask { .. }, None)
+                if hook_approved && self.permissions.mode() != PermissionMode::Plan =>
+            {
+                PermissionOutcome::Allow
+            }
+            (outcome, None) => outcome,
+        };
+        let reason = match outcome {
+            PermissionOutcome::Allow => return Ok(Authorization::Granted(rewritten)),
             PermissionOutcome::Deny { reason } => {
                 return Ok(Authorization::Refused(format!(
                     "Permission denied: {reason}. Do not retry this call."
@@ -548,10 +646,10 @@ impl Agent {
         )
         .await?;
         Ok(match response {
-            ApprovalResponse::AllowOnce => Authorization::Granted,
+            ApprovalResponse::AllowOnce => Authorization::Granted(rewritten),
             ApprovalResponse::AllowAlways => {
                 self.permissions.grant(Permissions::grant_for(call, kind));
-                Authorization::Granted
+                Authorization::Granted(rewritten)
             }
             ApprovalResponse::Deny { feedback } => Authorization::Refused(match feedback {
                 Some(feedback) if !feedback.trim().is_empty() => {
@@ -808,8 +906,19 @@ enum BatchOutcome {
 }
 
 enum Authorization {
-    Granted,
+    /// Run the call, with rewritten arguments when a hook supplied them.
+    Granted(Option<ToolCall>),
     Refused(String),
+}
+
+/// How many times stop hooks may send one run back to work.
+const MAX_STOP_CONTINUATIONS: usize = 3;
+
+/// A user-role message carrying text injected by a hook.
+fn hook_message(text: &str) -> Message {
+    let mut message = Message::user(text.trim_end());
+    message.metadata = json!({ "source": "hook" });
+    message
 }
 
 /// Per-run inputs shared by every tool call.

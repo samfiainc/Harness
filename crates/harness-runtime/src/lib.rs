@@ -8,6 +8,7 @@ mod error;
 mod export;
 mod file_store;
 mod fork;
+mod hooks;
 mod isolation;
 mod journal;
 mod memory_store;
@@ -36,6 +37,7 @@ pub use export::{
 };
 pub use file_store::FileSessionStore;
 pub use fork::{ForkedSession, fork_session};
+pub use hooks::{PromptGate, RunHooks, ToolGate};
 pub use isolation::{
     BaseRevision, IntegrationPlan, IsolationError, OwnedPath, WorktreePlan, WriterSpec,
     create_writer_worktree, plan_git_integration,

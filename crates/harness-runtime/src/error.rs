@@ -19,6 +19,8 @@ pub enum RuntimeError {
     Protocol(String),
     #[error("run stopped: the model repeated the same tool calls {repeats} times in a row")]
     Stalled { repeats: usize },
+    #[error("the prompt was blocked by a hook: {0}")]
+    PromptBlocked(String),
     #[error("run cancelled")]
     Cancelled,
 }
