@@ -4,7 +4,7 @@ use chrono::Utc;
 use futures::StreamExt;
 use harness_core::{
     Event, EventKind, FinishReason, Message, MessageId, RunId, RuntimeConfig, Session,
-    SessionStatus, ToolCall, Usage,
+    SessionStatus, ToolCall, ToolResult, Usage,
 };
 use harness_provider::{CompletionRequest, ModelProvider, StopReason, StreamEvent};
 use harness_tools::{Checkpoint, ToolContext, ToolRegistry, Workspace};
@@ -13,7 +13,10 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, instrument, warn};
 
-use crate::{Permissions, PromptContext, RuntimeError, SessionStore, build_system_prompt};
+use crate::{
+    ApprovalHandler, ApprovalRequest, ApprovalResponse, PermissionOutcome, Permissions,
+    PromptContext, RuntimeError, SessionStore, build_system_prompt, call_subject,
+};
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
@@ -36,6 +39,7 @@ pub struct Agent {
     events: broadcast::Sender<Event>,
     checkpoint_root: Option<PathBuf>,
     permissions: Permissions,
+    approvals: Option<Arc<dyn ApprovalHandler>>,
     prompt_sections: Arc<Vec<(String, String)>>,
 }
 
@@ -56,6 +60,7 @@ impl Agent {
             events,
             checkpoint_root: None,
             permissions: Permissions::allow_all(),
+            approvals: None,
             prompt_sections: Arc::new(Vec::new()),
         }
     }
@@ -64,6 +69,31 @@ impl Agent {
     pub fn with_checkpoint_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.checkpoint_root = Some(root.into());
         self
+    }
+
+    /// Gate tool calls with `permissions`.
+    ///
+    /// A new agent allows everything, which suits embedding and tests;
+    /// interactive frontends should pass [`Permissions::default`] together
+    /// with [`Agent::with_approval_handler`].
+    #[must_use]
+    pub fn with_permissions(mut self, permissions: Permissions) -> Self {
+        self.permissions = permissions;
+        self
+    }
+
+    /// Ask `handler` whenever permissions require approval. Without a handler
+    /// such calls are refused.
+    #[must_use]
+    pub fn with_approval_handler(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
+        self.approvals = Some(handler);
+        self
+    }
+
+    /// The live permission state, shared with every clone of this agent.
+    #[must_use]
+    pub fn permissions(&self) -> &Permissions {
+        &self.permissions
     }
 
     /// Append a named section (skills, memory, project facts) to the system
@@ -195,24 +225,167 @@ impl Agent {
                 return self.finished(session, run_id, reason, usage, steps, response).await;
             }
 
-            for call in tool_calls {
-                if cancellation.is_cancelled() {
-                    return self.cancelled(session, run_id, usage).await;
-                }
-                self.emit(session, Some(run_id), EventKind::ToolCallStarted(call.clone())).await?;
-                let mut context = ToolContext::new(workspace.clone());
-                context.cancellation = cancellation.clone();
-                context.timeout = self.config.tool_timeout();
-                context.max_output_bytes = self.config.max_tool_output_bytes;
-                context.checkpoint = checkpoint.clone();
-                let result = self.tools.execute(call.clone(), context).await;
-                let tool_message = tool_result_message(&call, &result);
-                self.emit(session, Some(run_id), EventKind::ToolCallFinished(result)).await?;
-                self.emit(session, Some(run_id), EventKind::Message(tool_message)).await?;
+            let environment = ToolEnvironment {
+                workspace: &workspace,
+                checkpoint: checkpoint.as_ref(),
+                cancellation: &cancellation,
+            };
+            if self.execute_tools(session, run_id, tool_calls, &environment).await?
+                == BatchOutcome::Cancelled
+            {
+                return self.cancelled(session, run_id, usage).await;
             }
         }
 
         self.finished(session, run_id, FinishReason::MaxSteps, usage, steps, response).await
+    }
+
+    /// Run one assistant turn's tool calls, recording exactly one result per
+    /// call in the order the model issued them.
+    ///
+    /// Consecutive read-only calls that need no approval execute concurrently;
+    /// everything else runs one at a time so effects are observed in order.
+    async fn execute_tools(
+        &self,
+        session: &mut Session,
+        run_id: RunId,
+        calls: Vec<ToolCall>,
+        environment: &ToolEnvironment<'_>,
+    ) -> Result<BatchOutcome, RuntimeError> {
+        let mut index = 0;
+        while index < calls.len() {
+            if environment.cancellation.is_cancelled() {
+                // The transcript must stay well formed for a later resume:
+                // every call the model made gets a result, even an unrun one.
+                for call in &calls[index..] {
+                    let result = ToolResult::failure(
+                        call.id.clone(),
+                        "Cancelled by the user before this tool ran.",
+                    );
+                    self.record_result(session, run_id, call, result).await?;
+                }
+                return Ok(BatchOutcome::Cancelled);
+            }
+
+            let parallel = calls[index..]
+                .iter()
+                .take_while(|call| self.runs_concurrently(call))
+                .take(MAX_PARALLEL_TOOL_CALLS)
+                .count();
+            if parallel > 1 {
+                let batch = &calls[index..index + parallel];
+                for call in batch {
+                    self.emit(session, Some(run_id), EventKind::ToolCallStarted(call.clone()))
+                        .await?;
+                }
+                let results = futures::future::join_all(batch.iter().map(|call| {
+                    self.tools.execute(call.clone(), environment.context(&self.config))
+                }))
+                .await;
+                for (call, result) in batch.iter().zip(results) {
+                    self.record_result(session, run_id, call, result).await?;
+                }
+                index += parallel;
+                continue;
+            }
+
+            let call = &calls[index];
+            index += 1;
+            self.emit(session, Some(run_id), EventKind::ToolCallStarted(call.clone())).await?;
+            let result = match self.authorize(session, run_id, call, environment).await? {
+                Authorization::Granted => {
+                    self.tools.execute(call.clone(), environment.context(&self.config)).await
+                }
+                Authorization::Refused(message) => ToolResult::failure(call.id.clone(), message),
+            };
+            self.record_result(session, run_id, call, result).await?;
+        }
+        Ok(if environment.cancellation.is_cancelled() {
+            BatchOutcome::Cancelled
+        } else {
+            BatchOutcome::Completed
+        })
+    }
+
+    fn runs_concurrently(&self, call: &ToolCall) -> bool {
+        let kind = self.tools.kind(&call.name);
+        kind.is_read_only() && self.permissions.evaluate(call, kind) == PermissionOutcome::Allow
+    }
+
+    async fn record_result(
+        &self,
+        session: &mut Session,
+        run_id: RunId,
+        call: &ToolCall,
+        result: ToolResult,
+    ) -> Result<(), RuntimeError> {
+        let message = tool_result_message(call, &result);
+        self.emit(session, Some(run_id), EventKind::ToolCallFinished(result)).await?;
+        self.emit(session, Some(run_id), EventKind::Message(message)).await?;
+        Ok(())
+    }
+
+    /// Evaluate permissions for `call`, asking the approval handler if needed.
+    async fn authorize(
+        &self,
+        session: &mut Session,
+        run_id: RunId,
+        call: &ToolCall,
+        environment: &ToolEnvironment<'_>,
+    ) -> Result<Authorization, RuntimeError> {
+        let kind = self.tools.kind(&call.name);
+        let reason = match self.permissions.evaluate(call, kind) {
+            PermissionOutcome::Allow => return Ok(Authorization::Granted),
+            PermissionOutcome::Deny { reason } => {
+                return Ok(Authorization::Refused(format!(
+                    "Permission denied: {reason}. Do not retry this call."
+                )));
+            }
+            PermissionOutcome::Ask { reason } => reason,
+        };
+        let Some(handler) = &self.approvals else {
+            return Ok(Authorization::Refused(format!(
+                "Permission denied: {reason}, and this run is non-interactive so nobody can \
+                 approve it. Continue without this tool or explain what is blocked."
+            )));
+        };
+        self.emit(
+            session,
+            Some(run_id),
+            EventKind::ApprovalRequested { call_id: call.id.clone(), reason: reason.clone() },
+        )
+        .await?;
+        let request =
+            ApprovalRequest { call: call.clone(), kind, reason, subject: call_subject(call) };
+        let response = tokio::select! {
+            biased;
+            () = environment.cancellation.cancelled() => {
+                ApprovalResponse::Deny { feedback: Some("the run was cancelled".into()) }
+            }
+            response = handler.request(request) => response,
+        };
+        let approved = !matches!(response, ApprovalResponse::Deny { .. });
+        self.emit(
+            session,
+            Some(run_id),
+            EventKind::ApprovalResolved { call_id: call.id.clone(), approved },
+        )
+        .await?;
+        Ok(match response {
+            ApprovalResponse::AllowOnce => Authorization::Granted,
+            ApprovalResponse::AllowAlways => {
+                self.permissions.grant(Permissions::grant_for(call, kind));
+                Authorization::Granted
+            }
+            ApprovalResponse::Deny { feedback } => Authorization::Refused(match feedback {
+                Some(feedback) if !feedback.trim().is_empty() => {
+                    format!("The user denied this tool call and said: {}", feedback.trim())
+                }
+                _ => "The user denied this tool call. Do not retry it; choose another approach \
+                      or ask the user what they would like instead."
+                    .to_owned(),
+            }),
+        })
     }
 
     async fn complete(
@@ -293,6 +466,10 @@ impl Agent {
                 session.model = model.clone();
             }
             EventKind::Message(message) => session.push(message.clone()),
+            EventKind::ApprovalRequested { .. } => {
+                session.status = SessionStatus::WaitingForApproval;
+            }
+            EventKind::ApprovalResolved { .. } => session.status = SessionStatus::Running,
             EventKind::RunFinished { reason, usage } => {
                 session.status = if *reason == FinishReason::ProviderError {
                     SessionStatus::Failed
@@ -370,13 +547,45 @@ impl Agent {
     }
 }
 
+/// Upper bound on read-only tool calls executed at once.
+const MAX_PARALLEL_TOOL_CALLS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BatchOutcome {
+    Completed,
+    Cancelled,
+}
+
+enum Authorization {
+    Granted,
+    Refused(String),
+}
+
+/// Per-run inputs shared by every tool call.
+struct ToolEnvironment<'a> {
+    workspace: &'a Workspace,
+    checkpoint: Option<&'a Checkpoint>,
+    cancellation: &'a CancellationToken,
+}
+
+impl ToolEnvironment<'_> {
+    fn context(&self, config: &RuntimeConfig) -> ToolContext {
+        let mut context = ToolContext::new(self.workspace.clone());
+        context.cancellation = self.cancellation.clone();
+        context.timeout = config.tool_timeout();
+        context.max_output_bytes = config.max_tool_output_bytes;
+        context.checkpoint = self.checkpoint.cloned();
+        context
+    }
+}
+
 struct Completion {
     message: Message,
     usage: Usage,
     stop_reason: StopReason,
 }
 
-fn tool_result_message(call: &ToolCall, result: &harness_core::ToolResult) -> Message {
+fn tool_result_message(call: &ToolCall, result: &ToolResult) -> Message {
     let mut message = Message::tool(call.id.clone(), call.name.clone(), result.output.clone());
     message.metadata = json!({
         "structured": result.structured.clone(),
