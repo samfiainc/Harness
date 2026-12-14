@@ -5,6 +5,7 @@
 mod anthropic;
 mod catalog;
 mod error;
+mod fallback;
 mod gemini;
 mod http;
 mod mock;
@@ -24,6 +25,7 @@ pub use catalog::{
     ModelSpec, ProviderId, WireModelId,
 };
 pub use error::{ProviderError, ProviderErrorKind};
+pub use fallback::{FallbackProvider, FallbackTarget};
 pub use gemini::GeminiProvider;
 pub use mock::{ScriptedProvider, text_response};
 pub use ollama::OllamaProvider;
