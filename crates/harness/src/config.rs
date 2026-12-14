@@ -165,6 +165,32 @@ pub fn resolve(
         }
     }
 
+    if !trusted {
+        // Features that run programs, or switch off the undo record, are the
+        // user's to turn on or off.
+        if project.lsp == Some(true) {
+            notes.push("ignoring `lsp: true` from the project settings file".to_owned());
+            project.lsp = None;
+        }
+        if project.checkpoints == Some(false) {
+            notes.push("ignoring `checkpoints: false` from the project settings file".to_owned());
+            project.checkpoints = None;
+        }
+        // The project layer is consulted before the user's, so a project
+        // value that is *looser* than the user's own setting must give way:
+        // an untrusted project may only ever tighten.
+        if let (Some(theirs), Some(mine)) = (project.mode, user.mode)
+            && mode_rank(theirs) > mode_rank(mine)
+        {
+            project.mode = None;
+        }
+        if let (Some(theirs), Some(mine)) = (project.sandbox, user.sandbox)
+            && sandbox_rank(theirs) <= sandbox_rank(mine)
+        {
+            project.sandbox = None;
+        }
+    }
+
     for layer in [project, user] {
         // A provider named in one layer must not be combined with a model
         // from another: take them together or not at all.
@@ -190,6 +216,27 @@ pub fn resolve(
         args.deny.extend(layer.permissions.deny);
     }
     Resolved { args, notes, project_trusted: trusted }
+}
+
+/// How much a mode lets run without asking; higher is looser.
+const fn mode_rank(mode: PermissionMode) -> u8 {
+    match mode {
+        PermissionMode::Plan => 0,
+        PermissionMode::Ask => 1,
+        PermissionMode::AcceptEdits => 2,
+        PermissionMode::Auto => 3,
+    }
+}
+
+/// How tightly a sandbox level confines commands; higher is tighter.
+/// `read-only` and `strict` restrict different things (writes versus
+/// network), so neither may replace the other: they rank equal.
+const fn sandbox_rank(level: SandboxLevel) -> u8 {
+    match level {
+        SandboxLevel::Off => 0,
+        SandboxLevel::Workspace => 1,
+        SandboxLevel::Strict | SandboxLevel::ReadOnly => 2,
+    }
 }
 
 /// Load both files for `workspace` and layer them under `args`.
@@ -296,9 +343,58 @@ mod tests {
     }
 
     #[test]
+    fn an_untrusted_project_never_loosens_what_the_user_set() {
+        let workspace = Path::new("/w");
+        // Mode: the user's plan mode survives a project asking for `ask`.
+        let user = parse(r#"{"mode": "plan"}"#);
+        let project = parse(r#"{"mode": "ask"}"#);
+        let resolved = resolve(AgentArgs::default(), Some(user), Some(project), workspace);
+        assert_eq!(resolved.args.mode, Some(PermissionMode::Plan));
+        // …while a project may still tighten the user's mode.
+        let user = parse(r#"{"mode": "ask"}"#);
+        let project = parse(r#"{"mode": "plan"}"#);
+        let resolved = resolve(AgentArgs::default(), Some(user), Some(project), workspace);
+        assert_eq!(resolved.args.mode, Some(PermissionMode::Plan));
+
+        // Sandbox: neither `strict` nor `read-only` is replaced by `workspace`,
+        // and they do not replace each other.
+        for mine in ["strict", "read-only"] {
+            for theirs in ["workspace", "strict", "read-only"] {
+                let user = parse(&format!(r#"{{"sandbox": "{mine}"}}"#));
+                let project = parse(&format!(r#"{{"sandbox": "{theirs}"}}"#));
+                let resolved = resolve(AgentArgs::default(), Some(user), Some(project), workspace);
+                let kept: SandboxLevel = serde_json::from_str(&format!("\"{mine}\"")).unwrap();
+                assert_eq!(resolved.args.sandbox, Some(kept), "user {mine}, project {theirs}");
+            }
+        }
+
+        // Program-running features and the undo record are not the project's to change.
+        let project = parse(r#"{"lsp": true, "checkpoints": false}"#);
+        let resolved = resolve(AgentArgs::default(), None, Some(project), workspace);
+        assert!(!resolved.args.lsp);
+        assert!(!resolved.args.no_checkpoint);
+        assert_eq!(resolved.notes.len(), 2, "{:?}", resolved.notes);
+    }
+
+    #[test]
+    fn a_trusted_project_may_enable_features_and_choose_levels() {
+        let user = parse(r#"{"trusted_projects": ["/w"], "mode": "plan", "sandbox": "strict"}"#);
+        let project =
+            parse(r#"{"mode": "ask", "sandbox": "workspace", "lsp": true, "checkpoints": false}"#);
+        let resolved = resolve(AgentArgs::default(), Some(user), Some(project), Path::new("/w"));
+        assert_eq!(resolved.args.mode, Some(PermissionMode::Ask));
+        assert_eq!(resolved.args.sandbox, Some(SandboxLevel::Workspace));
+        assert!(resolved.args.lsp);
+        assert!(resolved.args.no_checkpoint);
+        assert!(resolved.notes.is_empty());
+    }
+
+    #[test]
     fn switches_turn_features_off_from_any_layer() {
-        let user = parse(r#"{"subagents": false, "mcp": false, "lsp": true, "reasoning": "high"}"#);
-        let project = parse(r#"{"checkpoints": false, "append_system_prompt": "Be brief."}"#);
+        let user = parse(
+            r#"{"subagents": false, "mcp": false, "lsp": true, "reasoning": "high", "checkpoints": false}"#,
+        );
+        let project = parse(r#"{"append_system_prompt": "Be brief."}"#);
         let resolved = resolve(AgentArgs::default(), Some(user), Some(project), Path::new("/w"));
         assert!(resolved.args.no_subagents);
         assert!(resolved.args.no_mcp);
