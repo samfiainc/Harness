@@ -1,13 +1,18 @@
 //! Commands that inspect saved state without running the agent.
 
-use std::path::Path;
+use std::{path::Path, process::ExitCode};
 
 use anyhow::{Context, Result, anyhow};
 use harness_core::{RunId, SessionId};
 use harness_provider::ProviderRegistry;
-use harness_runtime::{FileSessionStore, SessionStore};
-use harness_tools::{Checkpoint, Workspace};
+use harness_runtime::{
+    ExportOptions, FileSessionStore, SessionStore, export_json, export_markdown, fork_session,
+    verify_session,
+};
+use harness_tools::{Checkpoint, SecretRedactor, Workspace};
 use serde_json::json;
+
+use crate::cli::ExportFormat;
 
 async fn open_store(data_dir: &Path) -> Result<FileSessionStore> {
     FileSessionStore::new(data_dir.join("sessions"))
@@ -68,6 +73,132 @@ pub async fn show(data_dir: &Path, id: SessionId, as_json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Environment variables whose values are scrubbed from exported transcripts,
+/// in addition to the redactor's built-in credential patterns.
+fn secret_values() -> Vec<String> {
+    std::env::vars()
+        .filter(|(name, value)| {
+            let name = name.to_ascii_uppercase();
+            value.len() >= 8
+                && ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
+                    .iter()
+                    .any(|marker| name.contains(marker))
+        })
+        .map(|(_, value)| value)
+        .collect()
+}
+
+pub async fn export(
+    data_dir: &Path,
+    id: SessionId,
+    format: ExportFormat,
+    include_events: bool,
+    output: Option<&Path>,
+) -> Result<()> {
+    let store = open_store(data_dir).await?;
+    let session = store.load(id).await?;
+    let events = store.events(id).await?;
+    let options = ExportOptions { include_events, ..ExportOptions::default() };
+    let redactor = SecretRedactor::new(secret_values());
+    let redact = |text: &str| redactor.redact(text);
+    let transcript = match format {
+        ExportFormat::Markdown => export_markdown(&session, &events, options, &redact),
+        ExportFormat::Json => export_json(&session, &events, options, &redact),
+    }
+    .map_err(|error| anyhow!(error))?;
+    match output {
+        Some(path) => {
+            tokio::fs::write(path, &transcript.content)
+                .await
+                .with_context(|| format!("write {}", path.display()))?;
+            eprintln!("wrote {} ({} bytes)", path.display(), transcript.content.len());
+        }
+        None => print!("{}", transcript.content),
+    }
+    Ok(())
+}
+
+pub async fn fork(data_dir: &Path, id: SessionId, as_json: bool) -> Result<()> {
+    let store = open_store(data_dir).await?;
+    let forked = fork_session(&store, id).await?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "session_id": forked.session.id,
+                "source_session_id": forked.source_session_id,
+            }))?
+        );
+    } else {
+        println!("forked {} into {}", id.short(), forked.session.id);
+        println!("continue it with: harness chat --resume {}", forked.session.id);
+    }
+    Ok(())
+}
+
+/// Returns a failing exit status when the session does not verify.
+pub async fn verify(data_dir: &Path, id: SessionId, as_json: bool) -> Result<ExitCode> {
+    let store = open_store(data_dir).await?;
+    let session = store.load(id).await?;
+    let events = store.events(id).await?;
+    let report = verify_session(&session, &events).map_err(|error| anyhow!(error))?;
+    if as_json {
+        let issues: Vec<_> = report
+            .issues
+            .iter()
+            .map(|issue| {
+                json!({
+                    "code": format!("{:?}", issue.code),
+                    "sequence": issue.sequence,
+                    "message": issue.message,
+                })
+            })
+            .collect();
+        let divergences: Vec<_> = report
+            .snapshot_divergences
+            .iter()
+            .map(|divergence| {
+                json!({
+                    "field": format!("{:?}", divergence.field),
+                    "replayed": divergence.replayed,
+                    "snapshot": divergence.snapshot,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "session_id": id,
+                "valid": report.is_valid(),
+                "events": events.len(),
+                "transcript_hash": report.transcript_hash,
+                "issues": issues,
+                "snapshot_divergences": divergences,
+            }))?
+        );
+    } else {
+        println!("session   {id}");
+        println!("events    {}", events.len());
+        println!("hash      {}", report.transcript_hash);
+        for issue in &report.issues {
+            match issue.sequence {
+                Some(sequence) => {
+                    println!("issue     #{sequence} {:?}: {}", issue.code, issue.message)
+                }
+                None => println!("issue     {:?}: {}", issue.code, issue.message),
+            }
+        }
+        for divergence in &report.snapshot_divergences {
+            println!(
+                "snapshot  {:?}: log says {}, snapshot says {}",
+                divergence.field, divergence.replayed, divergence.snapshot
+            );
+        }
+        println!("result    {}", if report.is_valid() { "valid" } else { "INVALID" });
+    }
+    Ok(if report.is_valid() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 pub async fn checkpoints(workspace: &Path, data_dir: &Path, as_json: bool) -> Result<()> {

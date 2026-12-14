@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use harness_core::{RunId, SessionId};
 use harness_runtime::PermissionMode;
 
@@ -45,6 +45,23 @@ pub enum Command {
     },
     /// Display a saved session transcript.
     Show { session: SessionId },
+    /// Write a session transcript as Markdown or JSON, with secrets redacted.
+    Export {
+        session: SessionId,
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = ExportFormat::Markdown)]
+        format: ExportFormat,
+        /// Include the full event log, not only the conversation.
+        #[arg(long)]
+        events: bool,
+        /// Write to this file instead of standard output.
+        #[arg(long, short = 'o', value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Copy a session so the original and the copy can continue separately.
+    Fork { session: SessionId },
+    /// Check a session's event log for corruption and internal consistency.
+    Verify { session: SessionId },
     /// List per-run file checkpoints for this workspace.
     Checkpoints,
     /// Restore files changed by a run, refusing later edits unless forced.
@@ -58,6 +75,12 @@ pub enum Command {
     Doctor,
     /// List the models in the built-in catalog.
     Models,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum ExportFormat {
+    Markdown,
+    Json,
 }
 
 /// Options shared by every command that drives the agent.
