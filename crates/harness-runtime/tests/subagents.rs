@@ -241,3 +241,60 @@ async fn a_step_limited_sub_agent_returns_a_flagged_partial_report() {
     assert!(report.starts_with("Still looking."), "{report}");
     assert!(report.contains("hit its step limit"), "{report}");
 }
+
+/// An approval handler that can only see the parent session, like a UI dialog.
+struct ParentOnly(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl harness_runtime::ApprovalHandler for ParentOnly {
+    async fn request(
+        &self,
+        _: harness_runtime::ApprovalRequest,
+    ) -> harness_runtime::ApprovalResponse {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        harness_runtime::ApprovalResponse::AllowOnce
+    }
+
+    fn serves_subagents(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn a_handler_that_cannot_see_sub_agents_makes_them_fail_closed_instead_of_hanging() {
+    let temp = tempdir().unwrap();
+    let provider = Script::new([
+        calls([task("general", "Create new.txt")]),
+        calls([ToolCall::new("write_file", json!({"path": "new.txt", "content": "x"}))]),
+        text_response("Approval is needed to write new.txt.", Usage::default()),
+        calls([ToolCall::new("write_file", json!({"path": "parent.txt", "content": "y"}))]),
+        text_response("Done.", Usage::default()),
+    ]);
+    let approvals = Arc::new(ParentOnly(std::sync::atomic::AtomicUsize::new(0)));
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    )
+    .with_permissions(Permissions::new(PermissionMode::Ask))
+    .with_approval_handler(approvals.clone())
+    .with_subagents(builtin_subagents());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        agent.run(&mut session, "go", CancellationToken::new()),
+    )
+    .await
+    .expect("a sub-agent's approval request must never hang the run")
+    .unwrap();
+
+    // The sub-agent was refused without the handler being consulted…
+    assert!(!temp.path().join("new.txt").exists());
+    let refusal = provider.requests()[2].messages.last().unwrap().text();
+    assert!(refusal.contains("nobody can approve"), "{refusal}");
+    // …while the parent's own call was approved through it as usual.
+    assert!(temp.path().join("parent.txt").exists());
+    assert_eq!(approvals.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

@@ -441,6 +441,18 @@ pub enum ApprovalResponse {
 #[async_trait]
 pub trait ApprovalHandler: Send + Sync + 'static {
     async fn request(&self, request: ApprovalRequest) -> ApprovalResponse;
+
+    /// Whether this handler can answer requests made by sub-agents.
+    ///
+    /// A sub-agent runs in its own session with its own event stream. A
+    /// handler that learns about pending approvals from the *parent* session's
+    /// events (a UI dialog, an API client) never sees a sub-agent's request
+    /// and would leave it waiting forever, so it must return `false`: the
+    /// sub-agent is then told the call cannot be approved, and reports that
+    /// back instead of hanging. Handlers that prompt directly keep the default.
+    fn serves_subagents(&self) -> bool {
+        true
+    }
 }
 
 /// The primary string a call acts on: a command line or a path.

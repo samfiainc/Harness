@@ -210,6 +210,7 @@ impl Agent {
             events,
             // Derived agents record into the checkpoint handed to their run.
             checkpoint_root: None,
+            approvals: self.approvals.clone().filter(|handler| handler.serves_subagents()),
             prompt_sections: Arc::new(Vec::new()),
             ..self.clone()
         }
