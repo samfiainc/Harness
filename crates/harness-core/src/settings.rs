@@ -153,6 +153,181 @@ impl Profile {
     }
 }
 
+/// A settings field that can be overridden by a process environment variable.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum SettingField {
+    Profile,
+    Provider,
+    Model,
+    MaxSteps,
+    MaxOutputTokens,
+    Temperature,
+    SystemPrompt,
+    ToolTimeoutSecs,
+    MaxToolOutputBytes,
+}
+
+/// The supported environment mapping for one settings field.
+///
+/// Frontends should apply `Profile` first, then apply the remaining values to
+/// the selected profile. These records are metadata; this module never reads or
+/// changes the process environment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EnvironmentOverride {
+    pub variable: &'static str,
+    pub field: SettingField,
+    pub description: &'static str,
+}
+
+impl EnvironmentOverride {
+    /// Parse an environment value according to this mapping, including the
+    /// same bounds enforced for settings files.
+    pub fn parse(&self, value: &str) -> Result<EnvironmentValue, SettingsError> {
+        let invalid = |message: String| SettingsError::InvalidEnvironmentValue {
+            variable: self.variable,
+            message,
+        };
+        match self.field {
+            SettingField::Profile => non_empty_environment_string(value)
+                .map(EnvironmentValue::Profile)
+                .ok_or_else(|| invalid("profile name must not be empty".into())),
+            SettingField::Provider => non_empty_environment_string(value)
+                .map(EnvironmentValue::Provider)
+                .ok_or_else(|| invalid("provider must not be empty".into())),
+            SettingField::Model => non_empty_environment_string(value)
+                .map(EnvironmentValue::Model)
+                .ok_or_else(|| invalid("model must not be empty".into())),
+            SettingField::MaxSteps => value
+                .parse::<usize>()
+                .ok()
+                .filter(|value| *value > 0)
+                .map(EnvironmentValue::MaxSteps)
+                .ok_or_else(|| invalid("expected an integer greater than zero".into())),
+            SettingField::MaxOutputTokens => value
+                .parse::<u32>()
+                .ok()
+                .filter(|value| *value > 0)
+                .map(EnvironmentValue::MaxOutputTokens)
+                .ok_or_else(|| invalid("expected an integer greater than zero".into())),
+            SettingField::Temperature => {
+                let temperature = value
+                    .parse::<f32>()
+                    .map_err(|_| invalid("expected a number between 0 and 2".into()))?;
+                if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
+                    return Err(invalid("expected a finite number between 0 and 2".into()));
+                }
+                Ok(EnvironmentValue::Temperature(temperature))
+            }
+            SettingField::SystemPrompt => Ok(EnvironmentValue::SystemPrompt(value.to_owned())),
+            SettingField::ToolTimeoutSecs => {
+                let seconds = value
+                    .parse::<u64>()
+                    .map_err(|_| invalid("expected a whole number of seconds".into()))?;
+                validate_tool_timeout(seconds).map_err(invalid)?;
+                Ok(EnvironmentValue::ToolTimeoutSecs(seconds))
+            }
+            SettingField::MaxToolOutputBytes => {
+                let bytes = value
+                    .parse::<usize>()
+                    .map_err(|_| invalid("expected a whole number of bytes".into()))?;
+                validate_tool_output_bytes(bytes).map_err(invalid)?;
+                Ok(EnvironmentValue::MaxToolOutputBytes(bytes))
+            }
+        }
+    }
+}
+
+/// A parsed environment override, retaining its destination and Rust type.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EnvironmentValue {
+    Profile(String),
+    Provider(String),
+    Model(String),
+    MaxSteps(usize),
+    MaxOutputTokens(u32),
+    Temperature(f32),
+    SystemPrompt(String),
+    ToolTimeoutSecs(u64),
+    MaxToolOutputBytes(usize),
+}
+
+impl EnvironmentValue {
+    #[must_use]
+    pub const fn field(&self) -> SettingField {
+        match self {
+            Self::Profile(_) => SettingField::Profile,
+            Self::Provider(_) => SettingField::Provider,
+            Self::Model(_) => SettingField::Model,
+            Self::MaxSteps(_) => SettingField::MaxSteps,
+            Self::MaxOutputTokens(_) => SettingField::MaxOutputTokens,
+            Self::Temperature(_) => SettingField::Temperature,
+            Self::SystemPrompt(_) => SettingField::SystemPrompt,
+            Self::ToolTimeoutSecs(_) => SettingField::ToolTimeoutSecs,
+            Self::MaxToolOutputBytes(_) => SettingField::MaxToolOutputBytes,
+        }
+    }
+}
+
+/// Environment variables recognized by configuration loaders, in application
+/// order. Command-line arguments should take precedence over these values.
+pub const ENVIRONMENT_OVERRIDES: &[EnvironmentOverride] = &[
+    EnvironmentOverride {
+        variable: "HARNESS_PROFILE",
+        field: SettingField::Profile,
+        description: "Select the active settings profile",
+    },
+    EnvironmentOverride {
+        variable: "HARNESS_PROVIDER",
+        field: SettingField::Provider,
+        description: "Override the model provider",
+    },
+    EnvironmentOverride {
+        variable: "HARNESS_MODEL",
+        field: SettingField::Model,
+        description: "Override the exact model identifier",
+    },
+    EnvironmentOverride {
+        variable: "HARNESS_MAX_STEPS",
+        field: SettingField::MaxSteps,
+        description: "Override the maximum model/tool iterations",
+    },
+    EnvironmentOverride {
+        variable: "HARNESS_MAX_OUTPUT_TOKENS",
+        field: SettingField::MaxOutputTokens,
+        description: "Override the completion output-token limit",
+    },
+    EnvironmentOverride {
+        variable: "HARNESS_TEMPERATURE",
+        field: SettingField::Temperature,
+        description: "Override the sampling temperature",
+    },
+    EnvironmentOverride {
+        variable: "HARNESS_SYSTEM_PROMPT",
+        field: SettingField::SystemPrompt,
+        description: "Override the system prompt",
+    },
+    EnvironmentOverride {
+        variable: "HARNESS_TOOL_TIMEOUT_SECS",
+        field: SettingField::ToolTimeoutSecs,
+        description: "Override the tool timeout in whole seconds",
+    },
+    EnvironmentOverride {
+        variable: "HARNESS_MAX_TOOL_OUTPUT_BYTES",
+        field: SettingField::MaxToolOutputBytes,
+        description: "Override the retained tool-output limit in bytes",
+    },
+];
+
+/// Find the specification for an environment variable name.
+#[must_use]
+pub fn environment_override(variable: &str) -> Option<&'static EnvironmentOverride> {
+    ENVIRONMENT_OVERRIDES.iter().find(|spec| spec.variable == variable)
+}
+
+fn non_empty_environment_string(value: &str) -> Option<String> {
+    (!value.trim().is_empty()).then(|| value.to_owned())
+}
+
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum SettingsError {
     #[error("unsupported settings version {found}; this build supports version {supported}")]
@@ -374,5 +549,81 @@ mod tests {
         assert!(
             matches!(nan.validate(), Err(ProfileError::InvalidTemperature(value)) if value.is_nan())
         );
+    }
+
+    #[test]
+    fn environment_specs_are_unique_and_discoverable() {
+        let mut variables = std::collections::BTreeSet::new();
+        let mut fields = std::collections::BTreeSet::new();
+        for spec in ENVIRONMENT_OVERRIDES {
+            assert!(spec.variable.starts_with("HARNESS_"));
+            assert!(!spec.description.is_empty());
+            assert!(variables.insert(spec.variable), "duplicate {}", spec.variable);
+            assert!(fields.insert(spec.field), "duplicate {:?}", spec.field);
+            assert_eq!(environment_override(spec.variable), Some(spec));
+        }
+        assert_eq!(variables.len(), 9);
+        assert_eq!(fields.len(), 9);
+        assert!(environment_override("PATH").is_none());
+    }
+
+    #[test]
+    fn environment_values_parse_to_typed_settings_values() {
+        let cases = [
+            ("HARNESS_PROFILE", "work", EnvironmentValue::Profile("work".into())),
+            ("HARNESS_PROVIDER", "openai", EnvironmentValue::Provider("openai".into())),
+            ("HARNESS_MODEL", "model-id", EnvironmentValue::Model("model-id".into())),
+            ("HARNESS_MAX_STEPS", "24", EnvironmentValue::MaxSteps(24)),
+            ("HARNESS_MAX_OUTPUT_TOKENS", "8192", EnvironmentValue::MaxOutputTokens(8192)),
+            ("HARNESS_TEMPERATURE", "0.25", EnvironmentValue::Temperature(0.25)),
+            (
+                "HARNESS_SYSTEM_PROMPT",
+                "Use the workspace",
+                EnvironmentValue::SystemPrompt("Use the workspace".into()),
+            ),
+            ("HARNESS_TOOL_TIMEOUT_SECS", "30", EnvironmentValue::ToolTimeoutSecs(30)),
+            (
+                "HARNESS_MAX_TOOL_OUTPUT_BYTES",
+                "65536",
+                EnvironmentValue::MaxToolOutputBytes(65_536),
+            ),
+        ];
+        for (variable, raw, expected) in cases {
+            let spec = environment_override(variable).unwrap();
+            let parsed = spec.parse(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.field(), spec.field);
+        }
+
+        let prompt = environment_override("HARNESS_SYSTEM_PROMPT").unwrap();
+        assert_eq!(prompt.parse("").unwrap(), EnvironmentValue::SystemPrompt(String::new()));
+    }
+
+    #[test]
+    fn environment_values_reject_invalid_numbers_and_limits() {
+        let maximum_seconds = (MAX_TOOL_TIMEOUT_SECS + 1).to_string();
+        let maximum_bytes = (MAX_TOOL_OUTPUT_BYTES + 1).to_string();
+        let cases = [
+            ("HARNESS_PROFILE", " "),
+            ("HARNESS_PROVIDER", ""),
+            ("HARNESS_MODEL", "\t"),
+            ("HARNESS_MAX_STEPS", "0"),
+            ("HARNESS_MAX_STEPS", "many"),
+            ("HARNESS_MAX_OUTPUT_TOKENS", "0"),
+            ("HARNESS_TEMPERATURE", "NaN"),
+            ("HARNESS_TEMPERATURE", "-0.1"),
+            ("HARNESS_TEMPERATURE", "2.1"),
+            ("HARNESS_TOOL_TIMEOUT_SECS", "0"),
+            ("HARNESS_TOOL_TIMEOUT_SECS", maximum_seconds.as_str()),
+            ("HARNESS_MAX_TOOL_OUTPUT_BYTES", "0"),
+            ("HARNESS_MAX_TOOL_OUTPUT_BYTES", maximum_bytes.as_str()),
+        ];
+        for (variable, raw) in cases {
+            let error = environment_override(variable).unwrap().parse(raw).unwrap_err();
+            assert!(
+                matches!(error, SettingsError::InvalidEnvironmentValue { variable: name, .. } if name == variable),
+                "unexpected error for {variable}={raw:?}: {error}"
+            );
+        }
     }
 }
