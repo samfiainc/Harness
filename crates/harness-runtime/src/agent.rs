@@ -6,6 +6,7 @@ use std::{
 
 use chrono::Utc;
 use futures::StreamExt;
+use harness_context::{ContextError, is_context_overflow};
 use harness_core::{
     Event, EventKind, FinishReason, Message, MessageId, Role, RunId, RuntimeConfig, Session,
     SessionId, SessionStatus, ToolCall, ToolResult, Usage,
@@ -20,9 +21,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, instrument, warn};
 
 use crate::{
-    ApprovalHandler, ApprovalRequest, ApprovalResponse, PermissionMode, PermissionOutcome,
-    Permissions, PromptContext, PromptGate, RunHooks, RuntimeError, SessionStore, Steering,
-    ToolGate, build_system_prompt, call_subject,
+    ApprovalHandler, ApprovalRequest, ApprovalResponse, ContextSettings, PermissionMode,
+    PermissionOutcome, Permissions, PromptContext, PromptGate, RunHooks, RuntimeError,
+    SessionStore, Steering, ToolGate, build_system_prompt, call_subject,
+    context::{Maintenance, ModelView},
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -63,6 +65,8 @@ pub struct Agent {
     prompt_sections: Arc<Vec<(String, String)>>,
     /// Whether to read `AGENTS.md`-style files into the system prompt.
     repository_instructions: bool,
+    /// Context-window management; `None` sends the transcript as it is.
+    context: Option<ContextSettings>,
     /// Token usage spent by sub-agents, keyed by the parent session that
     /// should account for it.
     delegated_usage: Arc<Mutex<HashMap<SessionId, Usage>>>,
@@ -89,6 +93,7 @@ impl Agent {
             hooks: None,
             prompt_sections: Arc::new(Vec::new()),
             repository_instructions: true,
+            context: None,
             delegated_usage: Arc::default(),
         }
     }
@@ -140,6 +145,14 @@ impl Agent {
         body: impl Into<String>,
     ) -> Self {
         Arc::make_mut(&mut self.prompt_sections).push((title.into(), body.into()));
+        self
+    }
+
+    /// Keep long sessions inside the model's context window by pruning old
+    /// tool output and summarising the oldest part of the conversation.
+    #[must_use]
+    pub fn with_context(mut self, settings: ContextSettings) -> Self {
+        self.context = Some(settings);
         self
     }
 
@@ -353,6 +366,8 @@ impl Agent {
         let mut steps = 0;
         let mut repetition = RepetitionGuard::default();
         let mut stop_continuations = 0;
+        let mut view = ModelView::new(&session.messages, self.context.as_ref());
+        let specs = self.tools.specs();
 
         for step in 0..self.config.max_steps {
             if cancellation.is_cancelled() {
@@ -364,25 +379,81 @@ impl Agent {
                     .await?;
             }
             debug!(step, "starting model completion");
-            let request = CompletionRequest {
-                model: self.config.model.clone(),
-                messages: std::iter::once(system.clone())
-                    .chain(session.messages.iter().cloned())
-                    .collect(),
-                tools: self.tools.specs(),
-                max_output_tokens: self.config.max_output_tokens,
-                temperature: self.config.temperature,
-                metadata: json!({"run_id": run_id.to_string(), "step": step}),
-            };
-            let completion =
+            view.sync(&session.messages);
+            let maintained = view
+                .maintain(&specs, self.provider.as_ref(), &self.config.model, &cancellation, false)
+                .await;
+            match maintained {
+                Ok(maintenance) => {
+                    self.apply_maintenance(session, run_id, maintenance, &mut view, &mut usage)
+                        .await?;
+                }
+                Err(ContextError::Cancelled) => {
+                    return self.cancelled(session, run_id, usage).await;
+                }
+                // Carry on with the unreduced view; if it really is too large
+                // the provider says so and the overflow path below takes over.
+                Err(error) => warn!(%error, "context maintenance failed"),
+            }
+            let mut recovered_overflow = false;
+            let completion = loop {
+                let request = CompletionRequest {
+                    model: self.config.model.clone(),
+                    messages: std::iter::once(system.clone())
+                        .chain(view.messages().iter().cloned())
+                        .collect(),
+                    tools: specs.clone(),
+                    max_output_tokens: self.config.max_output_tokens,
+                    temperature: self.config.temperature,
+                    metadata: json!({"run_id": run_id.to_string(), "step": step}),
+                };
                 match self.complete(request, session, run_id, cancellation.clone()).await {
-                    Ok(completion) => completion,
+                    Ok(completion) => break completion,
                     Err(RuntimeError::Cancelled) => {
                         return self.cancelled(session, run_id, usage).await;
                     }
+                    // The estimate was too optimistic: compact and try once more.
+                    Err(RuntimeError::Provider(error))
+                        if !recovered_overflow
+                            && view.is_managed()
+                            && is_context_overflow(&error) =>
+                    {
+                        recovered_overflow = true;
+                        view.record_overflow(&specs);
+                        let forced = view
+                            .maintain(
+                                &specs,
+                                self.provider.as_ref(),
+                                &self.config.model,
+                                &cancellation,
+                                true,
+                            )
+                            .await;
+                        match forced {
+                            Ok(maintenance) if maintenance.compaction.is_some() => {
+                                self.apply_maintenance(
+                                    session,
+                                    run_id,
+                                    maintenance,
+                                    &mut view,
+                                    &mut usage,
+                                )
+                                .await?;
+                            }
+                            Err(ContextError::Cancelled) => {
+                                return self.cancelled(session, run_id, usage).await;
+                            }
+                            _ => {
+                                let error = RuntimeError::Provider(error);
+                                return self.failed(session, run_id, usage, error).await;
+                            }
+                        }
+                    }
                     Err(error) => return self.failed(session, run_id, usage, error).await,
-                };
+                }
+            };
             steps += 1;
+            view.record_usage(completion.usage, &specs);
             usage.accumulate(completion.usage);
             response = completion.message.text();
             let tool_calls = completion.message.tool_calls.clone();
@@ -541,6 +612,46 @@ impl Agent {
             && self.observing_hooks(&call.name).is_none()
             && invalid_tool_arguments(&call.arguments).is_none()
             && self.permissions.evaluate(call, kind) == PermissionOutcome::Allow
+    }
+
+    /// Persist and announce what a context-maintenance pass did.
+    async fn apply_maintenance(
+        &self,
+        session: &mut Session,
+        run_id: RunId,
+        maintenance: Maintenance,
+        view: &mut ModelView,
+        usage: &mut Usage,
+    ) -> Result<(), RuntimeError> {
+        if let Some(report) = &maintenance.pruned {
+            debug!(
+                pruned = report.pruned,
+                deduplicated = report.deduplicated,
+                tokens_before = report.tokens_before,
+                tokens_after = report.tokens_after,
+                "pruned old tool output from the model's view"
+            );
+        }
+        let Some((report, marker)) = maintenance.compaction else { return Ok(()) };
+        usage.accumulate(report.summarizer_usage);
+        if let Some(marker) = marker {
+            // The view already holds this summary; the transcript copy only
+            // makes the compaction survive a resume.
+            self.emit(session, Some(run_id), EventKind::Message(marker)).await?;
+            view.skip_transcript_message();
+        }
+        self.emit(
+            session,
+            Some(run_id),
+            EventKind::Warning {
+                message: format!(
+                    "context compacted: {} earlier messages summarised (about {} → {} tokens)",
+                    report.removed_count, report.tokens_before, report.tokens_after
+                ),
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     /// The hooks, if any of them care about `tool`.

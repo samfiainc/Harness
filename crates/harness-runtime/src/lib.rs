@@ -4,6 +4,7 @@
 
 mod agent;
 mod approval;
+mod context;
 mod error;
 mod export;
 mod file_store;
@@ -29,6 +30,7 @@ pub use approval::{
     ApprovalAuditEvent, ApprovalAuditId, ApprovalAuditKind, ApprovalDecision, ApprovalError,
     ApprovalId, ApprovalRecord, ApprovalRejection, ApprovalScope, ApprovalStore, EffectFingerprint,
 };
+pub use context::{COMPACTION_METADATA_KEY, ContextSettings, context_view, is_compaction_marker};
 pub use error::RuntimeError;
 pub use export::{
     ArtifactReference, DEFAULT_MAX_INLINE_BYTES, ExportArtifact, ExportError, ExportOptions,
