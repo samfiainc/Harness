@@ -494,6 +494,22 @@ mod tests {
     }
 
     #[test]
+    fn explicit_option_rejection_overrides_a_capability_flag() {
+        let mut model = test_spec();
+        model.capabilities.tools = true;
+        let model = model.with_unsupported_options([ModelOption::Tools]);
+
+        assert!(!model.supports(ModelOption::Tools));
+        assert_eq!(
+            model.validate_options([ModelOption::Tools]).unwrap_err(),
+            ModelCatalogError::UnsupportedOption {
+                model: CatalogModelId::from("test-model"),
+                option: ModelOption::Tools,
+            }
+        );
+    }
+
+    #[test]
     fn validates_tools_vision_temperature_and_output_limit() {
         let model = test_spec().with_unsupported_options([ModelOption::Temperature]);
         let mut image = Message::user("describe this");
