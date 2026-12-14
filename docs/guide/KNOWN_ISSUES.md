@@ -10,8 +10,7 @@ Each reproduction below was run against the binary as written. The first two gro
 
 | Issue | Consequence |
 | --- | --- |
-| [Path rules do not fold case or backslashes](#path-rules-do-not-fold-case-or-backslashes-and-move_file-is-matched-as-written) | `--deny 'write_file(*.env)'` does not stop `PROD.ENV`; `--deny 'move_file(secrets/*)'` does not stop `./secrets/a.txt`. |
-| [`apply_patch` has no path to match](#apply_patch-cannot-be-restricted-by-path) | Path deny rules do not cover files changed by a patch. |
+| [Path rules do not fold case or backslashes](#path-rules-do-not-fold-case-or-backslashes) | `--deny 'write_file(*.env)'` does not stop `PROD.ENV`. |
 
 **Data you may expect to get back**
 
@@ -44,9 +43,9 @@ export DEMO=$(mktemp -d); mkdir -p "$DEMO/ws" "$DEMO/data"
 export HARNESS_DATA_DIR="$DEMO/data"; cd "$DEMO/ws"
 ```
 
-## Path rules do not fold case or backslashes, and `move_file` is matched as written
+## Path rules do not fold case or backslashes
 
-File-tool rules compare the pattern with the call's `path` after resolving `.` and `..` segments and doubled slashes, so `./secrets/a.txt` and `src/../secrets/a.txt` are matched as `secrets/a.txt`. Three spellings still get past a deny rule.
+File-tool rules compare the pattern with the call's `path` after resolving `.` and `..` segments and doubled slashes, so `./secrets/a.txt` and `src/../secrets/a.txt` are matched as `secrets/a.txt`. Two spellings still get past a deny rule.
 
 **Letter case.** Matching is case-sensitive, and the default file systems on macOS and Windows are not:
 
@@ -61,35 +60,7 @@ cat prod.env           # on macOS: x
 
 **Backslashes.** A backslash is not treated as a separator, so `secrets\a.txt` does not match `secrets/*`. On macOS and Linux that names a different file (one called `secrets\a.txt`); on Windows it is the same file. This was read from `normalize_path` in `crates/harness-runtime/src/permission.rs` and not run on Windows.
 
-**The source of `move_file`.** Only the `path` argument is tidied. The subject of `move_file` is its `source`, which is compared as written, and its `destination` is not compared at all:
-
-```sh
-mkdir -p secrets && echo s > secrets/n.txt
-cat > "$DEMO/script.json" <<'EOF'
-[{"tool_calls":[{"name":"move_file","arguments":{"source":"./secrets/n.txt","destination":"out.txt"}}]},{"text":"done"}]
-EOF
-HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness run go --provider mock --mode auto --deny 'move_file(secrets/*)' < /dev/null
-ls out.txt             # exists; with "source":"secrets/n.txt" the move is denied
-```
-
-Workaround: add the capitalisations you care about, start `move_file` patterns with `*` (`*secrets/*`), or deny `move_file` outright.
-
-## `apply_patch` cannot be restricted by path
-
-A subject rule is matched against a call's `command`, `path`, `url`, or similar argument. `apply_patch` has only a `patch` argument, so no subject rule ever matches it, and a path-based deny rule on the other edit tools does not cover files it creates or changes.
-
-```sh
-cat > "$DEMO/script.json" <<'EOF'
-[{"tool_calls":[{"name":"apply_patch","arguments":{"patch":"*** Begin Patch\n*** Add File: prod.env\n+SECRET=1\n*** End Patch"}}]},{"text":"done"}]
-EOF
-HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness run go --provider mock --mode auto \
-  --deny 'write_file(*.env)' --deny 'edit_file(*.env)' --deny 'apply_patch(*.env)' < /dev/null
-ls prod.env            # exists
-```
-
-Similarly, the subject of `move_file` is its `source`; the destination is not matched, so `--deny 'write_file(secrets/*)' --deny 'move_file(secrets/*)'` does not stop a move of `free.txt` to `secrets/z.txt`.
-
-Workaround: `--deny apply_patch`, or a `PreToolUse` hook that inspects the patch text ([example](extending.md#block-writes-to-a-path)).
+Workaround: add the capitalisations you care about.
 
 ## Four hook events are accepted but never fire
 
