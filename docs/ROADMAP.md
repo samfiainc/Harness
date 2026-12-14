@@ -1,52 +1,74 @@
 # Roadmap
 
-This roadmap distinguishes implemented foundations from planned work. Checkmarks mean code and tests exist, not that the entire subsystem is finished.
+A checkmark means the code exists, is wired into the `harness` binary, and has tests. It does not mean the subsystem is finished. Items under "Next" are ordered by how much they matter.
 
-## Phase 0 — Durable vertical slice
+## Done
 
-- [x] Rust workspace and stable domain types
-- [x] Streaming provider abstraction and deterministic scripted provider
-- [x] OpenAI-compatible SSE provider with tool-call assembly
-- [x] Safe file reads, atomic writes, exact edits, listing, and direct process execution
-- [x] Event-sourced runtime with cancellation and bounded steps
-- [x] Atomic snapshots, append-only event logs, listing, and resume
-- [x] CLI streaming and JSON automation
-- [ ] Anthropic provider
-- [ ] Retry policy, rate-limit awareness, and explicit model-boundary failover
+### Agent loop
+- [x] Event-sourced runs with cancellation, bounded steps, and one terminal event
+- [x] Concurrent execution of consecutive read-only tool calls
+- [x] Steering: input typed during a run is delivered at the next step
+- [x] Crash recovery and repair of interrupted tool calls on resume
+- [x] Stall detection for runs repeating identical tool calls
+- [x] Sub-agents (`task` tool) with isolated context, shared permissions and undo, usage roll-up
 
-## Phase 1 — Professional coding workflow
+### Safety
+- [x] Permission modes (plan, ask, accept-edits, auto) with allow / ask / deny rules
+- [x] Interactive approvals in the terminal, the TUI, and over the API
+- [x] Command classification: read-only commands skip the prompt, destructive ones always ask
+- [x] OS sandbox for shell tools: Seatbelt (macOS), bubblewrap (Linux), fail-closed selection
+- [x] Per-run file checkpoints and conflict-safe rollback
+- [x] Project trust for settings, hooks, MCP servers, and language-server definitions
+- [x] Secret redaction for exports; credential scrubbing for spawned processes
 
-- [x] Fast content search and symbol-aware repository map
-- [x] Lazy per-run checkpoints and conflict-safe rollback
-- [ ] Unified patch transactions and diff review
-- [ ] Prepared tool effects, policy decisions, approvals, and audit records
-- [ ] macOS and Linux OS-level process sandboxing with fail-closed configuration
-- [ ] Interactive Ratatui interface with diffs, queued input, and approval controls
-- [ ] Rich diagnostics, cost/latency metrics, and artifact references for large outputs
-- [ ] Configuration files, repository instructions, profiles, and secret redaction
+### Context
+- [x] Token estimation calibrated against provider-reported usage
+- [x] Tool-result pruning and summarising compaction, persisted across resume
+- [x] Recovery from provider context-overflow errors
+- [x] Layered instruction files with imports
 
-## Phase 2 — Long-running and connected work
+### Tools
+- [x] Read, write, exact and fuzzy-tolerant edit, multi-edit, Codex-format patch, move, delete
+- [x] Ripgrep-class search, glob, directory tree, repository map
+- [x] Shell, background processes, git (status, diff, log, show, blame, branch, commit)
+- [x] Web fetch with SSRF protection, task list
 
-- [ ] Schema-versioned compaction views and deterministic context reconstruction
-- [ ] Session fork, rewind, replay, and export
-- [ ] MCP client with namespaced dynamic tools and security configuration fingerprints
-- [ ] LSP diagnostics, definitions, and references
-- [ ] Background process registry and event-driven continuation
-- [ ] Git worktree checkpoints and isolated writer tasks
+### Models
+- [x] Anthropic (prompt caching), OpenAI Chat Completions and Responses, Gemini, Ollama
+- [x] OpenAI-compatible presets and custom base URLs
+- [x] Model catalog with context windows and list prices; retry, rate-limit tracking, failover
 
-## Phase 3 — Orchestration and evidence
+### Connectivity and extension
+- [x] MCP client: stdio, Streamable HTTP, SSE; resources and prompts; server trust
+- [x] LSP client: built-in server registry, navigation tools, diagnostics after edits (opt-in)
+- [x] Skills, custom slash commands, custom agents, lifecycle hooks
+- [x] HTTP + SSE + WebSocket API with resumable streams, approvals, and steering
 
-- [ ] Bounded task DAG scheduler with depth, fan-out, and budget limits
-- [ ] Read-only research agents and clean-context reviewers
-- [ ] Isolated implementation agents with explicit integration ownership
-- [ ] Deterministic transcript replay and verifier replay
-- [ ] Versioned evaluation manifests, independent verdicts, and paired comparisons
-- [ ] Terminal-Bench and SWE-bench adapters with complete attempt artifacts
+### Interfaces
+- [x] Full-screen terminal UI
+- [x] Line-oriented chat
+- [x] One-shot runs with JSON and streaming-JSON output and meaningful exit codes
+- [x] Session list, show, export, fork, verify
 
-## Explicit non-goals for the initial releases
+## Next
 
-- Claiming a security sandbox before the OS boundary is implemented and tested.
+1. **Verify against live providers.** Every adapter is tested against fixtures and mock servers only. Run the provider matrix against the real APIs and record the results.
+2. **Linux and Windows.** Get CI green on both; run the bubblewrap integration tests on a Linux runner with user namespaces.
+3. **Run the evaluation adapters.** The Terminal-Bench and SWE-bench adapters exist but no benchmark has been run. Publish a baseline before making quality claims.
+4. **TUI hand-test.** The UI is covered by state, render, and pseudo-terminal tests; it still needs a pass in real terminal emulators (kitty keyboard protocol, mouse, suspend).
+5. **Manual `/compact` and `/model` in the TUI.** The command seam exists; the handlers report "not available".
+6. **Per-request usage events**, so frontends can show exact context usage instead of an estimate.
+7. **Sub-agent visibility.** Forward sub-agent events to the parent's stream so UIs can show nested progress; per-agent model selection.
+8. **MCP OAuth** and automatic Streamable-HTTP → SSE fallback.
+9. **Durable session deletion** and a session index, so listing does not read every snapshot.
+10. **Sandbox the remaining process spawns** (git tools, hooks, MCP stdio servers) and add Landlock as a second Linux backend.
+11. **ratatui 0.30**, removing the three advisory exceptions in `deny.toml`.
+12. **Images** in prompts and tool results.
+
+## Explicit non-goals
+
+- Claiming a security boundary that is not enforced and tested on that platform.
 - Unstructured swarms of agents editing one checkout.
 - Silent model failover in the middle of a tool side effect.
-- Automatically rerunning non-idempotent tools after a crash.
+- Automatically re-running non-idempotent tools after a crash.
 - Treating benchmark scores or generated summaries as proof of correctness.
