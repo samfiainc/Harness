@@ -33,6 +33,7 @@ mod shell;
 mod todo;
 mod tool;
 mod tree;
+mod web_fetch;
 mod workspace;
 mod write_file;
 
@@ -78,6 +79,7 @@ pub use todo::{
 };
 pub use tool::{SharedTool, Tool, ToolContext, ToolOutput};
 pub use tree::DirectoryTree;
+pub use web_fetch::{AddressClass, classify_address};
 pub use workspace::Workspace;
 pub use write_file::WriteFile;
 
