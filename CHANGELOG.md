@@ -17,6 +17,8 @@ All notable changes to Harness are recorded here. The project has not made a tag
 - **Settings:** layered `settings.json` files with project trust; `harness config`, `harness init`, `harness models`, `harness mcp`, and shell completions.
 
 ### Changed
+- A run that stops at a limit (`max_steps`, `max_tokens`) now exits with status `3` instead of `2`, which the argument parser uses for usage errors.
+- `harness serve` rejects `--resume` and `--continue` instead of ignoring them.
 - The default command is now the terminal UI; the provider is detected from configured API keys instead of defaulting to the offline mock.
 - The default permission mode is `ask`: edits and commands need approval unless a mode or rule pre-approves them. Non-interactive runs refuse such calls instead of running them.
 - `edit_file` falls back through safe whitespace and line-ending normalisations when an exact match fails, and reports the closest region otherwise.
