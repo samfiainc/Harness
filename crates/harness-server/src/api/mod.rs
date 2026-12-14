@@ -1,5 +1,6 @@
 //! REST handlers and the request-parsing helpers they share.
 
+pub(crate) mod control;
 pub(crate) mod runs;
 pub(crate) mod sessions;
 pub(crate) mod transcript;

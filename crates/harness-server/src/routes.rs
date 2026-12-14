@@ -83,6 +83,19 @@ fn table() -> Vec<Route> {
             Standard,
             api::runs::cancel,
         ),
+        route(
+            Method::POST,
+            "/v1/sessions/{session_id}/runs/{run_id}/steer",
+            Standard,
+            api::control::steer,
+        ),
+        route(Method::GET, "/v1/sessions/{session_id}/approvals", Standard, api::control::pending),
+        route(
+            Method::POST,
+            "/v1/sessions/{session_id}/approvals/{call_id}",
+            Standard,
+            api::control::respond,
+        ),
         route(Method::POST, "/v1/sessions/{session_id}/admissions", Admission, api::runs::admit),
         route(
             Method::GET,

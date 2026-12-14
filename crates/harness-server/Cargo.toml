@@ -27,6 +27,7 @@ tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 harness-tools = { path = "../harness-tools" }
 http-body-util = "0.1"
 reqwest.workspace = true
