@@ -420,6 +420,11 @@ fn api_error(status: StatusCode, body: &str) -> ProviderError {
 
 #[cfg(test)]
 mod tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
     use super::*;
 
     #[test]
@@ -494,5 +499,167 @@ mod tests {
         let provider = OllamaProvider::new("http://localhost:11434/").unwrap();
         assert_eq!(provider.id(), "ollama");
         assert_eq!(provider.endpoint(), "http://localhost:11434/api/chat");
+    }
+
+    #[tokio::test]
+    async fn parses_fragmented_ndjson_tool_calls_and_usage() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await;
+            assert!(request.starts_with("POST /api/chat HTTP/1.1\r\n"));
+            assert!(request.to_ascii_lowercase().contains("accept: application/x-ndjson\r\n"));
+            let body: Value =
+                serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(body["model"], "qwen3");
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["options"]["num_predict"], 64);
+            assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+
+            let chunks = [
+                r#"{"model":"qwen3","message":{"role":"assistant","content":"Hello","thinking":"Thinking"},"done":false}"#,
+                r#"{"model":"qwen3","message":{"role":"assistant","tool_calls":[{"function":{"index":0,"name":"read_","arguments":"{\"path\":"}}]},"done":false}"#,
+                r#"{"model":"qwen3","message":{"role":"assistant","tool_calls":[{"function":{"index":0,"name":"file","arguments":"\"a.rs\"}"}}]},"done":false}"#,
+                r#"{"model":"qwen3","message":{"role":"assistant","tool_calls":[{"function":{"name":"list_files","arguments":{"path":"."}}}]},"done":false}"#,
+                r#"{"model":"qwen3","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":19,"prompt_eval_cached_count":7,"eval_count":5}"#,
+            ];
+            let mut response = String::from(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\nconnection: close\r\n\r\n",
+            );
+            for chunk in chunks {
+                response.push_str(chunk);
+                response.push_str("\r\n");
+            }
+            for fragment in response.as_bytes().chunks(17) {
+                socket.write_all(fragment).await.unwrap();
+            }
+        });
+
+        let provider = OllamaProvider::new(format!("http://{address}")).unwrap();
+        let mut request = CompletionRequest::new("qwen3", vec![Message::user("inspect")]);
+        request.max_output_tokens = 64;
+        request.tools = vec![ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            input_schema: json!({"type":"object"}),
+        }];
+        let stream = provider.complete(request, CancellationToken::new()).await.unwrap();
+        let events =
+            stream.collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+        server.await.unwrap();
+
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[0], StreamEvent::TextDelta("Hello".into()));
+        assert_eq!(events[1], StreamEvent::ReasoningDelta("Thinking".into()));
+        assert!(
+            matches!(&events[2], StreamEvent::ToolCall(call) if call.name == "read_file" && call.arguments == json!({"path":"a.rs"}))
+        );
+        assert!(
+            matches!(&events[3], StreamEvent::ToolCall(call) if call.name == "list_files" && call.arguments == json!({"path":"."}))
+        );
+        assert_eq!(
+            events[4],
+            StreamEvent::Usage(Usage {
+                input_tokens: 19,
+                output_tokens: 5,
+                cache_read_tokens: 7,
+                cache_write_tokens: 0,
+            })
+        );
+        assert_eq!(events[5], StreamEvent::Done(StopReason::ToolUse));
+    }
+
+    #[tokio::test]
+    async fn maps_model_not_found_http_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_request(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{\"error\":\"model 'missing' not found\"}",
+                )
+                .await
+                .unwrap();
+        });
+        let provider = OllamaProvider::new(format!("http://{address}")).unwrap();
+        let error = match provider
+            .complete(
+                CompletionRequest::new("missing", vec![Message::user("hello")]),
+                CancellationToken::new(),
+            )
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("missing model unexpectedly succeeded"),
+        };
+        server.await.unwrap();
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(error.message.contains("model 'missing' not found"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_an_active_ndjson_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_request(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\nconnection: close\r\n\r\n{\"message\":{\"role\":\"assistant\",\"content\":\"started\"},\"done\":false}\n",
+                )
+                .await
+                .unwrap();
+            let mut closed = [0_u8; 1];
+            assert_eq!(socket.read(&mut closed).await.unwrap(), 0);
+        });
+        let provider = OllamaProvider::new(format!("http://{address}")).unwrap();
+        let cancellation = CancellationToken::new();
+        let mut stream = provider
+            .complete(
+                CompletionRequest::new("qwen3", vec![Message::user("hello")]),
+                cancellation.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), StreamEvent::TextDelta("started".into()));
+        cancellation.cancel();
+        assert_eq!(stream.next().await.unwrap().unwrap_err().kind, ProviderErrorKind::Cancelled);
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server did not observe the cancelled response")
+            .unwrap();
+    }
+
+    async fn read_http_request(socket: &mut TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        loop {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert_ne!(read, 0, "connection closed before the request was complete");
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(headers_end) = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|position| position + 4)
+            {
+                let headers = String::from_utf8_lossy(&request[..headers_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= headers_end + content_length {
+                    return String::from_utf8(request).unwrap();
+                }
+            }
+        }
     }
 }
