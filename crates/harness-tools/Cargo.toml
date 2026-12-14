@@ -26,4 +26,9 @@ tree-sitter-typescript = "0.23"
 uuid.workspace = true
 
 [dev-dependencies]
+criterion = { version = "0.5", features = ["async_tokio"] }
 tempfile = "3.23"
+
+[[bench]]
+name = "performance"
+harness = false
