@@ -501,6 +501,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-lsp"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "harness-provider"
 version = "0.1.0"
 dependencies = [
