@@ -1,17 +1,17 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    process::Stdio,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
-    process::{Child, Command},
+    io::{AsyncRead, AsyncWrite},
+    process::Command,
     sync::{broadcast, mpsc, oneshot},
     task::JoinHandle,
     time,
@@ -19,18 +19,141 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CallToolResult, InitializeResult, McpConfig, McpError, McpTool, NamespacedTool,
-    ServerNotification, namespaced_tool_specs, protocol::RpcErrorObject, tool::remote_name,
+    CallToolResult, EnvLookup, GetPromptResult, InitializeResult, LoggingLevel, McpConfig,
+    McpError, McpServerConfig, McpTool, McpTransportConfig, NamespacedTool, ProcessEnv,
+    ProgressUpdate, Prompt, ReadResourceResult, Resource, ResourceTemplate, ServerNotification,
+    config::SUPPORTED_PROTOCOL_VERSIONS,
+    namespaced_tool_specs,
+    protocol::RpcErrorObject,
+    transport::{
+        Frame, FrameKind, Incoming, StderrBuffer, Transport, TransportGuard,
+        http::{self, HttpOptions},
+        lock, sse,
+        stdio::{self, StdioLimits},
+    },
 };
 
+/// The variables a configured stdio server inherits from Harness's own environment.
+///
+/// Harness's environment usually holds model-provider API keys and other credentials, and an MCP
+/// server is third-party code, so servers started from configuration get only what a program
+/// needs to run at all: identity, paths, locale, temporary directories, proxy and certificate
+/// settings. Anything else a server needs must be passed explicitly through its `env` block,
+/// where `${VAR}` copies a value from Harness's environment.
+pub const INHERITED_ENV_VARS: &[&str] = &[
+    // POSIX basics
+    "HOME",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "TERM",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "TMPDIR",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    // Windows basics
+    "APPDATA",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+    // Network reachability, without which package runners such as npx cannot work
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+];
+
+/// The subset of `env` a configured stdio server inherits; see [`INHERITED_ENV_VARS`].
+#[must_use]
+pub fn inherited_environment(env: &dyn EnvLookup) -> Vec<(String, String)> {
+    INHERITED_ENV_VARS
+        .iter()
+        .filter_map(|name| env.var(name).map(|value| ((*name).to_owned(), value)))
+        .collect()
+}
+
+/// How much captured stderr is attached to a startup failure.
+const STARTUP_STDERR_BYTES: usize = 2 * 1024;
+/// Longest rendering of a server log entry forwarded to `tracing`.
+const MAX_LOGGED_BYTES: usize = 2 * 1024;
+
 type PendingRequest = oneshot::Sender<Result<Value, McpError>>;
+
+/// Per-request settings. The default uses the connection's timeout, cannot be cancelled, and
+/// does not ask for progress.
+#[derive(Clone, Debug, Default)]
+pub struct RequestOptions {
+    /// Overrides [`McpConfig::request_timeout`] for this request.
+    pub timeout: Option<Duration>,
+    /// When this fires the request fails with [`McpError::Cancelled`] and the server is told to
+    /// stop through `notifications/cancelled`.
+    pub cancellation: CancellationToken,
+    /// Where `notifications/progress` updates for this request are delivered. Setting it attaches
+    /// a progress token to the request. Updates are dropped while the channel is full, so a slow
+    /// consumer never delays the response.
+    pub progress: Option<mpsc::Sender<ProgressUpdate>>,
+}
+
+impl RequestOptions {
+    #[must_use]
+    pub fn cancellable(cancellation: CancellationToken) -> Self {
+        Self { cancellation, ..Self::default() }
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    #[must_use]
+    pub fn with_progress(mut self, progress: mpsc::Sender<ProgressUpdate>) -> Self {
+        self.progress = Some(progress);
+        self
+    }
+}
+
+impl From<CancellationToken> for RequestOptions {
+    fn from(cancellation: CancellationToken) -> Self {
+        Self::cancellable(cancellation)
+    }
+}
 
 struct Shared {
     next_request_id: AtomicU64,
     pending: Mutex<BTreeMap<u64, PendingRequest>>,
-    outbound: mpsc::Sender<Vec<u8>>,
+    progress: Mutex<BTreeMap<u64, mpsc::Sender<ProgressUpdate>>>,
+    outbound: mpsc::Sender<Frame>,
     notifications: broadcast::Sender<ServerNotification>,
     closed: Mutex<Option<McpError>>,
+    closed_signal: CancellationToken,
+    malformed_messages: AtomicU64,
     max_message_bytes: usize,
 }
 
@@ -60,86 +183,176 @@ impl Shared {
         for (_, request) in pending {
             let _ = request.send(Err(error.clone()));
         }
+        lock(&self.progress).clear();
+        self.closed_signal.cancel();
+    }
+
+    fn complete(&self, id: u64, result: Result<Value, McpError>) {
+        let Some(request) = lock(&self.pending).remove(&id) else {
+            tracing::debug!(request_id = id, "ignoring late, duplicate or unknown MCP response");
+            return;
+        };
+        let _ = request.send(result);
+    }
+
+    fn malformed(&self, detail: &str) {
+        self.malformed_messages.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(detail, "ignoring malformed MCP message");
+    }
+
+    fn encode<T: Serialize>(&self, message: &T) -> Result<Vec<u8>, McpError> {
+        let bytes = serde_json::to_vec(message)
+            .map_err(|error| McpError::Protocol(format!("could not encode JSON-RPC: {error}")))?;
+        if bytes.len() > self.max_message_bytes {
+            return Err(McpError::MessageTooLarge {
+                size: bytes.len(),
+                max: self.max_message_bytes,
+            });
+        }
+        Ok(bytes)
     }
 }
 
-/// An initialized MCP client connected to one server.
-///
-/// Dropping the client aborts its transport tasks. Clients created with [`McpClient::spawn`]
-/// also terminate their child process. Use [`McpClient::shutdown`] to wait for process cleanup.
-pub struct McpClient {
+/// Field order is fixed (`jsonrpc`, `id`, `method`, `params`) regardless of how `serde_json`
+/// orders maps, which keeps traffic easy to read and to match in line-oriented test servers.
+#[derive(Serialize)]
+struct OutgoingMessage<'a> {
+    jsonrpc: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    method: &'a str,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    params: &'a Value,
+}
+
+/// The request/notification machinery, usable before initialization has produced a client.
+struct Core {
     config: McpConfig,
     shared: Arc<Shared>,
-    reader_task: JoinHandle<()>,
-    writer_task: JoinHandle<()>,
-    child: Option<Child>,
-    initialization: Option<InitializeResult>,
 }
 
-impl McpClient {
-    /// Spawn an MCP server and connect to its stdin/stdout.
-    ///
-    /// The command's stdin and stdout are always piped; stderr remains inherited so server
-    /// diagnostics cannot corrupt JSON-RPC messages. The child is killed if initialization fails.
-    pub async fn spawn(command: &mut Command, config: McpConfig) -> Result<Self, McpError> {
-        config.validate()?;
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| McpError::io("spawning MCP server", error))?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
-            let _ = child.kill().await;
-            return Err(McpError::Protocol(
-                "spawned MCP server did not provide piped stdin and stdout".into(),
-            ));
+/// Removes a request's bookkeeping when its future completes or is dropped, and tells the server
+/// to stop working on a request nobody is waiting for any more.
+struct PendingGuard<'a> {
+    shared: &'a Shared,
+    id: u64,
+    cancellable: bool,
+    sent: AtomicBool,
+    /// Why the request is being abandoned; `None` once it has completed.
+    abandoned: Option<&'static str>,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        lock(&self.shared.progress).remove(&self.id);
+        let Some(reason) = self.abandoned else { return };
+        lock(&self.shared.pending).remove(&self.id);
+        if !self.cancellable || !self.sent.load(Ordering::Relaxed) {
+            return;
+        }
+        let params = json!({ "requestId": self.id, "reason": reason });
+        let message = OutgoingMessage {
+            jsonrpc: "2.0",
+            id: None,
+            method: "notifications/cancelled",
+            params: &params,
         };
-        Self::start(stdout, stdin, Some(child), config).await
+        let Ok(bytes) = self.shared.encode(&message) else { return };
+        let frame =
+            Frame { bytes, kind: FrameKind::Notification, id: None, cancels: Some(self.id) };
+        if let Err(error) = self.shared.outbound.try_send(frame) {
+            tracing::debug!(%error, request_id = self.id, "could not queue MCP cancellation");
+        }
+    }
+}
+
+impl Core {
+    async fn request(
+        &self,
+        method: &str,
+        mut params: Value,
+        options: RequestOptions,
+    ) -> Result<Value, McpError> {
+        if options.cancellation.is_cancelled() {
+            return Err(McpError::Cancelled);
+        }
+        self.shared.check_open()?;
+        let timeout = options.timeout.unwrap_or(self.config.request_timeout);
+        let id = self.shared.next_request_id.fetch_add(1, Ordering::Relaxed);
+        if let (Some(_), Value::Object(object)) = (&options.progress, &mut params) {
+            let meta = object.entry("_meta").or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(meta) = meta {
+                meta.insert("progressToken".to_owned(), json!(id));
+            }
+        }
+        let is_initialize = method == "initialize";
+        let bytes = self.shared.encode(&OutgoingMessage {
+            jsonrpc: "2.0",
+            id: Some(id),
+            method,
+            params: &params,
+        })?;
+        let frame = Frame {
+            bytes,
+            kind: if is_initialize { FrameKind::Initialize } else { FrameKind::Request },
+            id: Some(id),
+            cancels: None,
+        };
+
+        let (response, receiver) = oneshot::channel();
+        lock(&self.shared.pending).insert(id, response);
+        let mut guard = PendingGuard {
+            shared: &self.shared,
+            id,
+            // The specification forbids cancelling `initialize`.
+            cancellable: !is_initialize,
+            sent: AtomicBool::new(false),
+            abandoned: Some("request abandoned by the client"),
+        };
+        if let Some(progress) = options.progress {
+            lock(&self.shared.progress).insert(id, progress);
+        }
+        // The connection may have closed between the first check and registering the request.
+        self.shared.check_open()?;
+
+        let sent = &guard.sent;
+        let exchange = async {
+            self.shared.outbound.send(frame).await.map_err(|_| self.shared.closed_error())?;
+            sent.store(true, Ordering::Relaxed);
+            receiver.await.map_err(|_| self.shared.closed_error())?
+        };
+        let (outcome, abandoned) = tokio::select! {
+            biased;
+            () = options.cancellation.cancelled() => {
+                (Err(McpError::Cancelled), Some("client cancelled the request"))
+            }
+            () = time::sleep(timeout) => {
+                (Err(McpError::Timeout(timeout)), Some("request timed out"))
+            }
+            result = exchange => (result, None),
+        };
+        guard.abandoned = abandoned;
+        outcome
     }
 
-    /// Connect over an existing byte stream pair and perform MCP initialization.
-    ///
-    /// This is useful for custom stdio-like transports and deterministic local fake servers.
-    pub async fn connect<R, W>(reader: R, writer: W, config: McpConfig) -> Result<Self, McpError>
-    where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        config.validate()?;
-        Self::start(reader, writer, None, config).await
-    }
-
-    async fn start<R, W>(
-        reader: R,
-        writer: W,
-        child: Option<Child>,
-        config: McpConfig,
-    ) -> Result<Self, McpError>
-    where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        let (outbound, outbound_rx) = mpsc::channel(config.outbound_queue_capacity);
-        let (notifications, _) = broadcast::channel(config.notification_capacity);
-        let shared = Arc::new(Shared {
-            next_request_id: AtomicU64::new(1),
-            pending: Mutex::new(BTreeMap::new()),
-            outbound,
-            notifications,
-            closed: Mutex::new(None),
-            max_message_bytes: config.max_message_bytes,
-        });
-        let writer_task = tokio::spawn(writer_loop(writer, outbound_rx, shared.clone()));
-        let reader_task = tokio::spawn(reader_loop(reader, shared.clone()));
-        let mut client =
-            Self { config, shared, reader_task, writer_task, child, initialization: None };
-        let initialization = client.initialize().await?;
-        client.initialization = Some(initialization);
-        Ok(client)
+    async fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
+        self.shared.check_open()?;
+        let bytes = self.shared.encode(&OutgoingMessage {
+            jsonrpc: "2.0",
+            id: None,
+            method,
+            params: &params,
+        })?;
+        let kind = if method == "notifications/initialized" {
+            FrameKind::Initialized
+        } else {
+            FrameKind::Notification
+        };
+        let frame = Frame { bytes, kind, id: None, cancels: None };
+        time::timeout(self.config.request_timeout, self.shared.outbound.send(frame))
+            .await
+            .map_err(|_| McpError::Timeout(self.config.request_timeout))?
+            .map_err(|_| self.shared.closed_error())
     }
 
     async fn initialize(&self) -> Result<InitializeResult, McpError> {
@@ -151,35 +364,248 @@ impl McpClient {
                 "version": self.config.client_version,
             }
         });
-        let result = self.request("initialize", params, CancellationToken::new()).await?;
+        let result = self.request("initialize", params, RequestOptions::default()).await?;
         let initialization: InitializeResult = serde_json::from_value(result)
             .map_err(|error| McpError::Protocol(format!("invalid initialize result: {error}")))?;
-        if initialization.protocol_version != self.config.protocol_version {
+        let selected = initialization.protocol_version.as_str();
+        if selected != self.config.protocol_version
+            && !SUPPORTED_PROTOCOL_VERSIONS.contains(&selected)
+        {
             return Err(McpError::Protocol(format!(
-                "server selected unsupported MCP protocol {:?}; client requested {:?}",
-                initialization.protocol_version, self.config.protocol_version
+                "server selected unsupported MCP protocol {selected:?}; this client supports {}",
+                SUPPORTED_PROTOCOL_VERSIONS.join(", ")
             )));
         }
-        self.notify("notifications/initialized", None).await?;
+        self.notify("notifications/initialized", Value::Null).await?;
         Ok(initialization)
+    }
+}
+
+/// An initialized MCP client connected to one server.
+///
+/// Dropping the client stops its transport tasks and kills a server process it spawned. Use
+/// [`McpClient::shutdown`] to end the session cleanly and wait for the process to exit.
+pub struct McpClient {
+    core: Core,
+    router: JoinHandle<()>,
+    guard: tokio::sync::Mutex<Option<TransportGuard>>,
+    stderr: Option<StderrBuffer>,
+    initialization: InitializeResult,
+}
+
+impl McpClient {
+    /// Spawn an MCP server and connect to its stdin/stdout.
+    ///
+    /// stdin, stdout and stderr are always piped. stderr is captured into a bounded buffer
+    /// available through [`stderr`](Self::stderr), and its tail is attached to the error when
+    /// startup fails. The child is killed if initialization fails or the client is dropped.
+    pub async fn spawn(command: &mut Command, config: McpConfig) -> Result<Self, McpError> {
+        config.validate()?;
+        let transport = stdio::spawn(command, stdio_limits(&config))?;
+        Self::start(transport, config).await
+    }
+
+    /// Connect over an existing byte stream pair and perform MCP initialization.
+    ///
+    /// This is useful for custom stdio-like transports and deterministic local fake servers.
+    pub async fn connect<R, W>(reader: R, writer: W, config: McpConfig) -> Result<Self, McpError>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        config.validate()?;
+        let transport = stdio::from_streams(reader, writer, stdio_limits(&config));
+        Self::start(transport, config).await
+    }
+
+    /// Connect to a Streamable HTTP server at `url`, sending `headers` with every request.
+    pub async fn connect_http(
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        config: McpConfig,
+    ) -> Result<Self, McpError> {
+        config.validate()?;
+        let transport = http::connect(http_options(url, headers, &config))?;
+        Self::start(transport, config).await
+    }
+
+    /// Connect to a legacy HTTP+SSE server whose event stream is at `url`.
+    pub async fn connect_sse(
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        config: McpConfig,
+    ) -> Result<Self, McpError> {
+        config.validate()?;
+        let transport = sse::connect(http_options(url, headers, &config)).await?;
+        Self::start(transport, config).await
+    }
+
+    /// Connect to a configured server using whichever transport it declares. The server's
+    /// `timeout_ms` becomes the connection's request timeout.
+    ///
+    /// A stdio server does not inherit Harness's whole environment: it receives the variables
+    /// in [`INHERITED_ENV_VARS`] plus its configured `env`. Use [`spawn`](Self::spawn) with your
+    /// own [`Command`] for full control.
+    ///
+    /// This does not check [`McpServerConfig::requires_trust`]; callers decide that first.
+    pub async fn connect_server(
+        server: &McpServerConfig,
+        mut config: McpConfig,
+    ) -> Result<Self, McpError> {
+        config.request_timeout = server.request_timeout;
+        match &server.transport {
+            McpTransportConfig::Stdio { command, args, env, cwd } => {
+                let mut process = Command::new(command);
+                process.args(args).env_clear().envs(inherited_environment(&ProcessEnv)).envs(env);
+                if let Some(cwd) = cwd {
+                    process.current_dir(cwd);
+                }
+                Self::spawn(&mut process, config).await
+            }
+            McpTransportConfig::Http { url, headers } => {
+                Self::connect_http(url, headers, config).await
+            }
+            McpTransportConfig::Sse { url, headers } => {
+                Self::connect_sse(url, headers, config).await
+            }
+        }
+    }
+
+    async fn start(transport: Transport, config: McpConfig) -> Result<Self, McpError> {
+        let Transport { outbound, inbound, mut guard } = transport;
+        let (notifications, _) = broadcast::channel(config.notification_capacity);
+        let shared = Arc::new(Shared {
+            next_request_id: AtomicU64::new(1),
+            pending: Mutex::new(BTreeMap::new()),
+            progress: Mutex::new(BTreeMap::new()),
+            outbound,
+            notifications,
+            closed: Mutex::new(None),
+            closed_signal: CancellationToken::new(),
+            malformed_messages: AtomicU64::new(0),
+            max_message_bytes: config.max_message_bytes,
+        });
+        let router = tokio::spawn(route(inbound, shared.clone()));
+        let stderr = guard.stderr();
+        let core = Core { config, shared };
+        match core.initialize().await {
+            Ok(initialization) => Ok(Self {
+                core,
+                router,
+                guard: tokio::sync::Mutex::new(Some(guard)),
+                stderr,
+                initialization,
+            }),
+            Err(error) => {
+                core.shared.close(McpError::Closed("initialization failed".into()));
+                guard.shutdown(Duration::ZERO).await;
+                router.abort();
+                Err(match stderr {
+                    // A process that dies during startup usually explains itself on stderr.
+                    Some(stderr) => McpError::Startup {
+                        reason: error.to_string(),
+                        stderr: stderr.tail(STARTUP_STDERR_BYTES),
+                    },
+                    None => error,
+                })
+            }
+        }
     }
 
     /// The server's initialization response, including capabilities and instructions.
     #[must_use]
     pub fn initialization(&self) -> &InitializeResult {
-        self.initialization.as_ref().expect("client is initialized by its constructor")
+        &self.initialization
+    }
+
+    /// The protocol revision the server selected.
+    #[must_use]
+    pub fn protocol_version(&self) -> &str {
+        &self.initialization.protocol_version
     }
 
     #[must_use]
     pub fn supports_tools(&self) -> bool {
-        self.initialization().capabilities.tools.is_some()
+        self.initialization.capabilities.tools.is_some()
+    }
+
+    #[must_use]
+    pub fn supports_resources(&self) -> bool {
+        self.initialization.capabilities.resources.is_some()
+    }
+
+    #[must_use]
+    pub fn supports_prompts(&self) -> bool {
+        self.initialization.capabilities.prompts.is_some()
+    }
+
+    #[must_use]
+    pub fn supports_logging(&self) -> bool {
+        self.initialization.capabilities.logging.is_some()
     }
 
     /// Subscribe to server notifications. Slow subscribers receive a lagged error rather than
-    /// blocking JSON-RPC response processing.
+    /// blocking JSON-RPC response processing. Progress updates for requests that registered a
+    /// [`RequestOptions::progress`] channel go to that channel instead.
     #[must_use]
     pub fn subscribe_notifications(&self) -> broadcast::Receiver<ServerNotification> {
-        self.shared.notifications.subscribe()
+        self.core.shared.notifications.subscribe()
+    }
+
+    /// The most recent stderr output of a spawned server, or `None` for other transports.
+    #[must_use]
+    pub fn stderr(&self) -> Option<String> {
+        self.stderr.as_ref().map(|stderr| stderr.tail(usize::MAX))
+    }
+
+    /// How many messages from the server were discarded because they were not valid JSON-RPC.
+    #[must_use]
+    pub fn malformed_message_count(&self) -> u64 {
+        self.core.shared.malformed_messages.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.core.shared.closed_signal.is_cancelled()
+    }
+
+    /// Why the connection ended, once it has.
+    #[must_use]
+    pub fn close_reason(&self) -> Option<McpError> {
+        lock(&self.core.shared.closed).clone()
+    }
+
+    /// Resolves when the connection ends for any reason, such as the server process exiting.
+    pub async fn closed(&self) {
+        self.core.shared.closed_signal.cancelled().await;
+    }
+
+    /// Send an arbitrary request. Prefer the typed methods; this exists for protocol features
+    /// they do not cover.
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        options: RequestOptions,
+    ) -> Result<Value, McpError> {
+        self.core.request(method, params, options).await
+    }
+
+    /// Check that the server is responsive.
+    pub async fn ping(&self, cancellation: CancellationToken) -> Result<(), McpError> {
+        self.core.request("ping", Value::Null, cancellation.into()).await.map(|_| ())
+    }
+
+    /// Ask the server to send log notifications at `level` and above.
+    pub async fn set_log_level(
+        &self,
+        level: LoggingLevel,
+        cancellation: CancellationToken,
+    ) -> Result<(), McpError> {
+        self.core
+            .request("logging/setLevel", json!({ "level": level }), cancellation.into())
+            .await
+            .map(|_| ())
     }
 
     /// List all tool pages, rejecting excessive, duplicate, or cyclic pagination.
@@ -187,47 +613,16 @@ impl McpClient {
         &self,
         cancellation: CancellationToken,
     ) -> Result<Vec<McpTool>, McpError> {
-        let mut tools = Vec::new();
+        let tools: Vec<McpTool> =
+            self.paginate("tools/list", "tools", self.core.config.max_tools, &cancellation).await?;
         let mut names = BTreeSet::new();
-        let mut cursors = BTreeSet::new();
-        let mut cursor = None;
-        loop {
-            let params = match &cursor {
-                Some(cursor) => json!({ "cursor": cursor }),
-                None => json!({}),
-            };
-            let result = self.request("tools/list", params, cancellation.clone()).await?;
-            let page: ListToolsResult = serde_json::from_value(result).map_err(|error| {
-                McpError::Protocol(format!("invalid tools/list result: {error}"))
-            })?;
-            if tools.len().saturating_add(page.tools.len()) > self.config.max_tools {
+        for tool in &tools {
+            if !names.insert(tool.name.as_str()) {
                 return Err(McpError::Protocol(format!(
-                    "tools/list exceeded the {}-tool limit",
-                    self.config.max_tools
+                    "tools/list returned duplicate tool {:?}",
+                    tool.name
                 )));
             }
-            for tool in page.tools {
-                if !names.insert(tool.name.clone()) {
-                    return Err(McpError::Protocol(format!(
-                        "tools/list returned duplicate tool {:?}",
-                        tool.name
-                    )));
-                }
-                tools.push(tool);
-            }
-            let Some(next_cursor) = page.next_cursor else { break };
-            if !cursors.insert(next_cursor.clone()) {
-                return Err(McpError::Protocol(format!(
-                    "tools/list repeated pagination cursor {next_cursor:?}"
-                )));
-            }
-            if cursors.len() >= self.config.max_list_pages {
-                return Err(McpError::Protocol(format!(
-                    "tools/list exceeded the {}-page limit",
-                    self.config.max_list_pages
-                )));
-            }
-            cursor = Some(next_cursor);
         }
         Ok(tools)
     }
@@ -247,266 +642,273 @@ impl McpClient {
         arguments: Value,
         cancellation: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
+        self.call_tool_with(name, arguments, cancellation.into()).await
+    }
+
+    /// Call a tool by its server-side name with a per-call timeout, cancellation and progress.
+    pub async fn call_tool_with(
+        &self,
+        name: &str,
+        arguments: Value,
+        options: RequestOptions,
+    ) -> Result<CallToolResult, McpError> {
         if name.is_empty() {
             return Err(McpError::InvalidToolName("remote tool name cannot be empty".into()));
         }
-        let result = self
-            .request("tools/call", json!({ "name": name, "arguments": arguments }), cancellation)
-            .await?;
+        let params = json!({ "name": name, "arguments": arguments });
+        let result = self.core.request("tools/call", params, options).await?;
         serde_json::from_value(result)
             .map_err(|error| McpError::Protocol(format!("invalid tools/call result: {error}")))
     }
 
-    /// Call a previously namespaced tool, rejecting names owned by another server namespace.
-    pub async fn call_namespaced_tool(
+    pub async fn list_resources(
         &self,
-        namespace: &str,
-        name: &str,
-        arguments: Value,
         cancellation: CancellationToken,
-    ) -> Result<CallToolResult, McpError> {
-        self.call_tool(remote_name(namespace, name)?, arguments, cancellation).await
+    ) -> Result<Vec<Resource>, McpError> {
+        let limit = self.core.config.max_list_items;
+        self.paginate("resources/list", "resources", limit, &cancellation).await
     }
 
-    /// Close the transport and, for spawned clients, terminate and reap the server process.
-    pub async fn shutdown(mut self) -> Result<(), McpError> {
-        self.shared.close(McpError::Closed("client shut down".into()));
-        self.reader_task.abort();
-        self.writer_task.abort();
-        if let Some(mut child) = self.child.take() {
-            child.kill().await.map_err(|error| McpError::io("stopping MCP server", error))?;
-        }
-        Ok(())
+    pub async fn list_resource_templates(
+        &self,
+        cancellation: CancellationToken,
+    ) -> Result<Vec<ResourceTemplate>, McpError> {
+        let limit = self.core.config.max_list_items;
+        self.paginate("resources/templates/list", "resourceTemplates", limit, &cancellation).await
     }
 
-    async fn request(
+    pub async fn read_resource(
+        &self,
+        uri: &str,
+        cancellation: CancellationToken,
+    ) -> Result<ReadResourceResult, McpError> {
+        let result =
+            self.core.request("resources/read", json!({ "uri": uri }), cancellation.into()).await?;
+        serde_json::from_value(result)
+            .map_err(|error| McpError::Protocol(format!("invalid resources/read result: {error}")))
+    }
+
+    pub async fn list_prompts(
+        &self,
+        cancellation: CancellationToken,
+    ) -> Result<Vec<Prompt>, McpError> {
+        let limit = self.core.config.max_list_items;
+        self.paginate("prompts/list", "prompts", limit, &cancellation).await
+    }
+
+    /// Render a prompt template. `arguments` maps argument names to string values.
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: &BTreeMap<String, String>,
+        cancellation: CancellationToken,
+    ) -> Result<GetPromptResult, McpError> {
+        let params = json!({ "name": name, "arguments": arguments });
+        let result = self.core.request("prompts/get", params, cancellation.into()).await?;
+        serde_json::from_value(result)
+            .map_err(|error| McpError::Protocol(format!("invalid prompts/get result: {error}")))
+    }
+
+    /// Follow `nextCursor` until the listing ends, bounding both items and pages.
+    async fn paginate<T: DeserializeOwned>(
         &self,
         method: &str,
-        params: Value,
-        cancellation: CancellationToken,
-    ) -> Result<Value, McpError> {
-        if cancellation.is_cancelled() {
-            return Err(McpError::Cancelled);
-        }
-        self.shared.check_open()?;
-        let id = self.shared.next_request_id.fetch_add(1, Ordering::Relaxed);
-        let frame = self.encode(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }))?;
-        let (response, receiver) = oneshot::channel();
-        lock(&self.shared.pending).insert(id, response);
-        if let Err(error) = self.shared.check_open() {
-            lock(&self.shared.pending).remove(&id);
-            return Err(error);
-        }
-
-        let operation = async {
-            self.shared.outbound.send(frame).await.map_err(|_| self.shared.closed_error())?;
-            receiver.await.map_err(|_| self.shared.closed_error())?
-        };
-        tokio::pin!(operation);
-        let outcome = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => Err(McpError::Cancelled),
-            () = time::sleep(self.config.request_timeout) => {
-                Err(McpError::Timeout(self.config.request_timeout))
+        field: &str,
+        max_items: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<T>, McpError> {
+        let mut items = Vec::new();
+        let mut cursors = BTreeSet::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let params = match &cursor {
+                Some(cursor) => json!({ "cursor": cursor }),
+                None => json!({}),
+            };
+            let mut result = self.core.request(method, params, cancellation.clone().into()).await?;
+            let Some(Value::Array(page)) = result.get_mut(field).map(Value::take) else {
+                return Err(McpError::Protocol(format!(
+                    "invalid {method} result: `{field}` must be an array"
+                )));
+            };
+            if items.len().saturating_add(page.len()) > max_items {
+                return Err(McpError::Protocol(format!(
+                    "{method} exceeded the {max_items}-item limit"
+                )));
             }
-            result = &mut operation => result,
-        };
-        if let Err(error @ (McpError::Cancelled | McpError::Timeout(_))) = &outcome {
-            lock(&self.shared.pending).remove(&id);
-            self.send_cancellation(id, error);
+            for item in page {
+                items.push(serde_json::from_value(item).map_err(|error| {
+                    McpError::Protocol(format!("invalid {method} result: {error}"))
+                })?);
+            }
+            let next_cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|cursor| !cursor.is_empty())
+                .map(str::to_owned);
+            let Some(next_cursor) = next_cursor else { break };
+            if !cursors.insert(next_cursor.clone()) {
+                return Err(McpError::Protocol(format!(
+                    "{method} repeated pagination cursor {next_cursor:?}"
+                )));
+            }
+            if cursors.len() >= self.core.config.max_list_pages {
+                return Err(McpError::Protocol(format!(
+                    "{method} exceeded the {}-page limit",
+                    self.core.config.max_list_pages
+                )));
+            }
+            cursor = Some(next_cursor);
         }
-        outcome
+        Ok(items)
     }
 
-    async fn notify(&self, method: &str, params: Option<Value>) -> Result<(), McpError> {
-        self.shared.check_open()?;
-        let mut message = json!({ "jsonrpc": "2.0", "method": method });
-        if let Some(params) = params {
-            message["params"] = params;
+    /// End the session: fail outstanding requests, close a spawned server's stdin, wait up to
+    /// [`McpConfig::shutdown_grace`] for it to exit, then kill and reap it. Idempotent.
+    pub async fn shutdown(&self) {
+        self.core.shared.close(McpError::Closed("client shut down".into()));
+        if let Some(mut guard) = self.guard.lock().await.take() {
+            guard.shutdown(self.core.config.shutdown_grace).await;
         }
-        let frame = self.encode(message)?;
-        time::timeout(self.config.request_timeout, self.shared.outbound.send(frame))
-            .await
-            .map_err(|_| McpError::Timeout(self.config.request_timeout))?
-            .map_err(|_| self.shared.closed_error())
-    }
-
-    fn send_cancellation(&self, id: u64, outcome: &McpError) {
-        let reason = match outcome {
-            McpError::Cancelled => "client cancelled the request",
-            McpError::Timeout(_) => "request timed out",
-            _ => return,
-        };
-        match self.encode(json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/cancelled",
-            "params": { "requestId": id, "reason": reason }
-        })) {
-            Ok(frame) => {
-                if let Err(error) = self.shared.outbound.try_send(frame) {
-                    tracing::debug!(%error, request_id = id, "could not queue MCP cancellation");
-                }
-            }
-            Err(error) => {
-                tracing::debug!(%error, request_id = id, "could not encode MCP cancellation")
-            }
-        }
-    }
-
-    fn encode(&self, message: Value) -> Result<Vec<u8>, McpError> {
-        let bytes = serde_json::to_vec(&message)
-            .map_err(|error| McpError::Protocol(format!("could not encode JSON-RPC: {error}")))?;
-        if bytes.len() > self.config.max_message_bytes {
-            return Err(McpError::MessageTooLarge {
-                size: bytes.len(),
-                max: self.config.max_message_bytes,
-            });
-        }
-        Ok(bytes)
+        self.router.abort();
     }
 }
 
 impl Drop for McpClient {
     fn drop(&mut self) {
-        self.reader_task.abort();
-        self.writer_task.abort();
+        self.router.abort();
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ListToolsResult {
-    tools: Vec<McpTool>,
-    #[serde(default)]
-    next_cursor: Option<String>,
-}
-
-async fn writer_loop<W>(writer: W, mut outbound: mpsc::Receiver<Vec<u8>>, shared: Arc<Shared>)
-where
-    W: AsyncWrite + Unpin,
-{
-    let mut writer = BufWriter::new(writer);
-    while let Some(frame) = outbound.recv().await {
-        let result = async {
-            writer.write_all(&frame).await?;
-            writer.write_all(b"\n").await?;
-            writer.flush().await
-        }
-        .await;
-        if let Err(error) = result {
-            shared.close(McpError::io("writing MCP message", error));
-            return;
-        }
+fn stdio_limits(config: &McpConfig) -> StdioLimits {
+    StdioLimits {
+        max_message_bytes: config.max_message_bytes,
+        outbound_capacity: config.outbound_queue_capacity,
+        inbound_capacity: config.inbound_queue_capacity,
+        max_stderr_bytes: config.max_stderr_bytes,
     }
 }
 
-async fn reader_loop<R>(reader: R, shared: Arc<Shared>)
-where
-    R: AsyncRead + Unpin,
-{
-    let mut reader = BufReader::new(reader);
-    loop {
-        match read_frame(&mut reader, shared.max_message_bytes).await {
-            Ok(Some(frame)) if frame.is_empty() => {}
-            Ok(Some(frame)) => {
-                if let Err(error) = handle_frame(&shared, &frame) {
-                    shared.close(error);
-                    return;
+fn http_options(url: &str, headers: &BTreeMap<String, String>, config: &McpConfig) -> HttpOptions {
+    HttpOptions {
+        url: url.to_owned(),
+        headers: headers.clone(),
+        max_message_bytes: config.max_message_bytes,
+        outbound_capacity: config.outbound_queue_capacity,
+        inbound_capacity: config.inbound_queue_capacity,
+        request_timeout: config.request_timeout,
+        open_event_stream: config.http_event_stream,
+    }
+}
+
+async fn route(mut inbound: mpsc::Receiver<Incoming>, shared: Arc<Shared>) {
+    while let Some(incoming) = inbound.recv().await {
+        match incoming {
+            Incoming::Message(Value::Array(batch)) => {
+                for message in batch {
+                    handle_message(&shared, message);
                 }
             }
-            Ok(None) => {
-                shared.close(McpError::Closed("server closed its output stream".into()));
-                return;
-            }
-            Err(error) => {
+            Incoming::Message(message) => handle_message(&shared, message),
+            Incoming::Malformed(detail) => shared.malformed(&detail),
+            Incoming::RequestFailed { id, error } => shared.complete(id, Err(error)),
+            Incoming::Closed(error) => {
                 shared.close(error);
                 return;
             }
         }
     }
+    shared.close(McpError::Closed("transport stopped".into()));
 }
 
-async fn read_frame<R>(reader: &mut R, max_bytes: usize) -> Result<Option<Vec<u8>>, McpError>
-where
-    R: AsyncBufReadExt + Unpin,
-{
-    let mut frame = Vec::new();
-    loop {
-        let available =
-            reader.fill_buf().await.map_err(|error| McpError::io("reading MCP message", error))?;
-        if available.is_empty() {
-            if frame.is_empty() {
-                return Ok(None);
-            }
-            return Err(McpError::Protocol("truncated JSON-RPC line at end of stream".into()));
-        }
-        if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
-            let trailing_carriage_return = if newline > 0 {
-                available[newline - 1] == b'\r'
-            } else {
-                frame.last() == Some(&b'\r')
-            };
-            let size = frame
-                .len()
-                .saturating_add(newline)
-                .saturating_sub(usize::from(trailing_carriage_return));
-            if size > max_bytes {
-                return Err(McpError::MessageTooLarge { size, max: max_bytes });
-            }
-            frame.extend_from_slice(&available[..newline]);
-            reader.consume(newline + 1);
-            if frame.last() == Some(&b'\r') {
-                frame.pop();
-            }
-            return Ok(Some(frame));
-        }
-        let size = frame.len().saturating_add(available.len());
-        let pending_crlf = size == max_bytes.saturating_add(1) && available.last() == Some(&b'\r');
-        if size > max_bytes && !pending_crlf {
-            return Err(McpError::MessageTooLarge { size, max: max_bytes });
-        }
-        frame.extend_from_slice(available);
-        let consumed = available.len();
-        reader.consume(consumed);
-    }
-}
-
-fn handle_frame(shared: &Arc<Shared>, frame: &[u8]) -> Result<(), McpError> {
-    let message: Value = serde_json::from_slice(frame)
-        .map_err(|error| McpError::Protocol(format!("invalid JSON-RPC message: {error}")))?;
-    let object = message
-        .as_object()
-        .ok_or_else(|| McpError::Protocol("JSON-RPC message must be an object".into()))?;
+fn handle_message(shared: &Shared, message: Value) {
+    let Value::Object(mut object) = message else {
+        return shared.malformed("JSON-RPC message must be an object");
+    };
     if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Err(McpError::Protocol("JSON-RPC version must be \"2.0\"".into()));
+        return shared.malformed("JSON-RPC version must be \"2.0\"");
     }
-    if let Some(method) = object.get("method") {
-        let method = method
-            .as_str()
-            .ok_or_else(|| McpError::Protocol("JSON-RPC method must be a string".into()))?;
-        if let Some(id) = object.get("id") {
-            handle_server_request(shared, id, method)
-        } else {
-            let notification = ServerNotification {
-                method: method.into(),
-                params: object.get("params").cloned().unwrap_or(Value::Null),
-            };
-            let _ = shared.notifications.send(notification);
-            Ok(())
-        }
-    } else {
-        handle_response(shared, object)
+    match object.remove("method") {
+        Some(Value::String(method)) => match object.remove("id").filter(|id| !id.is_null()) {
+            Some(id) => handle_server_request(shared, &id, &method),
+            None => {
+                handle_notification(shared, method, object.remove("params").unwrap_or(Value::Null));
+            }
+        },
+        Some(_) => shared.malformed("JSON-RPC method must be a string"),
+        None => handle_response(shared, object),
     }
 }
 
-fn handle_server_request(shared: &Arc<Shared>, id: &Value, method: &str) -> Result<(), McpError> {
+fn handle_response(shared: &Shared, mut object: Map<String, Value>) {
+    let Some(id) = object.get("id").and_then(Value::as_u64) else {
+        return shared.malformed("response ID does not match any request this client sent");
+    };
+    // Some servers send `"error": null` next to a result; treat a null error as absent.
+    let error = object.remove("error").filter(|error| !error.is_null());
+    let result = match (object.remove("result"), error) {
+        (Some(_), Some(_)) | (None, None) => Err(McpError::Protocol(
+            "JSON-RPC response must contain exactly one of result or error".into(),
+        )),
+        (Some(result), None) => Ok(result),
+        (None, Some(error)) => match serde_json::from_value::<RpcErrorObject>(error) {
+            Ok(error) => {
+                Err(McpError::Rpc { code: error.code, message: error.message, data: error.data })
+            }
+            Err(error) => Err(McpError::Protocol(format!("invalid JSON-RPC error: {error}"))),
+        },
+    };
+    shared.complete(id, result);
+}
+
+fn handle_notification(shared: &Shared, method: String, params: Value) {
+    if method == ServerNotification::PROGRESS {
+        let sink = params
+            .get("progressToken")
+            .and_then(Value::as_u64)
+            .and_then(|token| lock(&shared.progress).get(&token).cloned());
+        if let Some(sink) = sink {
+            if let Ok(update) = serde_json::from_value::<ProgressUpdate>(params) {
+                // A full channel drops the update: progress is advisory and must not block.
+                let _ = sink.try_send(update);
+            }
+            return;
+        }
+    }
+    let notification = ServerNotification { method, params };
+    if let Some(message) = notification.as_log_message() {
+        let logger = message.logger.as_deref().unwrap_or_default();
+        let mut data = match &message.data {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        if data.len() > MAX_LOGGED_BYTES {
+            let mut end = MAX_LOGGED_BYTES;
+            while !data.is_char_boundary(end) {
+                end -= 1;
+            }
+            data.truncate(end);
+            data.push('…');
+        }
+        match message.level {
+            LoggingLevel::Debug => tracing::debug!(logger, "MCP server: {data}"),
+            LoggingLevel::Info | LoggingLevel::Notice => {
+                tracing::info!(logger, "MCP server: {data}");
+            }
+            LoggingLevel::Warning => tracing::warn!(logger, "MCP server: {data}"),
+            LoggingLevel::Error
+            | LoggingLevel::Critical
+            | LoggingLevel::Alert
+            | LoggingLevel::Emergency => tracing::error!(logger, "MCP server: {data}"),
+        }
+    }
+    // No subscribers is fine; a lagging subscriber loses the oldest notifications.
+    let _ = shared.notifications.send(notification);
+}
+
+fn handle_server_request(shared: &Shared, id: &Value, method: &str) {
     if !(id.is_u64() || id.is_i64() || id.is_string()) {
-        return Err(McpError::Protocol("JSON-RPC request ID must be a string or number".into()));
+        return shared.malformed("JSON-RPC request ID must be a string or an integer");
     }
     let response = if method == "ping" {
         json!({ "jsonrpc": "2.0", "id": id, "result": {} })
@@ -517,60 +919,38 @@ fn handle_server_request(shared: &Arc<Shared>, id: &Value, method: &str) -> Resu
             "error": { "code": -32601, "message": format!("method {method:?} is not supported") }
         })
     };
-    let frame = serde_json::to_vec(&response).map_err(|error| {
-        McpError::Protocol(format!("could not encode JSON-RPC response: {error}"))
-    })?;
-    if frame.len() > shared.max_message_bytes {
-        return Err(McpError::MessageTooLarge { size: frame.len(), max: shared.max_message_bytes });
+    let Ok(bytes) = shared.encode(&response) else { return };
+    let frame = Frame { bytes, kind: FrameKind::Response, id: None, cancels: None };
+    // Never wait here: a server that floods requests faster than it reads answers loses answers
+    // instead of stalling the routing of responses to our own requests.
+    if let Err(error) = shared.outbound.try_send(frame) {
+        tracing::debug!(%error, method, "dropping response to MCP server request");
     }
-    shared.outbound.try_send(frame).map_err(|error| {
-        McpError::Protocol(format!("could not queue response to server request: {error}"))
-    })
-}
-
-fn handle_response(
-    shared: &Arc<Shared>,
-    object: &serde_json::Map<String, Value>,
-) -> Result<(), McpError> {
-    let id = object
-        .get("id")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| McpError::Protocol("response ID must be an unsigned integer".into()))?;
-    let has_result = object.contains_key("result");
-    let has_error = object.contains_key("error");
-    if has_result == has_error {
-        return Err(McpError::Protocol(
-            "JSON-RPC response must contain exactly one of result or error".into(),
-        ));
-    }
-    let result = if has_error {
-        let error: RpcErrorObject = serde_json::from_value(object["error"].clone())
-            .map_err(|error| McpError::Protocol(format!("invalid JSON-RPC error: {error}")))?;
-        Err(McpError::Rpc { code: error.code, message: error.message, data: error.data })
-    } else {
-        Ok(object["result"].clone())
-    };
-    let Some(request) = lock(&shared.pending).remove(&id) else {
-        tracing::debug!(request_id = id, "ignoring late or unknown JSON-RPC response");
-        return Ok(());
-    };
-    let _ = request.send(result);
-    Ok(())
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
-    #[tokio::test]
-    async fn frame_limit_excludes_crlf_and_handles_fragmentation() {
-        let (mut writer, reader) = tokio::io::duplex(8);
-        writer.write_all(b"{}\r\n").await.unwrap();
-        let mut reader = BufReader::with_capacity(1, reader);
-        assert_eq!(read_frame(&mut reader, 2).await.unwrap(), Some(b"{}".to_vec()));
+    #[test]
+    fn only_allow_listed_variables_are_inherited() {
+        let secret = ["provider", "api", "key"].join("-");
+        let env = BTreeMap::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("HOME".to_owned(), "/home/dev".to_owned()),
+            ("HTTPS_PROXY".to_owned(), "http://proxy:3128".to_owned()),
+            ("ANTHROPIC_API_KEY".to_owned(), secret.clone()),
+            ("GITHUB_TOKEN".to_owned(), secret.clone()),
+            ("AWS_SECRET_ACCESS_KEY".to_owned(), secret.clone()),
+        ]);
+        let inherited: BTreeMap<String, String> = inherited_environment(&env).into_iter().collect();
+        assert_eq!(
+            inherited.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["HOME", "HTTPS_PROXY", "PATH"]
+        );
+        assert!(!inherited.values().any(|value| value == &secret));
+        assert!(inherited_environment(&BTreeMap::<String, String>::new()).is_empty());
     }
 }

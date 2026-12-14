@@ -1,6 +1,6 @@
 [package]
 name = "harness-mcp"
-description = "Bounded asynchronous MCP stdio client for Harness"
+description = "Model Context Protocol client layer for Harness: configuration, transports, and tool adapters"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,9 +10,20 @@ repository.workspace = true
 
 [dependencies]
 harness-core = { path = "../harness-core" }
+harness-tools = { path = "../harness-tools" }
+async-trait.workspace = true
+eventsource-stream.workspace = true
+futures.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+async-stream.workspace = true
+axum.workspace = true
+tempfile = "3.23"

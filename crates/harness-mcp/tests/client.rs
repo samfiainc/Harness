@@ -1,90 +1,11 @@
+mod common;
+
 use std::time::Duration;
 
-use harness_mcp::{McpClient, McpConfig, McpError, McpTool};
+use common::{connected, test_config, text_result};
+use harness_mcp::{McpConfig, McpError, McpTool};
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    time,
-};
 use tokio_util::sync::CancellationToken;
-
-struct FakeServer<S> {
-    reader: BufReader<tokio::io::ReadHalf<S>>,
-    writer: tokio::io::WriteHalf<S>,
-}
-
-impl<S> FakeServer<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    fn new(stream: S) -> Self {
-        let (reader, writer) = tokio::io::split(stream);
-        Self { reader: BufReader::new(reader), writer }
-    }
-
-    async fn handshake(&mut self) {
-        let request = self.read().await;
-        assert_eq!(request["method"], "initialize");
-        assert_eq!(request["params"]["protocolVersion"], "2025-06-18");
-        assert_eq!(request["params"]["clientInfo"]["name"], "harness");
-        assert!(request["params"]["capabilities"].is_object());
-        self.respond(
-            request["id"].clone(),
-            json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": { "tools": { "listChanged": true } },
-                "serverInfo": { "name": "fake-server", "version": "1.2.3" },
-                "instructions": "Use the fake tools carefully."
-            }),
-        )
-        .await;
-        let initialized = self.read().await;
-        assert_eq!(initialized["method"], "notifications/initialized");
-        assert!(initialized.get("id").is_none());
-    }
-
-    async fn read(&mut self) -> Value {
-        let mut bytes = Vec::new();
-        let read = time::timeout(Duration::from_secs(2), self.reader.read_until(b'\n', &mut bytes))
-            .await
-            .expect("fake server timed out waiting for client")
-            .unwrap();
-        assert_ne!(read, 0, "client closed its request stream");
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    async fn request(&mut self, method: &str) -> Value {
-        let request = self.read().await;
-        assert_eq!(request["jsonrpc"], "2.0");
-        assert_eq!(request["method"], method);
-        request
-    }
-
-    async fn respond(&mut self, id: Value, result: Value) {
-        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result })).await;
-    }
-
-    async fn send(&mut self, message: Value) {
-        let bytes = serde_json::to_vec(&message).unwrap();
-        self.writer.write_all(&bytes).await.unwrap();
-        self.writer.write_all(b"\n").await.unwrap();
-        self.writer.flush().await.unwrap();
-    }
-}
-
-fn test_config() -> McpConfig {
-    McpConfig { request_timeout: Duration::from_secs(2), ..McpConfig::default() }
-}
-
-async fn connected(config: McpConfig) -> (McpClient, FakeServer<tokio::io::DuplexStream>) {
-    let (client_stream, server_stream) = tokio::io::duplex(16 * 1024);
-    let (client_reader, client_writer) = tokio::io::split(client_stream);
-    let mut server = FakeServer::new(server_stream);
-    let client = tokio::spawn(McpClient::connect(client_reader, client_writer, config));
-    server.handshake().await;
-    let client = client.await.unwrap().unwrap();
-    (client, server)
-}
 
 fn tool(name: &str) -> McpTool {
     McpTool {
@@ -99,14 +20,6 @@ fn tool(name: &str) -> McpTool {
         output_schema: None,
         annotations: None,
     }
-}
-
-fn text_result(text: &str) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": text }],
-        "structuredContent": { "ok": true },
-        "isError": false
-    })
 }
 
 #[tokio::test]
@@ -149,9 +62,8 @@ async fn initializes_handles_notifications_and_lists_namespaced_tools() {
     assert_eq!(notification.method, "notifications/tools/list_changed");
     assert_eq!(notification.params["generation"], 2);
 
-    let client_operation = client.call_namespaced_tool(
-        "fs",
-        "mcp__fs__read_file",
+    let client_operation = client.call_tool(
+        &specs[0].remote_name,
         json!({ "path": "README.md" }),
         CancellationToken::new(),
     );
@@ -166,7 +78,8 @@ async fn initializes_handles_notifications_and_lists_namespaced_tools() {
     assert_eq!(result.text(), "file contents");
     assert_eq!(result.structured_content, Some(json!({ "ok": true })));
     assert!(!result.is_error);
-    client.shutdown().await.unwrap();
+    client.shutdown().await;
+    assert!(client.is_closed());
 }
 
 #[tokio::test]
