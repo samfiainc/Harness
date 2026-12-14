@@ -19,7 +19,10 @@ mod write_file;
 pub use edit_file::EditFile;
 pub use error::ToolError;
 pub use list_files::ListFiles;
-pub use process_policy::{ProcessPolicy, ProcessPolicyError};
+pub use process_policy::{
+    DangerousOption, ProcessPolicy, ProcessPolicyError, find_dangerous_option,
+    validate_working_directory,
+};
 pub use read_file::ReadFile;
 pub use registry::ToolRegistry;
 pub use repo_map::RepositoryMap;
