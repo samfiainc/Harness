@@ -9,10 +9,17 @@ use crate::EvalError;
 
 pub const MANIFEST_FILE: &str = "task.yaml";
 
-/// Terminal-Bench's task.yaml fields used to schedule an attempt and its verifier.
+/// Agent deadline the original Terminal-Bench harness applies when `task.yaml` sets none.
+pub const DEFAULT_MAX_AGENT_TIMEOUT_SEC: f64 = 360.0;
+/// Test deadline the original Terminal-Bench harness applies when `task.yaml` sets none.
+pub const DEFAULT_MAX_TEST_TIMEOUT_SEC: f64 = 60.0;
+
+/// The `task.yaml` of the original Terminal-Bench task format (the `tasks/` directory of
+/// `laude-institute/terminal-bench`, used by the `tb` harness and `terminal-bench-core`).
 ///
-/// Unknown fields are ignored so newer metadata does not prevent loading. Both timeouts are
-/// required so a missing value cannot create an unbounded run.
+/// Field names, and the two timeout defaults, follow the `Task` model in that repository's
+/// `terminal_bench/handlers/trial_handler.py`. Unknown fields are ignored so newer metadata does
+/// not prevent loading. Terminal-Bench 2.0 uses a different layout: see [`crate::HarborTask`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskManifest {
     pub instruction: String,
@@ -28,10 +35,20 @@ pub struct TaskManifest {
     pub tags: Vec<String>,
     #[serde(default)]
     pub parser_name: String,
+    #[serde(default = "default_agent_timeout")]
     pub max_agent_timeout_sec: f64,
+    #[serde(default = "default_test_timeout")]
     pub max_test_timeout_sec: f64,
     #[serde(default)]
     pub run_tests_in_same_shell: bool,
+}
+
+const fn default_agent_timeout() -> f64 {
+    DEFAULT_MAX_AGENT_TIMEOUT_SEC
+}
+
+const fn default_test_timeout() -> f64 {
+    DEFAULT_MAX_TEST_TIMEOUT_SEC
 }
 
 impl TaskManifest {
@@ -167,11 +184,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_and_non_finite_timeouts() {
+    fn missing_timeouts_take_the_upstream_defaults_and_bad_ones_are_rejected() {
         let temp = tempdir().unwrap();
         write_manifest(temp.path(), "max_agent_timeout_sec: 1");
-        assert!(TerminalBenchTask::load(temp.path()).is_err());
+        let task = TerminalBenchTask::load(temp.path()).unwrap();
+        assert_eq!(task.manifest.agent_timeout(), Duration::from_secs(1));
+        assert_eq!(task.manifest.verifier_timeout(), Duration::from_secs(60));
+        write_manifest(temp.path(), "");
+        let task = TerminalBenchTask::load(temp.path()).unwrap();
+        assert_eq!(task.manifest.agent_timeout(), Duration::from_secs(360));
+
         write_manifest(temp.path(), "max_agent_timeout_sec: 1\nmax_test_timeout_sec: .nan");
+        assert!(TerminalBenchTask::load(temp.path()).is_err());
+        write_manifest(temp.path(), "max_agent_timeout_sec: 0");
+        assert!(TerminalBenchTask::load(temp.path()).is_err());
+        write_manifest(temp.path(), "max_test_timeout_sec: -3");
         assert!(TerminalBenchTask::load(temp.path()).is_err());
     }
 

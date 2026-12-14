@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "id": "rename-module",
+  "title": "Rename a module and update its importers",
+  "category": "refactor",
+  "tags": [
+    "python",
+    "multi-file",
+    "move"
+  ],
+  "prompt": "Rename the module utils/strings.py to utils/text.py and update every import of it. The old file must no longer exist. Do not change what the code does.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "path",
+        "path": "utils/strings.py",
+        "exists": false
+      },
+      {
+        "type": "file",
+        "path": "utils/text.py",
+        "matcher": {
+          "type": "regex",
+          "pattern": "(?m)^def shorten\\(text, limit\\):$[\\s\\S]*^def capitalize_first\\(text\\):$"
+        }
+      },
+      {
+        "type": "file",
+        "path": "app.py",
+        "matcher": {
+          "type": "regex",
+          "pattern": "(?m)^from utils\\.text import shorten$"
+        }
+      },
+      {
+        "type": "file",
+        "path": "app.py",
+        "matcher": {
+          "type": "regex",
+          "pattern": "(?m)^from utils import text( as \\w+)?$"
+        }
+      },
+      {
+        "type": "file",
+        "path": "report.py",
+        "matcher": {
+          "type": "regex",
+          "pattern": "(?m)^import utils\\.text( as [\\w.]+)?$"
+        }
+      },
+      {
+        "type": "not",
+        "verifier": {
+          "type": "any",
+          "verifiers": [
+            {
+              "type": "file",
+              "path": "app.py",
+              "matcher": {
+                "type": "regex",
+                "pattern": "\\bstrings\\b"
+              }
+            },
+            {
+              "type": "file",
+              "path": "report.py",
+              "matcher": {
+                "type": "regex",
+                "pattern": "\\bstrings\\b"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "type": "diff",
+        "allowed": [
+          "utils/**",
+          "app.py",
+          "report.py"
+        ],
+        "require_changes": true
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}

@@ -1,0 +1,54 @@
+[
+  {
+    "text": "The file is longer than one read, so I'll page through it.",
+    "tool_calls": [
+      {
+        "name": "read_file",
+        "arguments": {
+          "path": "logs/server.log",
+          "offset": 1,
+          "limit": 2000
+        }
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "name": "read_file",
+        "arguments": {
+          "path": "logs/server.log",
+          "offset": 2001,
+          "limit": 2000
+        }
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "name": "read_file",
+        "arguments": {
+          "path": "logs/server.log",
+          "offset": 4001,
+          "limit": 2000
+        }
+      }
+    ]
+  },
+  {
+    "text": "Line 4087 is the FATAL entry.",
+    "tool_calls": [
+      {
+        "name": "write_file",
+        "arguments": {
+          "path": "answer.txt",
+          "content": "REQ-7F3A9C\n"
+        }
+      }
+    ]
+  },
+  {
+    "text": "The only FATAL line is line 4087; its request id, REQ-7F3A9C, is in answer.txt."
+  }
+]

@@ -22,6 +22,11 @@ pub enum EvalError {
     InvalidExecution(String),
     #[error("invalid attempt manifest: {0}")]
     InvalidAttempt(String),
+    #[error("invalid prediction: {0}")]
+    InvalidPrediction(String),
+    /// A dataset record could not be turned into a runner task.
+    #[error("invalid task: {0}")]
+    InvalidTask(String),
     #[error("invalid artifact manifest: {0}")]
     InvalidArtifact(String),
     #[error("no valid unified diff found in model output")]

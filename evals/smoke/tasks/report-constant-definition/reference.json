@@ -1,0 +1,36 @@
+[
+  {
+    "tool_calls": [
+      {
+        "name": "glob",
+        "arguments": {
+          "pattern": "**/*.py"
+        }
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "name": "search_content",
+        "arguments": {
+          "query": "^DEFAULT_RETRY_LIMIT\\s*=",
+          "regex": true
+        }
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "name": "read_file",
+        "arguments": {
+          "path": "lib/net/policy.py"
+        }
+      }
+    ]
+  },
+  {
+    "text": "DEFAULT_RETRY_LIMIT is defined in lib/net/policy.py and its value is 4."
+  }
+]

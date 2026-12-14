@@ -1,0 +1,5 @@
+"""Network policy defaults."""
+
+DEFAULT_TIMEOUT_SECONDS = 15
+DEFAULT_RETRY_LIMIT = 4
+MAX_RETRY_LIMIT = 9

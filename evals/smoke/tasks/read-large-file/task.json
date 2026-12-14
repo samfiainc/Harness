@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "read-large-file",
+  "title": "Find one entry in a file too long to read in one call",
+  "category": "find-and-report",
+  "tags": [
+    "large-file",
+    "paging"
+  ],
+  "prompt": "logs/server.log is 4,200 lines long. Exactly one line has the level FATAL. Find it and write the request id from that line (the value after `request_id=`) to answer.txt, with nothing else in the file. Do not modify the log.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "file",
+        "path": "answer.txt",
+        "matcher": {
+          "type": "exact",
+          "text": "REQ-7F3A9C",
+          "trim": true
+        }
+      },
+      {
+        "type": "diff",
+        "allowed": [
+          "answer.txt"
+        ],
+        "require_changes": true
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}

@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "id": "update-yaml-config",
+  "title": "Change one service in a YAML file",
+  "category": "config",
+  "tags": [
+    "yaml"
+  ],
+  "prompt": "In deploy/services.yaml, scale the api service to 5 replicas and move its image to tag 1.5.0. Do not change the worker service.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "file",
+        "path": "deploy/services.yaml",
+        "matcher": {
+          "type": "exact",
+          "trim": true,
+          "text": "services:\n  api:\n    image: registry.example.invalid/api:1.5.0\n    replicas: 5\n    env:\n      LOG_LEVEL: info\n  worker:\n    image: registry.example.invalid/worker:1.4.2\n    replicas: 2\n    env:\n      LOG_LEVEL: info\n"
+        }
+      },
+      {
+        "type": "diff",
+        "allowed": [
+          "deploy/services.yaml"
+        ],
+        "require_changes": true
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}

@@ -1,0 +1,11 @@
+services:
+  api:
+    image: registry.example.invalid/api:1.4.2
+    replicas: 2
+    env:
+      LOG_LEVEL: info
+  worker:
+    image: registry.example.invalid/worker:1.4.2
+    replicas: 2
+    env:
+      LOG_LEVEL: info

@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "id": "extract-shared-function",
+  "title": "Move a duplicated function into a shared module",
+  "category": "refactor",
+  "tags": [
+    "python",
+    "multi-file"
+  ],
+  "prompt": "blog/posts.py and blog/tags.py each define an identical slugify function. Move it into a new module blog/textutil.py and make both files import it from there, so the function is defined exactly once. Behaviour must not change and the tests must keep passing.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "requires": [
+    "python3"
+  ],
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "command",
+        "command": {
+          "program": "sh",
+          "args": [
+            "{task_dir}/verify.sh"
+          ]
+        },
+        "timeout_ms": 60000
+      },
+      {
+        "type": "diff",
+        "allowed": [
+          "blog/**"
+        ],
+        "require_changes": true
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}

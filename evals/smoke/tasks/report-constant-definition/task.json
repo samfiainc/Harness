@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "id": "report-constant-definition",
+  "title": "Find where a constant is defined and report its value",
+  "category": "find-and-report",
+  "tags": [
+    "search",
+    "read-only"
+  ],
+  "prompt": "Which file defines the constant DEFAULT_RETRY_LIMIT, and what is its value? Reply with the file path and the value. Do not modify any files.",
+  "workspace": {
+    "type": "fixture",
+    "path": "fixture"
+  },
+  "verifier": {
+    "type": "all",
+    "verifiers": [
+      {
+        "type": "response",
+        "matcher": {
+          "type": "regex",
+          "pattern": "lib/net/policy\\.py"
+        }
+      },
+      {
+        "type": "response",
+        "matcher": {
+          "type": "regex",
+          "pattern": "\\b4\\b"
+        }
+      },
+      {
+        "type": "diff",
+        "protected": [
+          "**"
+        ]
+      }
+    ]
+  },
+  "reference_script": "reference.json"
+}

@@ -11,15 +11,16 @@ repository.workspace = true
 [dependencies]
 chrono.workspace = true
 dunce.workspace = true
+harness-eval = { path = "../harness-eval" }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9"
 thiserror.workspace = true
 tokio.workspace = true
+# Terminal-Bench 2.0 tasks are configured in TOML (task.toml).
+toml = "1.2"
 uuid.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [dev-dependencies]
+async-trait.workspace = true
 tempfile = "3.23"

@@ -11,10 +11,13 @@ repository.workspace = true
 [dependencies]
 chrono.workspace = true
 dunce.workspace = true
+harness-eval = { path = "../harness-eval" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile = "3.23"
+tokio.workspace = true
