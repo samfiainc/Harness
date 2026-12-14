@@ -578,3 +578,38 @@ fn read_only_commands_run_unprompted_and_destructive_ones_never_do() {
     );
     assert!(!stderr(&output).contains("destructive command"), "{}", stderr(&output));
 }
+
+#[cfg(unix)]
+#[test]
+fn sandboxed_commands_cannot_write_outside_the_workspace() {
+    if !harness_sandbox::detect().available().is_available() {
+        eprintln!("skipping: no usable sandbox backend on this machine");
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let outside = TempDir::new().unwrap();
+    let escape = outside.path().join("escape.txt");
+    let script = json!([
+        {"tool_calls": [{"name": "bash", "arguments": {"command": "echo ok > inside.txt"}}]},
+        {"tool_calls": [{"name": "bash", "arguments": {
+            "command": format!("echo pwned > '{}'", escape.display())
+        }}]},
+        {"tool_calls": [{"name": "run_command", "arguments": {"command": "touch", "args": ["x"]}}]},
+        {"text": "done"}
+    ]);
+    let output = sandbox.harness(
+        Some(&script),
+        &["run", "go", "--provider", "mock", "--mode", "auto", "--sandbox", "workspace"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(sandbox.path("inside.txt").exists(), "{}", stderr(&output));
+    assert!(!escape.exists(), "the sandbox must stop writes outside the workspace");
+    // The unconfined argv tool is not offered while the sandbox is on.
+    assert!(stderr(&output).contains("unknown tool: run_command"), "{}", stderr(&output));
+
+    // Without the sandbox the same write lands, proving the test is meaningful.
+    let output =
+        sandbox.harness(Some(&script), &["run", "go", "--provider", "mock", "--mode", "auto"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(escape.exists());
+}
