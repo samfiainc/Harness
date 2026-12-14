@@ -104,7 +104,9 @@ Tools are classified by effect (`ToolKind`: read, edit, execute, network, other)
 4. the **command classifier**: read-only commands are allowed, destructive ones ask;
 5. the **mode** default for the tool's kind.
 
-A decision to ask goes to an `ApprovalHandler`: the terminal prompt, the TUI dialog, or the server's approval gateway. With no handler the call is refused. Hooks run before this and can block, force a prompt, rewrite the arguments (permissions are then evaluated against the rewrite), or approve; a hook's approval never overrides a deny rule or plan mode.
+A decision to ask goes to an `ApprovalHandler`: the terminal prompt, the TUI dialog, or the server's approval gateway. With no handler the call is refused. Hooks run before this and can block, force a prompt, rewrite the arguments (permissions are then evaluated against the rewrite), or approve; a hook's approval never overrides a deny rule or plan mode. Several hook sets compose in the order they were added: each sees the arguments as rewritten by the ones before it, a block from any of them is final, and a request to ask survives another set's rewrite or approval.
+
+Path rules compare normalised paths, so `./.env` and `src/../.env` are the same file as `.env`. Deny and ask rules keep matching when a command carries shell syntax (`… 2>&1`, `… | cat`); only *allow* rules refuse to cover chained commands.
 
 ## Tools
 
