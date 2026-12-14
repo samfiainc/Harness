@@ -79,7 +79,10 @@ pub use todo::{
 };
 pub use tool::{SharedTool, Tool, ToolContext, ToolOutput};
 pub use tree::DirectoryTree;
-pub use web_fetch::{AddressClass, classify_address};
+pub use web_fetch::{
+    AddressClass, BlockedAddress, DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_REDIRECTS, WebFetch,
+    classify_address,
+};
 pub use workspace::Workspace;
 pub use write_file::WriteFile;
 
@@ -105,6 +108,7 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(RepositoryMap).expect("repository_map registration");
     registry.register(GitStatus).expect("git_status registration");
     registry.register(GitDiff).expect("git_diff registration");
+    registry.register(WebFetch::new()).expect("web_fetch registration");
     for tool in session_tools(SessionToolState::default()) {
         registry.register_shared(tool).expect("session tool registration");
     }
