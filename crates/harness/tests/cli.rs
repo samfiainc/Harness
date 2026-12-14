@@ -232,3 +232,41 @@ fn delegated_sessions_are_hidden_from_the_default_listing() {
         .harness(Some(&script), &["run", "check my notes", "--provider", "mock", "--no-subagents"]);
     assert!(stderr(&disabled).contains("unknown tool"), "{}", stderr(&disabled));
 }
+
+#[test]
+fn settings_files_layer_under_flags_and_untrusted_projects_cannot_widen_permissions() {
+    let sandbox = Sandbox::new();
+    std::fs::create_dir_all(sandbox.path(".harness")).unwrap();
+    std::fs::write(
+        sandbox.path(".harness/settings.json"),
+        r#"{"mode": "auto", "permissions": {"deny": ["write_file(*.lock)"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(sandbox.data.path().join("settings.json"), r#"{"provider": "mock"}"#).unwrap();
+    let script = json!([write_turn("a.txt", "x"), {"text": "refused"}]);
+
+    // The provider comes from the user file; the project's `mode: auto` is ignored.
+    let output = sandbox.harness(Some(&script), &["run", "write"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("ignoring `mode: auto`"), "{}", stderr(&output));
+    assert!(!sandbox.path("a.txt").exists());
+
+    // Once the user trusts the project, its mode applies, and its deny rule still holds.
+    let workspace = std::fs::canonicalize(sandbox.workspace.path()).unwrap();
+    std::fs::write(
+        sandbox.data.path().join("settings.json"),
+        json!({"provider": "mock", "trusted_projects": [workspace]}).to_string(),
+    )
+    .unwrap();
+    let script = json!([write_turn("a.txt", "x"), write_turn("Cargo.lock", "y"), {"text": "ok"}]);
+    let output = sandbox.harness(Some(&script), &["run", "write"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(sandbox.path("a.txt").exists());
+    assert!(!sandbox.path("Cargo.lock").exists());
+
+    // A malformed file is an error, not a silent fallback to defaults.
+    std::fs::write(sandbox.data.path().join("settings.json"), r#"{"modle": "x"}"#).unwrap();
+    let output = sandbox.harness(None, &["run", "hi", "--provider", "mock"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("settings.json"), "{}", stderr(&output));
+}
