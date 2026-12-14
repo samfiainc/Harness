@@ -2,11 +2,16 @@
 
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use harness_core::{ToolCall, Usage};
 use harness_provider::{
     AnthropicProvider, GeminiProvider, ModelProvider, OllamaProvider, OpenAiProvider,
-    OpenAiResponsesProvider, ScriptedProvider,
+    OpenAiResponsesProvider, ScriptedProvider, StopReason, StreamEvent,
 };
+use serde::Deserialize;
+
+/// Names a JSON file of scripted turns for the offline `mock` provider.
+pub const MOCK_SCRIPT_VARIABLE: &str = "HARNESS_MOCK_SCRIPT";
 
 /// Providers the CLI can construct, with the environment variable that
 /// configures each and the model used when none is named.
@@ -126,13 +131,73 @@ pub fn build(selection: &ModelSelection) -> Result<Arc<dyn ModelProvider>> {
         }
         "gemini" => Arc::new(GeminiProvider::from_env().map_err(|error| anyhow!(error))?),
         "ollama" => Arc::new(OllamaProvider::from_env().map_err(|error| anyhow!(error))?),
-        "mock" => Arc::new(ScriptedProvider::text(
-            "Harness is operational. This is the deterministic offline provider; configure a \
-             real provider (for example ANTHROPIC_API_KEY) for live coding runs.",
-        )),
+        "mock" => Arc::new(match std::env::var_os(MOCK_SCRIPT_VARIABLE) {
+            Some(path) => {
+                let path = std::path::PathBuf::from(path);
+                let script = std::fs::read_to_string(&path)
+                    .with_context(|| format!("read mock script {}", path.display()))?;
+                scripted(&script)
+                    .with_context(|| format!("parse mock script {}", path.display()))?
+            }
+            None => ScriptedProvider::text(
+                "Harness is operational. This is the deterministic offline provider; configure \
+                 a real provider (for example ANTHROPIC_API_KEY) for live coding runs.",
+            ),
+        }),
         other => bail!("provider `{other}` cannot be constructed"),
     };
     Ok(provider)
+}
+
+/// One scripted model turn: optional text, then optional tool calls.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScriptedTurn {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    tool_calls: Vec<ScriptedCall>,
+    #[serde(default)]
+    usage: Usage,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScriptedCall {
+    name: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+/// Build the offline provider from a JSON array of turns:
+/// `[{"text": "...", "tool_calls": [{"name": "read_file", "arguments": {...}}]}]`.
+///
+/// This makes whole agent runs reproducible without a network, for demos,
+/// bug reports, and end-to-end tests.
+pub fn scripted(script: &str) -> Result<ScriptedProvider> {
+    let turns: Vec<ScriptedTurn> = serde_json::from_str(script)?;
+    if turns.is_empty() {
+        bail!("the script has no turns");
+    }
+    Ok(ScriptedProvider::new(turns.into_iter().map(|turn| {
+        let mut events = Vec::with_capacity(turn.tool_calls.len() + 3);
+        if !turn.text.is_empty() {
+            events.push(StreamEvent::TextDelta(turn.text));
+        }
+        let stop =
+            if turn.tool_calls.is_empty() { StopReason::EndTurn } else { StopReason::ToolUse };
+        events.extend(turn.tool_calls.into_iter().map(|call| {
+            let arguments = if call.arguments.is_null() {
+                serde_json::Value::Object(serde_json::Map::new())
+            } else {
+                call.arguments
+            };
+            StreamEvent::ToolCall(ToolCall::new(call.name, arguments))
+        }));
+        events.push(StreamEvent::Usage(turn.usage));
+        events.push(StreamEvent::Done(stop));
+        events
+    })))
 }
 
 #[cfg(test)]
@@ -182,6 +247,51 @@ mod tests {
         assert!(conflict.unwrap_err().to_string().contains("conflicts"));
         let unknown = select(Some("nope"), None, &env_with(&[]));
         assert!(unknown.unwrap_err().to_string().contains("expected one of"));
+    }
+
+    #[tokio::test]
+    async fn scripts_become_text_and_tool_turns() {
+        use futures::StreamExt as _;
+        use harness_provider::CompletionRequest;
+        use tokio_util::sync::CancellationToken;
+
+        let provider = scripted(
+            r#"[
+                {"text": "Reading.", "tool_calls": [{"name": "read_file", "arguments": {"path": "a"}}, {"name": "git_status"}]},
+                {"text": "Done.", "usage": {"input_tokens": 7, "output_tokens": 2}}
+            ]"#,
+        )
+        .unwrap();
+        let mut turns = Vec::new();
+        for _ in 0..2 {
+            let request = CompletionRequest::new("mock", Vec::new());
+            let stream = provider.complete(request, CancellationToken::new()).await.unwrap();
+            turns.push(stream.map(Result::unwrap).collect::<Vec<_>>().await);
+        }
+        assert!(matches!(&turns[0][0], StreamEvent::TextDelta(text) if text == "Reading."));
+        let calls: Vec<_> = turns[0]
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ToolCall(call) => Some((call.name.as_str(), call.arguments.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls[0], ("read_file", serde_json::json!({"path": "a"})));
+        assert_eq!(calls[1], ("git_status", serde_json::json!({})));
+        assert_eq!(turns[0].last(), Some(&StreamEvent::Done(StopReason::ToolUse)));
+        assert!(turns[1].contains(&StreamEvent::Usage(Usage {
+            input_tokens: 7,
+            output_tokens: 2,
+            ..Usage::default()
+        })));
+        assert_eq!(turns[1].last(), Some(&StreamEvent::Done(StopReason::EndTurn)));
+    }
+
+    #[test]
+    fn malformed_scripts_are_rejected() {
+        assert!(scripted("[]").is_err());
+        assert!(scripted("{").is_err());
+        assert!(scripted(r#"[{"txt": "typo"}]"#).is_err());
     }
 
     #[test]
