@@ -4,6 +4,7 @@ members = [
     "crates/harness-core",
     "crates/harness-provider",
     "crates/harness-runtime",
+    "crates/harness-server",
     "crates/harness-tools",
 ]
 resolver = "3"
@@ -20,6 +21,7 @@ repository = "https://github.com/samfiainc/Harness"
 anyhow = "1.0"
 async-stream = "0.3"
 async-trait = "0.1"
+axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
 eventsource-stream = "0.2"
@@ -31,6 +33,7 @@ serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.48", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+tower = { version = "0.5", features = ["timeout", "util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1.18", features = ["serde", "v4"] }
