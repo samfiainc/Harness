@@ -169,15 +169,19 @@ async fn bench_list(root: &Path) {
         store.save(&session).await.unwrap();
     }
 
-    let started = Instant::now();
-    let listed = legacy::list(&store_root).await;
-    println!("  before (parse snapshots)  {:>10.2?}", started.elapsed());
-    assert_eq!(listed.len(), LISTED_SESSIONS);
-
-    let started = Instant::now();
-    let listed = store.list().await.unwrap();
-    println!("  after  (FileSessionStore) {:>10.2?}", started.elapsed());
-    assert_eq!(listed.len(), LISTED_SESSIONS);
+    // Each side runs three times; the first run also warms the file cache.
+    for _ in 0..3 {
+        let started = Instant::now();
+        let listed = legacy::list(&store_root).await;
+        println!("  before (parse snapshots)  {:>10.2?}", started.elapsed());
+        assert_eq!(listed.len(), LISTED_SESSIONS);
+    }
+    for _ in 0..3 {
+        let started = Instant::now();
+        let listed = store.list().await.unwrap();
+        println!("  after  (FileSessionStore) {:>10.2?}", started.elapsed());
+        assert_eq!(listed.len(), LISTED_SESSIONS);
+    }
 }
 
 #[tokio::main]
