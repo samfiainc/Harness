@@ -404,10 +404,23 @@ impl Agent {
         // transcript no provider accepts; close the gap before continuing.
         let dangling = dangling_tool_calls(&session.messages);
         if !dangling.is_empty() {
-            // Whether the interrupted run had announced a call decides
-            // whether it still needs announcing now.
+            // What the interrupted run had already logged about a call
+            // decides what is still missing.
             let events = self.store.events(session.id).await?;
             for call in &dangling {
+                let logged = events.iter().rev().find_map(|event| match &event.kind {
+                    EventKind::ToolCallFinished(result) if result.call_id == call.id => {
+                        Some(result)
+                    }
+                    _ => None,
+                });
+                if let Some(result) = logged {
+                    // The tool ran and its result was stored; only the
+                    // transcript message was lost. Restore the real result.
+                    let message = tool_result_message(call, result);
+                    self.emit(session, Some(run_id), EventKind::Message(message)).await?;
+                    continue;
+                }
                 let announced = events.iter().any(
                     |event| matches!(&event.kind, EventKind::ToolCallStarted(started) if started.id == call.id),
                 );

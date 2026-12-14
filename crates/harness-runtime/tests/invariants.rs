@@ -813,3 +813,78 @@ async fn a_stalled_run_answers_and_announces_the_calls_it_refused_to_run() {
     ));
     assert!(session.messages.last().unwrap().text().contains("repeating identical tool calls"));
 }
+
+/// A store whose appends fail on demand.
+#[derive(Default)]
+struct FlakyStore {
+    inner: MemoryStore,
+    /// Fail the append of the next tool-result message.
+    fail_next_result_message: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl SessionStore for FlakyStore {
+    async fn save(&self, session: &Session) -> Result<(), harness_runtime::StoreError> {
+        self.inner.save(session).await
+    }
+
+    async fn append(&self, event: &Event) -> Result<(), harness_runtime::StoreError> {
+        use std::sync::atomic::Ordering;
+        let is_result = matches!(&event.kind, EventKind::Message(m) if m.role == Role::Tool);
+        if is_result && self.fail_next_result_message.swap(false, Ordering::SeqCst) {
+            return Err(harness_runtime::StoreError::Task("injected failure".into()));
+        }
+        self.inner.append(event).await
+    }
+
+    async fn load(&self, id: SessionId) -> Result<Session, harness_runtime::StoreError> {
+        self.inner.load(id).await
+    }
+
+    async fn events(&self, id: SessionId) -> Result<Vec<Event>, harness_runtime::StoreError> {
+        self.inner.events(id).await
+    }
+
+    async fn list(
+        &self,
+    ) -> Result<Vec<harness_runtime::SessionSummary>, harness_runtime::StoreError> {
+        self.inner.list().await
+    }
+}
+
+#[tokio::test]
+async fn a_result_that_was_logged_but_not_recorded_is_recovered_not_replaced() {
+    let temp = tempdir().unwrap();
+    let provider = Arc::new(ScriptedProvider::new([
+        tool_turn([ToolCall::new("change", json!({})), ToolCall::new("look", json!({}))]),
+        text_response("Carried on.", Usage::default()),
+    ]));
+    let store = Arc::new(FlakyStore::default());
+    store.fail_next_result_message.store(true, std::sync::atomic::Ordering::SeqCst);
+    let agent = Agent::new(provider, store.clone(), registry(), RuntimeConfig::default());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    // `change` ran and its result event was stored; the transcript message
+    // that should follow was not.
+    let error = agent.run(&mut session, "go", CancellationToken::new()).await.unwrap_err();
+    assert!(matches!(error, RuntimeError::Store(_)));
+    assert!(agent.recover_interrupted(&mut session).await.unwrap());
+
+    agent.run(&mut session, "continue", CancellationToken::new()).await.unwrap();
+    validate_transcript(&session.messages).unwrap();
+    let results: Vec<_> =
+        session.messages.iter().filter(|message| message.role == Role::Tool).collect();
+    assert_eq!(results[0].text(), "change", "the tool ran; its real result is in the log");
+    assert_eq!(results[0].metadata["is_error"], json!(false));
+    assert!(results[1].text().contains("interrupted"), "`look` never ran");
+
+    let events = store.events(session.id).await.unwrap();
+    let finishes = |call: &str| {
+        let id = session.messages[1].tool_calls.iter().find(|c| c.name == call).unwrap().id.clone();
+        events
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::ToolCallFinished(r) if r.call_id == id))
+            .count()
+    };
+    assert_eq!((finishes("change"), finishes("look")), (1, 1), "each call finishes exactly once");
+}
