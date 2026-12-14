@@ -136,6 +136,7 @@ tool(subject pattern)
 
 - `tool` is a tool name. It may contain `*`.
 - The **subject** of a call is the string it acts on: the command line for process tools, the `path` for file tools, the `url` for `web_fetch`. For `run_command`, whose program and arguments are separate, the subject is the two joined by spaces.
+- Two edit tools touch more than one path. For `apply_patch` the subject is every file the patch adds, updates, deletes, or moves to (a `*** Move to:` destination included); for `move_file` it is both `source` and `destination`. See [Patches and moves](#patches-and-moves).
 - `*` matches any run of characters, including `/` and the empty string. `**` means the same as `*`. There is no `?` and no character classes.
 - A pattern must match the **whole** name or subject. `bash(cargo test)` matches only that exact command; `bash(cargo test*)` matches anything that starts with it.
 - Matching is case-sensitive.
@@ -167,6 +168,7 @@ A rule that does not parse stops Harness at startup:
 | `write_file(secrets/*)` | writing `secrets/a.txt`, `./secrets/a.txt`, `x/../secrets/a.txt` |
 | `*_file(*.env)` | the same, for `write_file`, `edit_file`, `delete_file`, `read_file` |
 | `*(*.env)` | any tool whose subject ends in `.env` |
+| `apply_patch(src/**)` | a patch whose files all lie below `src/` (as an allow rule); a patch with any file below `src/` (as a deny or ask rule) |
 | `read_file(notes*)` | reading `notes.txt` (a deny rule can block reads too) |
 | `web_fetch(https://example.com/*)` | fetching any page on that site |
 | `mcp__github__*` | every tool of the MCP server `github` |
@@ -196,11 +198,31 @@ Other near-misses:
 | `Bash(touch *)` | `touch a.txt` | no match | tool names are case-sensitive too |
 | `write_file(*.env)` | write `prod.env.bak` | no match | the pattern must match to the end |
 | `write_file(*.env)` | write `PROD.ENV` | no match | case-sensitive, even where the file system is not |
-| `write_file(*)` | `edit_file` on any path | no match | a rule names one tool; `edit_file`, `multi_edit`, `apply_patch`, `delete_file`, and `move_file` are separate tools |
-| `move_file(secrets/*)` | move `./secrets/a.txt` | no match | the subject of `move_file` is its `source`, which is compared as written |
-| `apply_patch(*.env)` | a patch that adds `prod.env` | no match | `apply_patch` takes a patch, not a path, so it has no subject |
+| `write_file(*)` | `edit_file` on any path | no match | a rule names one tool; `edit_file`, `multi_edit`, and `delete_file` are separate tools (`apply_patch` and `move_file` are the exception for deny and ask rules; see [Patches and moves](#patches-and-moves)) |
+| `--allow 'write_file(src/**)'` | a patch that changes `src/lib.rs` | no match | allow rules are never carried over from another tool |
+| `--allow 'apply_patch(src/**)'` | a patch that changes `src/lib.rs` and `README.md` | no match | an allow rule must cover every file the patch touches |
 
-The last four are traps when you write **deny** rules. See [Limits of deny rules](#limits-of-deny-rules).
+The last three are traps when you write **deny** rules. See [Limits of deny rules](#limits-of-deny-rules).
+
+### Patches and moves
+
+`apply_patch` names its files inside the patch text, and `move_file` changes two paths. A subject pattern is compared with every path such a call touches, after the same tidying as any other path:
+
+- A **deny** or **ask** rule applies if **any** touched path matches. One protected file refuses the whole patch; nothing in it is applied.
+- An **allow** rule, or an "always allow" answer, applies only if **every** touched path matches.
+- A **deny** or **ask** path rule written for any edit tool (`write_file`, `edit_file`, `multi_edit`, `delete_file`, `move_file`, or `apply_patch`) also covers `apply_patch` and `move_file`, because a patch or a move can create, change, or remove any file the others can. So `--deny 'write_file(*.env)'` also stops a patch that adds `prod.env` and a move to `prod.env`. Allow rules are not carried over, and a rule without a subject (`--deny write_file`) still names only its own tool.
+- A patch whose file list cannot be read (it does not parse) matches every deny and ask path rule that covers it and no allow path rule. Such a patch would be rejected by the tool anyway; it is never run on the strength of a path rule.
+
+| Flags | Call | Result |
+| --- | --- | --- |
+| `--mode auto --deny 'write_file(*.env)'` | `apply_patch` adding `prod.env` | denied |
+| `--mode auto --deny 'apply_patch(secrets/*)'` | `apply_patch` changing `notes.txt` and deleting `secrets/a.txt` | denied; `notes.txt` is not changed either |
+| `--mode auto --deny 'write_file(secrets/*)'` | `apply_patch` updating `free.txt` with `*** Move to: secrets/z.txt` | denied |
+| `--mode auto --deny 'move_file(secrets/*)'` | `move_file` from `free.txt` to `secrets/z.txt`, or from `./secrets/a.txt` | denied |
+| `--allow 'apply_patch(src/**)'` | `apply_patch` adding `src/a.rs` and updating `src/b.rs` | allowed |
+| `--allow 'apply_patch(src/**)'` | `apply_patch` adding `src/a.rs` and `build.rs` | asks |
+
+When such a call asks for approval, the terminal prompt lists the files it touches first, and the full-screen UI shows a diff per file.
 
 ### Why a prefix rule never covers a chained command
 
@@ -257,14 +279,13 @@ For file tools, dot segments are resolved before matching, so the usual respelli
 | `--mode auto --deny 'write_file(secrets/*)'` | `write_file` `secrets/a.txt` | denied |
 | `--mode auto --deny 'write_file(secrets/*)'` | `write_file` `./secrets/a.txt` or `x/../secrets/a.txt` | denied |
 | `--mode auto --deny 'write_file(*.env)'` | `write_file` `PROD.ENV` | **written**; on a case-insensitive file system that is `prod.env` |
-| `--mode auto --deny 'move_file(secrets/*)'` | `move_file` from `./secrets/a.txt` | **moved** |
-| `--mode auto --deny 'write_file(secrets/*)' --deny 'move_file(secrets/*)'` | `move_file` from `free.txt` to `secrets/z.txt` | **moved**: the destination is not matched |
-| `--mode auto --deny 'write_file(*.env)' --deny 'apply_patch(*.env)'` | `apply_patch` adding `prod.env` | **written** |
+| `--mode auto --deny 'write_file(*.env)'` | `edit_file` `prod.env` | **edited**: a `write_file` rule does not name `edit_file` |
+| `--mode auto --deny 'write_file(*.env)'` | `apply_patch` or `move_file` touching `prod.env` | denied; see [Patches and moves](#patches-and-moves) |
 
-The last four are recorded in [known issues](KNOWN_ISSUES.md). In practice:
+The case-sensitivity row is recorded in [known issues](KNOWN_ISSUES.md). In practice:
 
 - To forbid a command outright, deny the tool (`--deny bash`), use a pattern with `*` on both sides, or rely on the mode: in `ask` and `accept-edits`, a command your rules do not allow still asks.
-- To protect a path from edits, write one rule per edit tool or use a tool wildcard (`*(*.env)`), and add the capitalisations you care about on macOS and Windows. `apply_patch` cannot be restricted by path; deny it entirely (`--deny apply_patch`) if that matters, or use a [`PreToolUse` hook](extending.md#block-writes-to-a-path), which sees the patch text. Deny `move_file` as a whole if a protected directory must not gain or lose files.
+- To protect a path from edits, write one rule per edit tool or use a tool wildcard (`*(*.env)`), and add the capitalisations you care about on macOS and Windows. Any one of those rules also covers `apply_patch` and `move_file`.
 - To stop a command from *touching* something regardless of how it is spelled, use the [sandbox](sandbox.md). That is enforced by the operating system, not by matching text.
 
 ### How rules interact with the rest
