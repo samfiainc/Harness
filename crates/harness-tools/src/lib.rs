@@ -12,6 +12,7 @@ mod error;
 mod file_index;
 mod file_ops;
 mod fs;
+mod fuzzy;
 mod git;
 mod instructions;
 mod list_files;
