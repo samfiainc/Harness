@@ -440,6 +440,108 @@ async fn each_synced_version_gets_its_own_diagnostics() {
     assert_eq!(client.diagnostics(&uri).unwrap().version, Some(2));
 }
 
+fn progress(token: Value, kind: &str) -> Value {
+    json!({ "token": token, "value": { "kind": kind, "title": "cargo check" } })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_server_is_not_settled_until_its_work_ends() {
+    let (client, peer) = initialized(FakeServer::new()).await;
+    let client = Arc::new(client);
+    let uri = document_uri();
+    client.did_open(&uri, "rust", "fn main() {}").await.unwrap();
+    assert!(!client.is_busy());
+
+    // Fast syntax pass says "clean", but a checker run has just begun.
+    peer.publish(uri.as_str(), Some(1), json!([]));
+    peer.notify("$/progress", progress(json!("flycheck"), "begin"));
+    let waiter = {
+        let (client, uri) = (Arc::clone(&client), uri.clone());
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let diagnostics = client
+                .wait_for_diagnostics(&uri, 1, Duration::from_millis(50), Duration::from_secs(30))
+                .await
+                .unwrap();
+            (diagnostics, started.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!waiter.is_finished(), "returned while the server was still checking");
+    assert!(client.is_busy());
+
+    // Progress reports are not begin/end and change nothing.
+    peer.notify("$/progress", progress(json!("flycheck"), "report"));
+    peer.publish(uri.as_str(), Some(1), json!([diagnostic("mismatched types")]));
+    peer.notify("$/progress", progress(json!("flycheck"), "end"));
+
+    let (diagnostics, elapsed) = waiter.await.unwrap();
+    assert_eq!(messages(&diagnostics), ["mismatched types"]);
+    assert!(elapsed >= Duration::from_millis(2050), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(!client.is_busy());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_stays_busy_cannot_hold_a_wait_past_its_timeout() {
+    let (client, peer) = initialized(FakeServer::new()).await;
+    let uri = document_uri();
+    client.did_open(&uri, "rust", "x").await.unwrap();
+    peer.notify("$/progress", progress(json!(7), "begin"));
+    peer.publish(uri.as_str(), Some(1), json!([diagnostic("so far")]));
+
+    let started = Instant::now();
+    let diagnostics = client
+        .wait_for_diagnostics(&uri, 1, Duration::from_millis(10), Duration::from_millis(400))
+        .await
+        .unwrap();
+    assert_eq!(messages(&diagnostics), ["so far"]);
+    assert_eq!(started.elapsed(), Duration::from_millis(400));
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_idle_tracks_progress_tokens_and_quiet_time() {
+    let (client, peer) = initialized(FakeServer::new()).await;
+    let client = Arc::new(client);
+    let quiet = Duration::from_millis(100);
+
+    // Nothing going on: returns after the quiet period, not the timeout.
+    let started = Instant::now();
+    client.wait_until_idle(quiet, Duration::from_secs(10)).await;
+    assert_eq!(started.elapsed(), quiet);
+
+    // Two overlapping tasks (string and numeric tokens); an end for a token
+    // that never began is ignored.
+    peer.notify("$/progress", progress(json!("index"), "begin"));
+    peer.notify("$/progress", progress(json!(3), "begin"));
+    peer.notify("$/progress", progress(json!("unknown"), "end"));
+    let waiter = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move {
+            let started = Instant::now();
+            client.wait_until_idle(quiet, Duration::from_secs(60)).await;
+            started.elapsed()
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    peer.notify("$/progress", progress(json!("index"), "end"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!waiter.is_finished(), "one task is still running");
+    peer.notify("$/progress", progress(json!(3), "end"));
+    let elapsed = waiter.await.unwrap();
+    assert!(
+        elapsed >= Duration::from_millis(2100) && elapsed < Duration::from_secs(3),
+        "{elapsed:?}"
+    );
+
+    // A task that never ends is bounded by the timeout.
+    peer.notify("$/progress", progress(json!("stuck"), "begin"));
+    let started = Instant::now();
+    client.wait_until_idle(quiet, Duration::from_millis(700)).await;
+    assert_eq!(started.elapsed(), Duration::from_millis(700));
+    assert!(client.is_busy());
+}
+
 #[tokio::test]
 async fn a_wait_fails_promptly_when_the_server_dies() {
     let (client, peer) = initialized(FakeServer::new()).await;
@@ -458,7 +560,8 @@ async fn malformed_diagnostics_are_ignored_without_killing_the_connection() {
     let (client, peer) = initialized(FakeServer::new()).await;
     let uri = document_uri();
     peer.notify("textDocument/publishDiagnostics", json!({ "uri": 42 }));
-    peer.notify("$/progress", json!({ "token": "t", "value": { "kind": "begin" } }));
+    peer.notify("window/logMessage", json!({ "type": 3, "message": "hello" }));
+    peer.notify("$/progress", json!({ "value": { "kind": "begin" } }));
     peer.publish(uri.as_str(), None, json!([diagnostic("still works")]));
     let diagnostics =
         client.wait_for_diagnostics(&uri, 1, Duration::ZERO, Duration::from_secs(5)).await.unwrap();

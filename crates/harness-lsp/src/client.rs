@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     process::Stdio,
     sync::{
@@ -40,6 +40,9 @@ const SHUTTING_DOWN: u8 = 3;
 const CLOSED: u8 = 4;
 
 const SYNC_NONE: u64 = 0;
+
+/// Concurrent work-done progress tokens tracked per server.
+const MAX_PROGRESS_TOKENS: usize = 256;
 
 /// Resource limits and timeouts applied to a client and its transport.
 #[derive(Clone, Debug)]
@@ -158,8 +161,12 @@ struct Shared {
     documents: StdMutex<HashMap<Url, OpenDocument>>,
     diagnostics: StdMutex<DiagnosticStore>,
     diagnostics_tx: broadcast::Sender<PublishDiagnosticsParams>,
-    /// Latest publication sequence number; wakes diagnostics waiters.
+    /// Sequence number of the latest diagnostics publication or progress
+    /// change; wakes diagnostics waiters.
     published: watch::Sender<u64>,
+    /// Tokens of work-done progress the server has begun and not yet ended.
+    progress: StdMutex<HashSet<String>>,
+    last_activity: StdMutex<Instant>,
     terminal_error: StdMutex<Option<String>>,
     stderr: StdMutex<VecDeque<u8>>,
 }
@@ -572,9 +579,11 @@ impl LspClient {
     /// no version but arrived after that version was sent. Servers often
     /// publish several times (syntax first, semantics later), so the result is
     /// returned only once `debounce` passes without another publication for the
-    /// document. If `timeout` expires before anything qualifying arrives the
-    /// call fails with [`LspError::Timeout`]; if it expires while debouncing,
-    /// the diagnostics received so far are returned.
+    /// document *and* the server reports no work in progress — a server that
+    /// is still running its checker (rust-analyzer's `cargo check`, say) has
+    /// more to publish. If `timeout` expires before anything qualifying arrives
+    /// the call fails with [`LspError::Timeout`]; if it expires while waiting
+    /// for things to settle, the diagnostics received so far are returned.
     pub async fn wait_for_diagnostics(
         &self,
         uri: &Url,
@@ -602,17 +611,22 @@ impl LspClient {
                 })
             };
 
-            let wake_at = match &qualifying {
-                Some((received_at, _)) => (*received_at + debounce).min(deadline),
+            let now = Instant::now();
+            let wake_at = match qualifying {
+                Some((received_at, diagnostics)) => {
+                    let quiet_at = received_at + debounce;
+                    if now >= deadline || (now >= quiet_at && !self.is_busy()) {
+                        return Ok(diagnostics);
+                    }
+                    // Still debouncing, or debounced but the server is busy:
+                    // in the latter case only new activity or the deadline helps.
+                    if now >= quiet_at { deadline } else { quiet_at.min(deadline) }
+                }
+                None if now >= deadline => {
+                    return Err(LspError::Timeout { method: METHOD.to_owned(), timeout });
+                }
                 None => deadline,
             };
-            if let Some((_, diagnostics)) = qualifying {
-                if Instant::now() >= wake_at {
-                    return Ok(diagnostics);
-                }
-            } else if Instant::now() >= deadline {
-                return Err(LspError::Timeout { method: METHOD.to_owned(), timeout });
-            }
 
             tokio::select! {
                 biased;
@@ -622,6 +636,44 @@ impl LspClient {
                     }
                 }
                 () = self.cancellation.cancelled() => return Err(self.shared.transport_error()),
+                () = sleep_until(wake_at) => {}
+            }
+        }
+    }
+
+    /// Whether the server has announced work-done progress (indexing, a build,
+    /// a checker run) that it has not yet reported finished.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        !lock_unpoison(&self.shared.progress).is_empty()
+    }
+
+    /// Wait until the server has no work in progress and has been silent
+    /// (no diagnostics, no progress changes) for `quiet`, or until `timeout`.
+    ///
+    /// Useful after pulling diagnostics: servers that answer pulls may still
+    /// push more once a background check finishes.
+    pub async fn wait_until_idle(&self, quiet: Duration, timeout: Duration) {
+        let started = Instant::now();
+        let deadline = started + timeout;
+        let mut activity = self.shared.published.subscribe();
+        loop {
+            activity.borrow_and_update();
+            let quiet_at = (*lock_unpoison(&self.shared.last_activity)).max(started) + quiet;
+            let now = Instant::now();
+            let busy = self.is_busy();
+            if now >= deadline || (!busy && now >= quiet_at) {
+                return;
+            }
+            let wake_at = if busy { deadline } else { quiet_at.min(deadline) };
+            tokio::select! {
+                biased;
+                changed = activity.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                () = self.cancellation.cancelled() => return,
                 () = sleep_until(wake_at) => {}
             }
         }
@@ -942,6 +994,8 @@ impl LspClient {
             documents: StdMutex::new(HashMap::new()),
             diagnostics_tx,
             published,
+            progress: StdMutex::new(HashSet::new()),
+            last_activity: StdMutex::new(Instant::now()),
             terminal_error: StdMutex::new(None),
             stderr: StdMutex::new(VecDeque::new()),
         });
@@ -1210,6 +1264,32 @@ impl Shared {
         }
     }
 
+    fn note_activity(&self, seq: u64) {
+        *lock_unpoison(&self.last_activity) = Instant::now();
+        self.published.send_replace(seq);
+    }
+
+    /// Follow `$/progress` begin/end pairs so waiters know when the server is
+    /// still working. Report notifications and partial results are ignored.
+    fn track_progress(&self, params: &Value) {
+        let token = match params.get("token") {
+            Some(Value::String(token)) => token.clone(),
+            Some(Value::Number(token)) => token.to_string(),
+            _ => return,
+        };
+        let changed = {
+            let mut progress = lock_unpoison(&self.progress);
+            match params.pointer("/value/kind").and_then(Value::as_str) {
+                Some("begin") if progress.len() < MAX_PROGRESS_TOKENS => progress.insert(token),
+                Some("end") => progress.remove(&token),
+                _ => false,
+            }
+        };
+        if changed {
+            self.note_activity(self.tick());
+        }
+    }
+
     /// Answer a request the server sent to the client.
     ///
     /// Servers block on several of these during start-up, so every request gets
@@ -1280,11 +1360,13 @@ impl Shared {
                     Ok(params) => {
                         let seq = self.tick();
                         lock_unpoison(&self.diagnostics).insert_pushed(params.clone(), seq);
-                        self.published.send_replace(seq);
+                        self.note_activity(seq);
                         let _ = self.diagnostics_tx.send(params);
                     }
                     Err(error) => warn!(%error, "ignoring malformed publishDiagnostics"),
                 }
+            } else if method == "$/progress" {
+                self.track_progress(&params);
             } else {
                 debug!(method, "ignoring unsupported LSP server notification");
             }
