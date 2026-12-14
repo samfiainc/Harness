@@ -548,9 +548,11 @@ fn fixed_sampling(spec: ModelSpec) -> ModelSpec {
     spec.with_unsupported_options([ModelOption::Temperature])
 }
 
-// Limits and list prices as published by each provider on 2026-12-13. Prices
-// are for the base tier: Anthropic cache writes at the five-minute rate, and
-// the lowest prompt-size tier where a provider charges more for long prompts.
+// Limits and list prices as published by each provider. Prices are for the
+// base tier: cache writes at the shortest lifetime (five minutes on Anthropic,
+// thirty on OpenAI), and the lowest prompt-size tier where a provider charges
+// more for long prompts. Each provider's function names the pages its entries
+// were last checked against and the date.
 fn built_in_models() -> Vec<ModelSpec> {
     let mut models = anthropic_models();
     models.extend(openai_models());
@@ -558,6 +560,15 @@ fn built_in_models() -> Vec<ModelSpec> {
     models
 }
 
+// Verified 2026-12-14 against:
+//   https://platform.claude.com/docs/en/about-claude/models/overview
+//   https://platform.claude.com/docs/en/about-claude/pricing
+//   https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting
+//     (thinking mode and default per model)
+//   https://platform.claude.com/docs/en/build-with-claude/thinking#sampling-parameters
+//     (which models reject a non-default temperature)
+// Not listed: the Mythos models (verified organizations only) and Claude Opus
+// 4.5 (deprecated, retires 2027-01-22).
 fn anthropic_models() -> Vec<ModelSpec> {
     use ProviderId::Anthropic;
     let large = limits(1_000_000, 128_000);
@@ -598,6 +609,19 @@ fn anthropic_models() -> Vec<ModelSpec> {
     ]
 }
 
+// Verified 2026-12-14 against the per-model pages under
+//   https://developers.openai.com/api/docs/models/<model>
+// (context window, max output, prices, supported `reasoning.effort` values)
+// and https://developers.openai.com/api/docs/guides/reasoning.
+// From GPT-5.6 on, cache writes are billed at 1.25x the input rate and are
+// reported in `usage.input_tokens_details.cache_write_tokens`; earlier models
+// publish no cache-write price, so theirs equals the input price.
+// The pages do not say which models reject `temperature`; the reasoning
+// models are marked as rejecting it, as OpenAI's reasoning models have since
+// o1. That marking is carried over, not re-verified.
+// Chat Completions limits: GPT-6 Astra and GPT-6.1 Sol do no function calling
+// there, and GPT-6 Sol and GPT-6 Luna only with `reasoning_effort: "none"`.
+// Use the `openai-responses` provider for tool use on GPT-6 models.
 fn openai_models() -> Vec<ModelSpec> {
     use ProviderId::OpenAi;
     let large = limits(1_050_000, 128_000);
@@ -616,29 +640,29 @@ fn openai_models() -> Vec<ModelSpec> {
         reasoning(
             "gpt-6.3-astra",
             large,
-            usd_millis(8_000, 40_000, 400, 8_000),
+            usd_millis(8_000, 40_000, 400, 10_000),
             TopEffort::Max,
             true,
         ),
         reasoning(
             "gpt-6.2-sol",
             large,
-            usd_millis(2_000, 10_000, 100, 2_000),
+            usd_millis(2_000, 10_000, 100, 2_500),
             TopEffort::Max,
             true,
         ),
         reasoning(
             "gpt-6.1-terra",
             large,
-            usd_millis(1_000, 5_000, 50, 1_000),
+            usd_millis(1_000, 5_000, 50, 1_250),
             TopEffort::Max,
             true,
         ),
-        reasoning("gpt-6-luna", large, usd_millis(100, 500, 10, 100), TopEffort::Max, true),
+        reasoning("gpt-6-luna", large, usd_millis(100, 500, 10, 125), TopEffort::Max, true),
         reasoning(
             "gpt-5.6-sol",
             large,
-            usd_millis(5_000, 30_000, 500, 5_000),
+            usd_millis(5_000, 30_000, 500, 6_250),
             TopEffort::Max,
             true,
         ),
@@ -662,9 +686,18 @@ fn openai_models() -> Vec<ModelSpec> {
     ]
 }
 
+// Verified 2026-12-14 against:
+//   https://aistudio.google.com/docs/models/<model> (token limits)
+//   https://aistudio.google.com/docs/pricing (prices)
+//   https://aistudio.google.com/docs/thinking?generate-content=true
+//     (supported `thinkingLevel` values per model)
+// The cache-write price equals the input price: Gemini bills implicit cache
+// misses as ordinary input.
 fn gemini_models() -> Vec<ModelSpec> {
     use ProviderId::Gemini;
-    let gemini_4 = limits(1_000_000, 64_000);
+    // Gemini 4 shares one 1,048,576-token window between input and output and
+    // returns at most 65,536 tokens per request without long decode.
+    let gemini_4 = limits(1_048_576, 65_536);
     let gemini_3 = limits(1_048_576, 65_536);
     // Gemini 3 and 4 think by default and are steered by `thinkingLevel`.
     let thinking = |id: &str, limits: ModelLimits, pricing: ModelPricing, top: TopEffort| {
@@ -821,6 +854,16 @@ mod tests {
             ModelLimits { context_tokens: 1_050_000, max_output_tokens: 128_000 }
         );
         assert_eq!(gpt.pricing.unwrap().cache_read_micros_per_million, 10_000_000);
+        // Cache writes cost 1.25x input from GPT-5.6 on.
+        assert_eq!(gpt.pricing.unwrap().cache_write_micros_per_million, 250_000_000);
+        assert_eq!(catalog.pricing("gpt-6-luna"), Some(usd_millis(100, 500, 10, 125)));
+        assert_eq!(catalog.pricing("gpt-5.5"), Some(usd_millis(5_000, 30_000, 500, 5_000)));
+
+        let gemini = catalog.find("gemini-4-hydrogen").unwrap();
+        assert_eq!(
+            gemini.limits,
+            ModelLimits { context_tokens: 1_048_576, max_output_tokens: 65_536 }
+        );
 
         let legacy = catalog.find("gpt-4.1").unwrap();
         assert_eq!(
@@ -940,7 +983,7 @@ mod tests {
         assert_eq!(catalog.context_window(" anthropic/claude-haiku-4-5 "), Some(200_000));
         assert_eq!(catalog.context_window("claude-haiku-4-5-20251001"), Some(200_000));
         assert_eq!(catalog.context_window("openai/gpt-4o"), Some(128_000));
-        assert_eq!(catalog.context_window("gemini/gemini-4-neon"), Some(1_000_000));
+        assert_eq!(catalog.context_window("gemini/gemini-4-neon"), Some(1_048_576));
         assert_eq!(catalog.max_output_tokens("gpt-4o"), Some(16_384));
         // The wrong provider prefix does not match another provider's model.
         assert_eq!(catalog.context_window("openai/claude-opus-5-5"), None);
