@@ -9,7 +9,9 @@
 mod dataset;
 mod error;
 mod execution;
+mod patch;
 
 pub use dataset::{DATASET_SCHEMA_VERSION, DatasetManifest, SweBenchInstance};
 pub use error::EvalError;
 pub use execution::{CommandDescriptor, ContainerDescriptor, MountDescriptor, NetworkMode};
+pub use patch::extract_patch;
