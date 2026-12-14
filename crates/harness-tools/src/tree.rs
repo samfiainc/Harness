@@ -165,6 +165,15 @@ mod tests {
     use super::*;
     use crate::Workspace;
 
+    #[test]
+    fn is_registered_as_a_standard_tool() {
+        let registry = crate::standard_registry();
+        assert!(registry.contains("directory_tree"));
+        let spec = registry.specs().into_iter().find(|spec| spec.name == "directory_tree").unwrap();
+        assert_eq!(spec.input_schema["properties"]["max_depth"]["maximum"], MAX_DEPTH);
+        assert_eq!(spec.input_schema["properties"]["max_files"]["maximum"], MAX_FILES);
+    }
+
     fn context(path: &Path) -> ToolContext {
         ToolContext::new(Workspace::new(path).unwrap())
     }
