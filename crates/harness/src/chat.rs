@@ -80,6 +80,7 @@ pub async fn run(app: &App, args: &AgentArgs, first_prompt: Option<String>) -> R
     eprintln!("{}", style.dim("Type a task, or /help for commands."));
 
     let mut pending = first_prompt;
+    let mut expanded_command = false;
     loop {
         let line = match pending.take() {
             Some(prompt) => prompt,
@@ -88,13 +89,36 @@ pub async fn run(app: &App, args: &AgentArgs, first_prompt: Option<String>) -> R
                 None => break,
             },
         };
-        match parse_line(&line) {
+        // An expanded custom command is always a prompt, even if its
+        // template happens to start with a slash.
+        let parsed = if std::mem::take(&mut expanded_command) {
+            Line::Prompt(line.clone())
+        } else {
+            parse_line(&line)
+        };
+        match parsed {
             Line::Empty => {}
             Line::Quit => break,
-            Line::Help => eprintln!("{HELP}"),
-            Line::Unknown(name) => {
-                eprintln!("{} unknown command /{name}; try /help", style.yellow("?"));
+            Line::Help => {
+                eprintln!("{HELP}");
+                if !app.commands.is_empty() {
+                    eprintln!("Custom commands");
+                    for command in app.commands.commands() {
+                        eprintln!("  /{:<15} {}", command.name, command.description);
+                    }
+                }
             }
+            Line::Unknown(name) => match app.commands.expand_input(line.trim(), &app.workspace) {
+                Some(Ok(expanded)) => {
+                    for warning in &expanded.warnings {
+                        eprintln!("{} {warning}", style.yellow("warning:"));
+                    }
+                    pending = Some(expanded.prompt);
+                    expanded_command = true;
+                }
+                Some(Err(error)) => eprintln!("{} /{name}: {error}", style.red("error:")),
+                None => eprintln!("{} unknown command /{name}; try /help", style.yellow("?")),
+            },
             Line::New => {
                 session = app.agent.create_session(app.workspace.clone()).await?;
                 app.agent.permissions().clear_grants();
