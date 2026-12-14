@@ -92,13 +92,19 @@ impl Normalized {
 
     /// Byte ranges in the *original* text of every non-overlapping occurrence of `needle`,
     /// where `needle` has already been normalised with the same options.
-    pub(crate) fn find_all(&self, needle: &str) -> Vec<Range<usize>> {
+    ///
+    /// With `at_line_end`, only matches that stop at a line break or the end of the text count.
+    pub(crate) fn find_all(&self, needle: &str, at_line_end: bool) -> Vec<Range<usize>> {
         if needle.is_empty() {
             return Vec::new();
         }
         self.text
             .match_indices(needle)
-            .map(|(start, matched)| self.origins[start]..self.origins[start + matched.len()])
+            .map(|(start, matched)| (start, start + matched.len()))
+            .filter(|(_, end)| {
+                !at_line_end || self.text.as_bytes().get(*end).is_none_or(|byte| *byte == b'\n')
+            })
+            .map(|(start, end)| self.origins[start]..self.origins[end])
             .collect()
     }
 }
@@ -419,7 +425,7 @@ mod tests {
     fn only(needle: &str, haystack: &str, options: NormalizeOptions) -> Range<usize> {
         let normalized = Normalized::new(haystack, options);
         let needle = Normalized::new(needle, options);
-        let mut matches = normalized.find_all(needle.text());
+        let mut matches = normalized.find_all(needle.text(), false);
         assert_eq!(matches.len(), 1, "expected one match in {:?}", normalized.text());
         matches.remove(0)
     }
