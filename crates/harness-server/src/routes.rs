@@ -66,6 +66,7 @@ fn table() -> Vec<Route> {
         route(Method::GET, "/v1/sessions", Standard, api::sessions::list),
         route(Method::POST, "/v1/sessions", Standard, api::sessions::create),
         route(Method::GET, "/v1/sessions/{session_id}", Standard, api::sessions::show),
+        route(Method::DELETE, "/v1/sessions/{session_id}", Standard, api::sessions::delete),
         route(Method::POST, "/v1/sessions/{session_id}/runs", Standard, api::runs::start),
         route(Method::GET, "/v1/sessions/{session_id}/runs/{run_id}", Standard, api::runs::show),
         route(
