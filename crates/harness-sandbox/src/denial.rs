@@ -41,6 +41,8 @@ const NETWORK_MARKERS: &[&str] = &[
     "no address associated with hostname",
     "getaddrinfo",
     "no route to host",
+    "failed to connect",
+    "couldn't connect to server",
 ];
 
 /// Words that mark an `EPERM`/`EACCES` line as being about a socket rather than a file.
@@ -126,6 +128,7 @@ mod tests {
             "ping: connect: Network is unreachable",
             "error: failed to lookup address information: Temporary failure in name resolution",
             "nc: connectx to 127.0.0.1 port 1 (tcp) failed: Operation not permitted",
+            "curl: (7) Failed to connect to 127.0.0.1 port 9 after 0 ms: Couldn't connect to server",
         ] {
             assert_eq!(kind(&policy, stderr), Some(DenialKind::Network), "{stderr}");
         }
