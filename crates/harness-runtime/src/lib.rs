@@ -18,10 +18,11 @@ mod prompt;
 mod recovery;
 mod replay;
 mod scheduler;
+mod steering;
 mod store;
 mod verify;
 
-pub use agent::{Agent, RunReport};
+pub use agent::{Agent, RunOptions, RunReport};
 pub use approval::{
     ApprovalAuditEvent, ApprovalAuditId, ApprovalAuditKind, ApprovalDecision, ApprovalError,
     ApprovalId, ApprovalRecord, ApprovalRejection, ApprovalScope, ApprovalStore, EffectFingerprint,
@@ -65,6 +66,7 @@ pub use scheduler::{
     AttemptId, FailurePolicy, GraphError, SchedulerLimits, SchedulerReport, TaskContext,
     TaskFailure, TaskId, TaskOutcome, TaskScheduler, TaskSpec,
 };
+pub use steering::Steering;
 pub use store::{SessionStore, SessionSummary, StoreError};
 pub use verify::{
     EventHash, IssueCode, SnapshotDivergence, SnapshotField, VerificationError, VerificationIssue,
