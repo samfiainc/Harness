@@ -218,7 +218,9 @@ per-session stream to follow a session exactly.
 Event kinds: `session_created`, `run_started`, `run_finished`,
 `run_cancelled`, `message`, `text_delta`, `reasoning_delta`,
 `tool_call_started`, `tool_call_finished`, `approval_requested`,
-`approval_resolved`, `warning`, `error`, `checkpoint`.
+`approval_resolved`, `warning`, `error`, `checkpoint` (after `run_started`,
+naming the run's rollback point). `run_cancelled` is reserved: a cancelled run
+ends with `run_finished` and reason `cancelled`.
 
 ## WebSocket (JSON-RPC 2.0)
 
