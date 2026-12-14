@@ -26,7 +26,6 @@ Each reproduction below was run against the binary as written. The first two gro
 | [Four hook events never fire](#four-hook-events-are-accepted-but-never-fire) | `SessionStart`, `SubagentStop`, `PreCompact`, `Notification` hooks never run. |
 | [`/model NAME` and `/compact` in the terminal UI](#the-terminal-ui-cannot-switch-model-or-compact-on-demand) | They answer "not available". |
 | [Typed input is queued, not steered](#the-terminal-ui-queues-typed-input-until-the-run-ends-it-does-not-steer) | The architecture document describes otherwise. |
-| [`run_cancelled` and `checkpoint` events](#run_cancelled-and-checkpoint-events-are-documented-but-never-emitted) | Defined and documented, never emitted. |
 
 ## Reproducing
 
@@ -140,10 +139,6 @@ harness verify "$ID" | tail -2      # a different hash, and still `result    val
 This is a limit of the design rather than a defect in the check, but the wording oversells it. To detect such a change, record `transcript_hash` somewhere else when the session ends; see [sessions](sessions.md#tamper-detection-demonstrated).
 
 Related: a session whose process was killed mid-run stays `INVALID` after it has been resumed and repaired. Before the resume `verify` reports `MissingTerminal` and `MissingToolResult`; afterwards it reports `MissingToolResult` and `ToolResultWithoutCall`, because recovery writes a result for the interrupted call without a matching start event.
-
-## `run_cancelled` and `checkpoint` events are documented but never emitted
-
-`crates/harness-server/README.md` lists `run_cancelled` and `checkpoint` among the event kinds, and both exist in `EventKind`. No code path in the runtime, the binary, or the server emits either. A cancelled run ends with `run_finished` and `"reason":"cancelled"`.
 
 ## The terminal UI queues typed input until the run ends; it does not steer
 
