@@ -49,17 +49,38 @@ pub async fn sessions(data_dir: &Path, all: bool, as_json: bool) -> Result<()> {
         println!("No sessions yet. Start one with `harness` or `harness run \"your task\"`.");
         return Ok(());
     }
+    let now = chrono::Utc::now();
+    println!("{:<10} {:<8} {:>5}  {:<9} TITLE", "ID", "STATUS", "MSGS", "UPDATED");
     for session in sessions {
         println!(
-            "{}\t{:?}\t{} messages\t{}\t{}",
+            "{:<10} {:<8} {:>5}  {:<9} {}",
             session.id.short(),
-            session.status,
+            status_label(session.status),
             session.message_count,
-            session.updated_at.format("%Y-%m-%d %H:%M:%S"),
+            relative_age(now.signed_duration_since(session.updated_at).num_seconds()),
             session.title,
         );
     }
     Ok(())
+}
+
+fn status_label(status: harness_core::SessionStatus) -> &'static str {
+    match status {
+        harness_core::SessionStatus::Idle => "idle",
+        harness_core::SessionStatus::Running => "running",
+        harness_core::SessionStatus::WaitingForApproval => "waiting",
+        harness_core::SessionStatus::Failed => "failed",
+    }
+}
+
+/// How long ago something happened, in the largest sensible unit.
+fn relative_age(seconds: i64) -> String {
+    match seconds {
+        i64::MIN..=59 => "just now".to_owned(),
+        60..=3_599 => format!("{}m ago", seconds / 60),
+        3_600..=86_399 => format!("{}h ago", seconds / 3_600),
+        _ => format!("{}d ago", seconds / 86_400),
+    }
 }
 
 pub async fn show(data_dir: &Path, id: SessionId, as_json: bool) -> Result<()> {
@@ -410,4 +431,27 @@ pub async fn mcp(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ages_use_the_largest_sensible_unit() {
+        let cases = [
+            (-5, "just now"),
+            (0, "just now"),
+            (59, "just now"),
+            (60, "1m ago"),
+            (3_599, "59m ago"),
+            (3_600, "1h ago"),
+            (86_399, "23h ago"),
+            (86_400, "1d ago"),
+            (86_400 * 400, "400d ago"),
+        ];
+        for (seconds, expected) in cases {
+            assert_eq!(relative_age(seconds), expected, "{seconds}");
+        }
+    }
 }

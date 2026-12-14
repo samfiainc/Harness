@@ -21,6 +21,7 @@ harness-tools = { path = "../harness-tools" }
 harness-tui = { path = "../harness-tui" }
 anyhow.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 serde.workspace = true
