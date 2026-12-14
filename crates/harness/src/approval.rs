@@ -58,6 +58,12 @@ pub fn render_request(request: &ApprovalRequest, style: Style) -> String {
         style.bold(&request.call.name),
         request.reason
     );
+    // A patch names its files deep inside its text, where a long patch would
+    // push them out of the bounded preview: list them first.
+    if harness_runtime::touched_paths(&request.call).is_some() {
+        let files = request.subject.as_deref().unwrap_or("(patch could not be read)");
+        text.push_str(&format!("  {}\n", style.bold(&format!("files: {files}"))));
+    }
     for line in preview_lines(&request.call.arguments) {
         text.push_str(&format!("  {}\n", style.dim(&line)));
     }
@@ -154,5 +160,24 @@ mod tests {
         assert!(prompt.lines().count() <= MAX_PREVIEW_LINES + 4);
         assert!(prompt.lines().all(|line| line.chars().count() <= MAX_PREVIEW_LINE_CHARS + 4));
         assert!(prompt.ends_with("instead: "));
+    }
+
+    #[test]
+    fn prompt_lists_every_file_a_patch_touches_before_the_patch() {
+        let body = (0..100).map(|n| format!("+line {n}")).collect::<Vec<_>>().join("\n");
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: a.txt\n{body}\n*** Delete File: secrets/b.txt\n*** End Patch"
+        );
+        let call = ToolCall::new("apply_patch", json!({ "patch": patch }));
+        let request = ApprovalRequest {
+            session_id: harness_core::SessionId::new(),
+            subject: harness_runtime::call_subject(&call),
+            call,
+            kind: ToolKind::Edit,
+            reason: "edit tool requires approval".into(),
+        };
+        let prompt = render_request(&request, Style::plain());
+        let files = prompt.lines().nth(2).unwrap();
+        assert_eq!(files.trim(), "files: a.txt, secrets/b.txt");
     }
 }
