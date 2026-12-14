@@ -519,3 +519,69 @@ async fn provider_failure_is_observable_and_durable() {
 fn assistant_constructor_is_used_by_contract_tests() {
     assert_eq!(Message::assistant("ok").role, Role::Assistant);
 }
+
+/// Reports usage, then cancels the run while the reply is still streaming.
+struct CancelAfterUsage(CancellationToken);
+
+#[async_trait]
+impl ModelProvider for CancelAfterUsage {
+    fn id(&self) -> &str {
+        "cancel-after-usage"
+    }
+
+    async fn complete(
+        &self,
+        _: CompletionRequest,
+        _: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        use futures::StreamExt as _;
+        let token = self.0.clone();
+        let usage = Usage { input_tokens: 70, output_tokens: 3, ..Usage::default() };
+        Ok(Box::pin(stream::iter([Ok(StreamEvent::Usage(usage))]).chain(stream::once(
+            async move {
+                token.cancel();
+                std::future::pending().await
+            },
+        ))))
+    }
+}
+
+#[tokio::test]
+async fn tokens_reported_before_a_reply_was_interrupted_are_still_counted() {
+    let spent = Usage { input_tokens: 70, output_tokens: 3, ..Usage::default() };
+    let finished_usage = |events: &[harness_core::Event]| match events.last().unwrap().kind {
+        EventKind::RunFinished { usage, .. } => usage,
+        ref other => panic!("expected RunFinished, got {other:?}"),
+    };
+
+    // The stream breaks after the provider said what the request cost.
+    let temp = tempdir().unwrap();
+    let provider = Arc::new(ScriptedProvider::new([]));
+    provider.push_stream(vec![
+        Ok(StreamEvent::Usage(spent)),
+        Ok(StreamEvent::TextDelta("partial".into())),
+        Err(ProviderError::new(harness_provider::ProviderErrorKind::Protocol, "connection reset")),
+    ]);
+    let store = Arc::new(MemoryStore::new());
+    let agent = Agent::new(provider, store.clone(), ToolRegistry::new(), RuntimeConfig::default());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    let error = agent.run(&mut session, "go", CancellationToken::new()).await.unwrap_err();
+    assert!(matches!(error, RuntimeError::Provider(_)));
+    assert_eq!(finished_usage(&store.events(session.id).await.unwrap()), spent);
+    assert_eq!(session.usage, spent);
+
+    // The user cancels after the provider said what the request cost.
+    let cancellation = CancellationToken::new();
+    let store = Arc::new(MemoryStore::new());
+    let agent = Agent::new(
+        Arc::new(CancelAfterUsage(cancellation.clone())),
+        store.clone(),
+        ToolRegistry::new(),
+        RuntimeConfig::default(),
+    );
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    let error = agent.run(&mut session, "go", cancellation).await.unwrap_err();
+    assert!(matches!(error, RuntimeError::Cancelled));
+    assert_eq!(finished_usage(&store.events(session.id).await.unwrap()), spent);
+    assert_eq!(session.usage, spent);
+}

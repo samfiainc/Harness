@@ -211,16 +211,32 @@ impl Tool for TaskTool {
             )
             .await
             .map_err(failed)?;
+        // The registry abandons this call when the run is cancelled or the
+        // call times out. The child must not be abandoned with it: it has to
+        // record the end of its own run and report what it spent. So it runs
+        // as its own task, which is told to stop if this call goes away.
+        let cancellation = context.cancellation.child_token();
+        let stop_child = cancellation.clone().drop_guard();
+        let mut delegation =
+            context.session_id.map(|parent| self.template.begin_delegation(parent));
         let options = RunOptions {
-            cancellation: context.cancellation.clone(),
+            cancellation,
             checkpoint: context.checkpoint.clone(),
             ..RunOptions::default()
         };
-        let outcome = child.run_with(&mut session, arguments.prompt, options).await;
-        // Whatever happened, the tokens were spent on the parent's behalf.
-        if let Some(parent) = context.session_id {
-            self.template.charge_delegated(parent, session.usage);
-        }
+        let prompt = arguments.prompt;
+        let child_run = tokio::spawn(async move {
+            let outcome = child.run_with(&mut session, prompt, options).await;
+            // Whatever happened, the tokens were spent on the parent's behalf.
+            if let Some(delegation) = &mut delegation {
+                delegation.charge(session.usage);
+            }
+            (outcome, session)
+        });
+        let (outcome, session) = child_run
+            .await
+            .map_err(|error| ToolError::Failed(format!("the sub-agent crashed: {error}")))?;
+        drop(stop_child);
         let report = match outcome {
             Ok(report) => report,
             Err(RuntimeError::Cancelled) => return Err(ToolError::Cancelled),
@@ -276,6 +292,10 @@ impl Agent {
     /// requested in one turn run concurrently; each sub-agent's own tool calls
     /// are still individually gated by the shared permissions.
     ///
+    /// Sub-agents inherit this agent's permissions, approval handler, hooks,
+    /// and context settings as they are when a run starts, whether those were
+    /// configured before or after this call.
+    ///
     /// # Panics
     /// If the agent already has a tool named `task`.
     #[must_use]
@@ -283,9 +303,21 @@ impl Agent {
         if types.is_empty() {
             return self;
         }
-        let template = self.clone();
-        let mut tools = self.tools().subset(|_, _| true);
-        tools.register(TaskTool::new(template, types)).expect("an agent has at most one task tool");
+        assert!(!self.tools().contains(TASK_TOOL), "an agent has at most one task tool");
+        self.set_subagent_types(Some(Arc::new(types)));
+        self.install_task_tool()
+    }
+
+    /// (Re)build the `task` tool from this agent's current configuration.
+    pub(crate) fn install_task_tool(mut self) -> Self {
+        let Some(types) = self.subagent_types().cloned() else { return self };
+        let mut tools = self.tools().subset(|name, _| name != TASK_TOOL);
+        let mut template = self.clone();
+        template.replace_tools(tools.subset(|_, _| true));
+        template.set_subagent_types(None);
+        tools
+            .register(TaskTool { template, types })
+            .expect("the previous task tool was just removed");
         tools.classify(ToolKind::Read, &[TASK_TOOL]);
         self.replace_tools(tools);
         self

@@ -1,11 +1,13 @@
 use std::{
     collections::HashMap,
+    panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use chrono::Utc;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use harness_context::{ContextError, is_context_overflow};
 use harness_core::{
     Event, EventKind, FinishReason, Message, MessageId, Role, RunId, RuntimeConfig, Session,
@@ -16,16 +18,16 @@ use harness_provider::{
 };
 use harness_tools::{Checkpoint, ToolContext, ToolRegistry, Workspace};
 use serde_json::json;
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, instrument, warn};
 
 use crate::{
     ApprovalHandler, ApprovalRequest, ApprovalResponse, ContextSettings, PermissionMode,
     PermissionOutcome, Permissions, PromptContext, PromptGate, RunHooks, RuntimeError,
-    SessionStore, Steering, ToolGate, build_system_prompt, call_subject,
+    SessionStore, Steering, SubagentType, build_system_prompt, call_subject,
     context::{Maintenance, ModelView},
-    hooks::ChainedHooks,
+    hooks::{ChainedHooks, GateDecision},
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -62,15 +64,17 @@ pub struct Agent {
     checkpoint_root: Option<PathBuf>,
     permissions: Permissions,
     approvals: Option<Arc<dyn ApprovalHandler>>,
-    hooks: Option<Arc<dyn RunHooks>>,
+    hooks: Option<Arc<ChainedHooks>>,
     prompt_sections: Arc<Vec<(String, String)>>,
     /// Whether to read `AGENTS.md`-style files into the system prompt.
     repository_instructions: bool,
     /// Context-window management; `None` sends the transcript as it is.
     context: Option<ContextSettings>,
-    /// Token usage spent by sub-agents, keyed by the parent session that
-    /// should account for it.
-    delegated_usage: Arc<Mutex<HashMap<SessionId, Usage>>>,
+    /// Sub-agent runs in flight and the tokens they spent, keyed by the
+    /// parent session that should account for them.
+    delegations: Arc<Delegations>,
+    /// The sub-agent types behind this agent's `task` tool, if it has one.
+    subagents: Option<Arc<Vec<SubagentType>>>,
 }
 
 impl Agent {
@@ -95,7 +99,8 @@ impl Agent {
             prompt_sections: Arc::new(Vec::new()),
             repository_instructions: true,
             context: None,
-            delegated_usage: Arc::default(),
+            delegations: Arc::default(),
+            subagents: None,
         }
     }
 
@@ -113,7 +118,7 @@ impl Agent {
     #[must_use]
     pub fn with_permissions(mut self, permissions: Permissions) -> Self {
         self.permissions = permissions;
-        self
+        self.refresh_subagents()
     }
 
     /// Ask `handler` whenever permissions require approval. Without a handler
@@ -121,18 +126,19 @@ impl Agent {
     #[must_use]
     pub fn with_approval_handler(mut self, handler: Arc<dyn ApprovalHandler>) -> Self {
         self.approvals = Some(handler);
-        self
+        self.refresh_subagents()
     }
 
     /// Run `hooks` at the lifecycle points of every run. Calling this more
-    /// than once adds hook sets; earlier ones take precedence on ties.
+    /// than once adds hook sets, consulted in the order they were added: each
+    /// sees a tool call as the earlier ones rewrote it, any of them can block
+    /// it or force a prompt, and the first stop feedback wins.
     #[must_use]
     pub fn with_hooks(mut self, hooks: Arc<dyn RunHooks>) -> Self {
-        self.hooks = Some(match self.hooks.take() {
-            Some(existing) => Arc::new(ChainedHooks(vec![existing, hooks])),
-            None => hooks,
-        });
-        self
+        let mut all = self.hooks.take().map(|existing| existing.0.clone()).unwrap_or_default();
+        all.push(hooks);
+        self.hooks = Some(Arc::new(ChainedHooks(all)));
+        self.refresh_subagents()
     }
 
     /// The live permission state, shared with every clone of this agent.
@@ -158,7 +164,7 @@ impl Agent {
     #[must_use]
     pub fn with_context(mut self, settings: ContextSettings) -> Self {
         self.context = Some(settings);
-        self
+        self.refresh_subagents()
     }
 
     /// Turn the built-in discovery of repository instruction files on or off.
@@ -167,7 +173,7 @@ impl Agent {
     #[must_use]
     pub fn with_repository_instructions(mut self, enabled: bool) -> Self {
         self.repository_instructions = enabled;
-        self
+        self.refresh_subagents()
     }
 
     #[must_use]
@@ -212,6 +218,8 @@ impl Agent {
             checkpoint_root: None,
             approvals: self.approvals.clone().filter(|handler| handler.serves_subagents()),
             prompt_sections: Arc::new(Vec::new()),
+            // Derived agents cannot delegate further.
+            subagents: None,
             ..self.clone()
         }
     }
@@ -224,22 +232,63 @@ impl Agent {
         self.tools = Arc::new(tools);
     }
 
-    /// Charge `usage` spent on behalf of `parent` to that session's run.
-    pub(crate) fn charge_delegated(&self, parent: SessionId, usage: Usage) {
-        self.delegated_usage
-            .lock()
-            .expect("delegated usage lock poisoned")
-            .entry(parent)
-            .or_default()
-            .accumulate(usage);
+    pub(crate) fn subagent_types(&self) -> Option<&Arc<Vec<SubagentType>>> {
+        self.subagents.as_ref()
     }
 
-    fn take_delegated(&self, session: SessionId) -> Usage {
-        self.delegated_usage
-            .lock()
-            .expect("delegated usage lock poisoned")
-            .remove(&session)
-            .unwrap_or_default()
+    pub(crate) fn set_subagent_types(&mut self, types: Option<Arc<Vec<SubagentType>>>) {
+        self.subagents = types;
+    }
+
+    /// Rebuild the `task` tool after a setting sub-agents inherit changed, so
+    /// they never run with what the agent had when delegation was enabled.
+    fn refresh_subagents(self) -> Self {
+        if self.subagents.is_some() { self.install_task_tool() } else { self }
+    }
+
+    /// Announce a sub-agent run made on behalf of `parent`. The returned
+    /// guard reports what the run spent when it is dropped, however the run
+    /// ends.
+    pub(crate) fn begin_delegation(&self, parent: SessionId) -> Delegation {
+        self.delegations.lock().entry(parent).or_default().running += 1;
+        Delegation { delegations: self.delegations.clone(), parent, usage: Usage::default() }
+    }
+
+    /// The tokens sub-agents spent on behalf of `session` since the last call.
+    ///
+    /// A delegation whose tool call was abandoned (the run was cancelled, or
+    /// the call timed out) is still winding down in the background; this
+    /// waits for it, briefly, so its tokens land in the run that caused them.
+    async fn settle_delegated(&self, session: SessionId) -> Usage {
+        let deadline = tokio::time::sleep(DELEGATION_SETTLE_TIMEOUT);
+        tokio::pin!(deadline);
+        loop {
+            let changed = self.delegations.changed.notified();
+            tokio::pin!(changed);
+            // Register before looking, so a completion in between is not missed.
+            changed.as_mut().enable();
+            {
+                let mut delegations = self.delegations.lock();
+                match delegations.get(&session) {
+                    None => return Usage::default(),
+                    Some(delegated) if delegated.running == 0 => {
+                        return delegations.remove(&session).unwrap_or_default().usage;
+                    }
+                    Some(_) => {}
+                }
+            }
+            tokio::select! {
+                () = &mut changed => {}
+                () = &mut deadline => {
+                    warn!(%session, "a sub-agent is still running; its usage will be charged late");
+                    let mut delegations = self.delegations.lock();
+                    return delegations
+                        .get_mut(&session)
+                        .map(|delegated| std::mem::take(&mut delegated.usage))
+                        .unwrap_or_default();
+                }
+            }
+        }
     }
 
     pub async fn create_session(&self, workspace: PathBuf) -> Result<Session, RuntimeError> {
@@ -282,9 +331,18 @@ impl Agent {
         if !matches!(session.status, SessionStatus::Running | SessionStatus::WaitingForApproval) {
             return Ok(false);
         }
+        // Close the run that was interrupted, under its own id, so its start
+        // and end pair up for anyone reading the event log.
+        let events = self.store.events(session.id).await?;
+        let interrupted = events.iter().rev().find_map(|event| match event.kind {
+            EventKind::RunStarted { .. } => Some(event.run_id),
+            EventKind::RunFinished { .. } => Some(None),
+            _ => None,
+        });
+        let run_id = interrupted.flatten();
         self.emit(
             session,
-            None,
+            run_id,
             EventKind::Warning {
                 message: "the previous run was interrupted before it finished; recovered".into(),
             },
@@ -292,7 +350,7 @@ impl Agent {
         .await?;
         self.emit(
             session,
-            None,
+            run_id,
             EventKind::RunFinished { reason: FinishReason::Cancelled, usage: Usage::default() },
         )
         .await?;
@@ -344,10 +402,31 @@ impl Agent {
         .await?;
         // A run that died between a tool call and its result leaves a
         // transcript no provider accepts; close the gap before continuing.
-        for (call_id, name) in dangling_tool_calls(&session.messages) {
-            let mut message = Message::tool(call_id, name, INTERRUPTED_TOOL_RESULT);
-            message.metadata = json!({ "is_error": true, "synthetic": true });
-            self.emit(session, Some(run_id), EventKind::Message(message)).await?;
+        let dangling = dangling_tool_calls(&session.messages);
+        if !dangling.is_empty() {
+            // What the interrupted run had already logged about a call
+            // decides what is still missing.
+            let events = self.store.events(session.id).await?;
+            for call in &dangling {
+                let logged = events.iter().rev().find_map(|event| match &event.kind {
+                    EventKind::ToolCallFinished(result) if result.call_id == call.id => {
+                        Some(result)
+                    }
+                    _ => None,
+                });
+                if let Some(result) = logged {
+                    // The tool ran and its result was stored; only the
+                    // transcript message was lost. Restore the real result.
+                    let message = tool_result_message(call, result);
+                    self.emit(session, Some(run_id), EventKind::Message(message)).await?;
+                    continue;
+                }
+                let announced = events.iter().any(
+                    |event| matches!(&event.kind, EventKind::ToolCallStarted(started) if started.id == call.id),
+                );
+                self.answer_unrun(session, run_id, call, !announced, INTERRUPTED_TOOL_RESULT)
+                    .await?;
+            }
         }
         let prompt_context = match &self.hooks {
             Some(hooks) => match hooks.on_prompt(session.id, &prompt, &cancellation).await {
@@ -413,7 +492,15 @@ impl Agent {
                     temperature: self.config.temperature,
                     metadata: json!({"run_id": run_id.to_string(), "step": step}),
                 };
-                match self.complete(request, session, run_id, cancellation.clone()).await {
+                // What the provider says this request cost, which it may do
+                // before a reply that then never completes.
+                let mut spent = Usage::default();
+                let completed =
+                    self.complete(request, session, run_id, cancellation.clone(), &mut spent).await;
+                if completed.is_err() {
+                    usage.accumulate(spent);
+                }
+                match completed {
                     Ok(completion) => break completion,
                     Err(RuntimeError::Cancelled) => {
                         return self.cancelled(session, run_id, usage).await;
@@ -512,10 +599,10 @@ impl Agent {
             if self.execute_tools(session, run_id, tool_calls, &environment).await?
                 == BatchOutcome::Cancelled
             {
-                usage.accumulate(self.take_delegated(session.id));
+                usage.accumulate(self.settle_delegated(session.id).await);
                 return self.cancelled(session, run_id, usage).await;
             }
-            usage.accumulate(self.take_delegated(session.id));
+            usage.accumulate(self.settle_delegated(session.id).await);
         }
 
         self.finished(session, run_id, FinishReason::MaxSteps, usage, steps, response).await
@@ -546,6 +633,8 @@ impl Agent {
                 // The transcript must stay well formed for a later resume:
                 // every call the model made gets a result, even an unrun one.
                 for call in &calls[index..] {
+                    self.emit(session, Some(run_id), EventKind::ToolCallStarted(call.clone()))
+                        .await?;
                     let result = ToolResult::failure(
                         call.id.clone(),
                         "Cancelled by the user before this tool ran.",
@@ -566,10 +655,11 @@ impl Agent {
                     self.emit(session, Some(run_id), EventKind::ToolCallStarted(call.clone()))
                         .await?;
                 }
-                let results = futures::future::join_all(batch.iter().map(|call| {
-                    self.tools.execute(call.clone(), environment.context(&self.config))
-                }))
-                .await;
+                let results =
+                    futures::future::join_all(batch.iter().map(|call| {
+                        self.run_tool(call.clone(), environment.context(&self.config))
+                    }))
+                    .await;
                 for (offset, (call, result)) in batch.iter().zip(results).enumerate() {
                     let note = note_for(index + offset);
                     self.record_result(session, run_id, call, result, note).await?;
@@ -585,10 +675,8 @@ impl Agent {
             let result = match self.authorize(session, run_id, call, environment).await? {
                 Authorization::Granted(effective) => {
                     let effective = effective.unwrap_or_else(|| call.clone());
-                    let mut result = self
-                        .tools
-                        .execute(effective.clone(), environment.context(&self.config))
-                        .await;
+                    let mut result =
+                        self.run_tool(effective.clone(), environment.context(&self.config)).await;
                     if let Some(hooks) = self.observing_hooks(&call.name) {
                         let extra = hooks
                             .after_tool(session.id, &effective, &result, environment.cancellation)
@@ -609,6 +697,32 @@ impl Agent {
         } else {
             BatchOutcome::Completed
         })
+    }
+
+    /// Execute one call. A tool that panics fails that call only: letting the
+    /// panic unwind through the run would leave the session marked as running
+    /// with tool calls that never received a result.
+    async fn run_tool(&self, call: ToolCall, context: ToolContext) -> ToolResult {
+        let (call_id, name) = (call.id.clone(), call.name.clone());
+        match AssertUnwindSafe(self.tools.execute(call, context)).catch_unwind().await {
+            Ok(result) => result,
+            Err(panic) => {
+                let detail = panic
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "no message".to_owned());
+                warn!(tool = %name, %detail, "tool panicked");
+                ToolResult::failure(
+                    call_id,
+                    format!(
+                        "The `{name}` tool panicked ({detail}). This is a bug in the tool, not \
+                         in the call; its effects are unknown, so verify the current state \
+                         before relying on it or repeating it."
+                    ),
+                )
+            }
+        }
     }
 
     fn runs_concurrently(&self, call: &ToolCall) -> bool {
@@ -660,7 +774,7 @@ impl Agent {
     }
 
     /// The hooks, if any of them care about `tool`.
-    fn observing_hooks(&self, tool: &str) -> Option<&Arc<dyn RunHooks>> {
+    fn observing_hooks(&self, tool: &str) -> Option<&Arc<ChainedHooks>> {
         self.hooks.as_ref().filter(|hooks| hooks.observes_tool(tool))
     }
 
@@ -677,6 +791,28 @@ impl Agent {
             result.output.push_str(note);
         }
         let message = tool_result_message(call, &result);
+        self.emit(session, Some(run_id), EventKind::ToolCallFinished(result)).await?;
+        self.emit(session, Some(run_id), EventKind::Message(message)).await?;
+        Ok(())
+    }
+
+    /// Answer, on the tool's behalf, a call that did not run or whose result
+    /// was lost. Event consumers track calls by their start and finish
+    /// events, so the call is announced first unless it already was.
+    async fn answer_unrun(
+        &self,
+        session: &mut Session,
+        run_id: RunId,
+        call: &ToolCall,
+        announce: bool,
+        explanation: &str,
+    ) -> Result<(), RuntimeError> {
+        if announce {
+            self.emit(session, Some(run_id), EventKind::ToolCallStarted(call.clone())).await?;
+        }
+        let result = ToolResult::failure(call.id.clone(), explanation);
+        let mut message = tool_result_message(call, &result);
+        message.metadata["synthetic"] = json!(true);
         self.emit(session, Some(run_id), EventKind::ToolCallFinished(result)).await?;
         self.emit(session, Some(run_id), EventKind::Message(message)).await?;
         Ok(())
@@ -707,23 +843,14 @@ impl Agent {
         }
         let kind = self.tools.kind(&call.name);
         let gate = match self.observing_hooks(&call.name) {
-            Some(hooks) => hooks.before_tool(session.id, call, environment.cancellation).await,
-            None => ToolGate::Proceed,
+            Some(hooks) => hooks.gate(session.id, call, environment.cancellation).await,
+            None => GateDecision::default(),
         };
-        let mut rewritten = None;
-        let mut hook_approved = false;
-        let mut hook_asks = None;
-        match gate {
-            ToolGate::Proceed => {}
-            ToolGate::Rewrite(arguments) => {
-                rewritten = Some(ToolCall { arguments, ..call.clone() });
-            }
-            ToolGate::Approve => hook_approved = true,
-            ToolGate::Ask(reason) => hook_asks = Some(reason),
-            ToolGate::Block(reason) => {
-                return Ok(Authorization::Refused(format!("Blocked by a hook: {reason}")));
-            }
+        if let Some(reason) = gate.block {
+            return Ok(Authorization::Refused(format!("Blocked by a hook: {reason}")));
         }
+        let rewritten = gate.rewritten.map(|arguments| ToolCall { arguments, ..call.clone() });
+        let (hook_approved, hook_asks) = (gate.approved, gate.ask);
         let call = rewritten.as_ref().unwrap_or(call);
         let outcome = match (self.permissions.evaluate(call, kind), hook_asks) {
             (PermissionOutcome::Deny { reason }, _) => PermissionOutcome::Deny { reason },
@@ -804,6 +931,7 @@ impl Agent {
         session: &mut Session,
         run_id: RunId,
         cancellation: CancellationToken,
+        spent: &mut Usage,
     ) -> Result<Completion, RuntimeError> {
         let mut stream = tokio::select! {
             biased;
@@ -813,7 +941,6 @@ impl Agent {
         let message_id = MessageId::new();
         let mut text = String::new();
         let mut tool_calls = Vec::new();
-        let mut usage = Usage::default();
         let stop_reason = loop {
             let event = tokio::select! {
                 biased;
@@ -835,7 +962,7 @@ impl Agent {
                     .await?;
                 }
                 Some(Ok(StreamEvent::ToolCall(call))) => tool_calls.push(call),
-                Some(Ok(StreamEvent::Usage(next))) => usage = next,
+                Some(Ok(StreamEvent::Usage(next))) => *spent = next,
                 Some(Ok(StreamEvent::Done(reason))) => break reason,
                 Some(Err(error)) => return Err(RuntimeError::Provider(error)),
                 None => {
@@ -856,7 +983,7 @@ impl Agent {
         }
         let mut message = Message::assistant(text).with_tool_calls(tool_calls);
         message.id = message_id;
-        Ok(Completion { message, usage, stop_reason })
+        Ok(Completion { message, usage: *spent, stop_reason })
     }
 
     async fn emit(
@@ -949,14 +1076,9 @@ impl Agent {
     ) -> Result<RunReport, RuntimeError> {
         warn!(%error, "run stalled");
         // The final assistant turn's calls still need results to stay resumable.
-        for (call_id, name) in dangling_tool_calls(&session.messages) {
-            let mut message = Message::tool(
-                call_id,
-                name,
-                "Not run: the run was stopped for repeating identical tool calls.",
-            );
-            message.metadata = json!({ "is_error": true, "synthetic": true });
-            self.emit(session, Some(run_id), EventKind::Message(message)).await?;
+        for call in dangling_tool_calls(&session.messages) {
+            let reason = "Not run: the run was stopped for repeating identical tool calls.";
+            self.answer_unrun(session, run_id, &call, true, reason).await?;
         }
         self.emit(
             session,
@@ -994,6 +1116,56 @@ impl Agent {
         )
         .await?;
         Err(error)
+    }
+}
+
+/// How long a run waits for abandoned sub-agent runs to report their usage.
+const DELEGATION_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct Delegated {
+    usage: Usage,
+    running: usize,
+}
+
+/// Sub-agent accounting shared by an agent and everything derived from it.
+#[derive(Default)]
+struct Delegations {
+    by_parent: Mutex<HashMap<SessionId, Delegated>>,
+    changed: Notify,
+}
+
+impl Delegations {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Delegated>> {
+        // The map is only ever updated in single steps, so a panic elsewhere
+        // cannot leave it half-written.
+        self.by_parent.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// One sub-agent run in flight; see [`Agent::begin_delegation`].
+pub(crate) struct Delegation {
+    delegations: Arc<Delegations>,
+    parent: SessionId,
+    usage: Usage,
+}
+
+impl Delegation {
+    /// Record what the sub-agent run spent.
+    pub(crate) fn charge(&mut self, usage: Usage) {
+        self.usage = usage;
+    }
+}
+
+impl Drop for Delegation {
+    fn drop(&mut self) {
+        {
+            let mut delegations = self.delegations.lock();
+            let delegated = delegations.entry(self.parent).or_default();
+            delegated.running = delegated.running.saturating_sub(1);
+            delegated.usage.accumulate(self.usage);
+        }
+        self.delegations.changed.notify_waiters();
     }
 }
 
@@ -1090,7 +1262,7 @@ const INTERRUPTED_TOOL_RESULT: &str = "This tool call was interrupted before it 
      before relying on it or repeating it.";
 
 /// Tool calls in the final assistant turn that have no result message yet.
-fn dangling_tool_calls(messages: &[Message]) -> Vec<(harness_core::ToolCallId, String)> {
+fn dangling_tool_calls(messages: &[Message]) -> Vec<ToolCall> {
     let Some(position) = messages
         .iter()
         .rposition(|message| message.role == Role::Assistant && !message.tool_calls.is_empty())
@@ -1105,7 +1277,7 @@ fn dangling_tool_calls(messages: &[Message]) -> Vec<(harness_core::ToolCallId, S
         .tool_calls
         .iter()
         .filter(|call| !answered.contains(&&call.id))
-        .map(|call| (call.id.clone(), call.name.clone()))
+        .cloned()
         .collect()
 }
 

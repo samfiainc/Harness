@@ -100,14 +100,57 @@ pub trait RunHooks: Send + Sync + 'static {
 /// Several hook sets acting as one, consulted in the order they were added.
 pub(crate) struct ChainedHooks(pub Vec<Arc<dyn RunHooks>>);
 
-/// How strongly a gate constrains a call; the strongest opinion wins.
-fn strength(gate: &ToolGate) -> u8 {
-    match gate {
-        ToolGate::Proceed => 0,
-        ToolGate::Approve => 1,
-        ToolGate::Rewrite(_) => 2,
-        ToolGate::Ask(_) => 3,
-        ToolGate::Block(_) => 4,
+/// Everything a chain of hook sets decided about one tool call.
+///
+/// A single [`ToolGate`] cannot say "run it with these arguments *and* ask
+/// first", which is exactly what two hook sets can decide between them.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct GateDecision {
+    /// Do not run the tool; nothing else matters.
+    pub block: Option<String>,
+    /// Run the tool with these arguments instead.
+    pub rewritten: Option<Value>,
+    /// Ask the user first, for this reason.
+    pub ask: Option<String>,
+    /// Skip the approval prompt (unless something asks).
+    pub approved: bool,
+}
+
+impl ChainedHooks {
+    /// Consult every hook set that observes the tool, in order.
+    ///
+    /// Each hook set judges the call as the ones before it left it, so a
+    /// rewrite is what later hooks check, ask about, or rewrite further. A
+    /// block ends the consultation. The first request to ask supplies the
+    /// reason. An approval covers the call the approving hook saw: a later
+    /// rewrite voids it.
+    pub(crate) async fn gate(
+        &self,
+        session: SessionId,
+        call: &ToolCall,
+        cancellation: &CancellationToken,
+    ) -> GateDecision {
+        let mut decision = GateDecision::default();
+        let mut current = call.clone();
+        for hooks in self.0.iter().filter(|hooks| hooks.observes_tool(&call.name)) {
+            match hooks.before_tool(session, &current, cancellation).await {
+                ToolGate::Proceed => {}
+                ToolGate::Approve => decision.approved = true,
+                ToolGate::Rewrite(arguments) => {
+                    current.arguments.clone_from(&arguments);
+                    decision.rewritten = Some(arguments);
+                    decision.approved = false;
+                }
+                ToolGate::Ask(reason) => {
+                    decision.ask.get_or_insert(reason);
+                }
+                ToolGate::Block(reason) => {
+                    decision.block = Some(reason);
+                    break;
+                }
+            }
+        }
+        decision
     }
 }
 
@@ -117,25 +160,26 @@ impl RunHooks for ChainedHooks {
         self.0.iter().any(|hooks| hooks.observes_tool(tool))
     }
 
+    /// The chain's decision as a single gate. This cannot carry a rewrite
+    /// together with a request to ask; the agent uses [`ChainedHooks::gate`].
     async fn before_tool(
         &self,
         session: SessionId,
         call: &ToolCall,
         cancellation: &CancellationToken,
     ) -> ToolGate {
-        let mut decision = ToolGate::Proceed;
-        for hooks in self.0.iter().filter(|hooks| hooks.observes_tool(&call.name)) {
-            let gate = hooks.before_tool(session, call, cancellation).await;
-            if matches!(gate, ToolGate::Block(_)) {
-                return gate;
-            }
-            // Earlier hook sets win ties, so the order of registration is the
-            // order of precedence.
-            if strength(&gate) > strength(&decision) {
-                decision = gate;
-            }
+        let decision = self.gate(session, call, cancellation).await;
+        if let Some(reason) = decision.block {
+            ToolGate::Block(reason)
+        } else if let Some(reason) = decision.ask {
+            ToolGate::Ask(reason)
+        } else if let Some(arguments) = decision.rewritten {
+            ToolGate::Rewrite(arguments)
+        } else if decision.approved {
+            ToolGate::Approve
+        } else {
+            ToolGate::Proceed
         }
-        decision
     }
 
     async fn after_tool(
@@ -184,7 +228,10 @@ impl RunHooks for ChainedHooks {
         cancellation: &CancellationToken,
     ) -> Option<String> {
         for hooks in &self.0 {
-            if let Some(feedback) = hooks.on_stop(session, continuing, cancellation).await {
+            // The agent ignores blank feedback, so it must not end the search.
+            if let Some(feedback) = hooks.on_stop(session, continuing, cancellation).await
+                && !feedback.trim().is_empty()
+            {
                 return Some(feedback);
             }
         }
@@ -268,6 +315,54 @@ mod tests {
             blocked.before_tool(session, &call, &cancellation).await,
             ToolGate::Block("no".into())
         );
+    }
+
+    #[tokio::test]
+    async fn blank_stop_feedback_does_not_hide_a_later_hooks_feedback() {
+        let hook = |stop| -> Arc<dyn RunHooks> {
+            Arc::new(Fixed {
+                tool: "edit",
+                gate: ToolGate::Proceed,
+                note: None,
+                prompt: PromptGate::Proceed,
+                stop,
+            })
+        };
+        let chain = ChainedHooks(vec![hook(Some("  \n")), hook(Some("tests fail")), hook(None)]);
+        let feedback = chain.on_stop(SessionId::new(), false, &CancellationToken::new()).await;
+        assert_eq!(feedback.as_deref(), Some("tests fail"));
+    }
+
+    #[tokio::test]
+    async fn gates_combine_instead_of_displacing_each_other() {
+        let session = SessionId::new();
+        let cancellation = CancellationToken::new();
+        let call = ToolCall::new("edit", json!({"path": "a"}));
+        let rewrite = |path: &str| Fixed::gate("edit", ToolGate::Rewrite(json!({ "path": path })));
+        let ask = |why: &str| Fixed::gate("edit", ToolGate::Ask(why.into()));
+        let approve = || Fixed::gate("edit", ToolGate::Approve);
+
+        let chain = ChainedHooks(vec![ask("first"), rewrite("b"), ask("second"), rewrite("c")]);
+        assert_eq!(
+            chain.gate(session, &call, &cancellation).await,
+            GateDecision {
+                rewritten: Some(json!({"path": "c"})),
+                ask: Some("first".into()),
+                ..GateDecision::default()
+            }
+        );
+        let approved_after = ChainedHooks(vec![rewrite("b"), approve()]);
+        assert!(approved_after.gate(session, &call, &cancellation).await.approved);
+        let approved_before = ChainedHooks(vec![approve(), rewrite("b")]);
+        assert!(!approved_before.gate(session, &call, &cancellation).await.approved);
+        let blocked = ChainedHooks(vec![
+            rewrite("b"),
+            Fixed::gate("edit", ToolGate::Block("no".into())),
+            ask("never consulted"),
+        ]);
+        let decision = blocked.gate(session, &call, &cancellation).await;
+        assert_eq!(decision.block.as_deref(), Some("no"));
+        assert_eq!(decision.ask, None);
     }
 
     #[tokio::test]
