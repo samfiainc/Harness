@@ -198,7 +198,15 @@ impl PermissionRule {
             return false;
         }
         let Some(pattern) = &self.subject else { return true };
-        call_subject(call).is_some_and(|subject| wildcard_match(pattern, &subject))
+        subject_of(call).is_some_and(|(subject, is_path)| {
+            if is_path {
+                // `./src/**` and `src/**` mean the same thing.
+                let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+                wildcard_match(pattern, &normalize_path(&subject))
+            } else {
+                wildcard_match(pattern, &subject)
+            }
+        })
     }
 }
 
@@ -436,7 +444,7 @@ impl Permissions {
         match kind {
             ToolKind::Read | ToolKind::Edit => PermissionRule::exact(&call.name, None),
             ToolKind::Execute | ToolKind::Network | ToolKind::Other => {
-                PermissionRule::exact(&call.name, call_subject(call).as_deref())
+                PermissionRule::exact(&call.name, rule_subject(call).as_deref())
             }
         }
     }
@@ -487,25 +495,66 @@ pub trait ApprovalHandler: Send + Sync + 'static {
 /// The primary string a call acts on: a command line or a path.
 #[must_use]
 pub fn call_subject(call: &ToolCall) -> Option<String> {
+    subject_of(call).map(|(subject, _)| subject)
+}
+
+/// The subject as rules match it: like [`call_subject`], but a file path is
+/// reduced to its canonical spelling first, so `./a/../.env` and `.env` are
+/// the same file to a rule, as they are to the tool.
+fn rule_subject(call: &ToolCall) -> Option<String> {
+    subject_of(call)
+        .map(|(subject, is_path)| if is_path { normalize_path(&subject) } else { subject })
+}
+
+/// The subject of `call` and whether it is a file path.
+fn subject_of(call: &ToolCall) -> Option<(String, bool)> {
     let arguments = call.arguments.as_object()?;
     for key in ["command", "cmd", "script"] {
         match arguments.get(key) {
             Some(Value::String(command)) => {
-                return Some(with_args(command, arguments.get("args")));
+                return Some((with_args(command, arguments.get("args")), false));
             }
-            Some(Value::Array(argv)) => return Some(join_argv(argv)),
+            Some(Value::Array(argv)) => return Some((join_argv(argv), false)),
             _ => {}
         }
     }
     if let Some(Value::String(program)) = arguments.get("program") {
-        return Some(with_args(program, arguments.get("args")));
+        return Some((with_args(program, arguments.get("args")), false));
     }
     for key in ["path", "file_path", "url", "source", "pattern", "query"] {
         if let Some(Value::String(value)) = arguments.get(key) {
-            return Some(value.clone());
+            return Some((value.clone(), matches!(key, "path" | "file_path")));
         }
     }
     None
+}
+
+/// Resolve `.`, `..`, and repeated or trailing separators without touching
+/// the file system. Leading `..` segments that climb out of a relative path
+/// are kept, so such a path never collides with one inside the workspace.
+fn normalize_path(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => match parts.last() {
+                Some(&last) if last != ".." => {
+                    parts.pop();
+                }
+                // Nothing lies above the root.
+                _ if absolute => {}
+                _ => parts.push(".."),
+            },
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    match (absolute, joined.is_empty()) {
+        (true, _) => format!("/{joined}"),
+        (false, true) => ".".to_owned(),
+        (false, false) => joined,
+    }
 }
 
 fn with_args(program: &str, args: Option<&Value>) -> String {
@@ -774,6 +823,70 @@ mod tests {
             permissions.evaluate(&bash("git log && rm -rf build"), kind),
             PermissionOutcome::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn path_rules_see_through_dot_segments() {
+        let permissions = Permissions::new(PermissionMode::Ask)
+            .with_rules(["read_file(.env)", "read_file(secrets/**)"], RuleAction::Deny)
+            .unwrap()
+            .with_rules(["edit_file(./src/**)"], RuleAction::Allow)
+            .unwrap();
+        let read = |path: &str| call("read_file", json!({ "path": path }));
+        let edit = |path: &str| call("edit_file", json!({ "path": path }));
+        for spelling in
+            [".env", "./.env", "src/../.env", ".//.env", "./src/./../.env", "docs/../secrets/key"]
+        {
+            assert!(
+                matches!(
+                    permissions.evaluate(&read(spelling), ToolKind::Read),
+                    PermissionOutcome::Deny { .. }
+                ),
+                "{spelling:?} names a denied file"
+            );
+        }
+        assert_eq!(
+            permissions.evaluate(&read("src/.env.rs"), ToolKind::Read),
+            PermissionOutcome::Allow
+        );
+
+        assert_eq!(
+            permissions.evaluate(&edit("src/lib.rs"), ToolKind::Edit),
+            PermissionOutcome::Allow
+        );
+        assert_eq!(
+            permissions.evaluate(&edit("./src/a/../lib.rs"), ToolKind::Edit),
+            PermissionOutcome::Allow
+        );
+        for escape in ["src/../Cargo.toml", "src/../../outside", "src/a/../../.git/config"] {
+            assert!(
+                matches!(
+                    permissions.evaluate(&edit(escape), ToolKind::Edit),
+                    PermissionOutcome::Ask { .. }
+                ),
+                "{escape:?} is not below src/"
+            );
+        }
+    }
+
+    #[test]
+    fn only_path_arguments_are_normalised() {
+        assert_eq!(normalize_path("a/./b/../c"), "a/c");
+        assert_eq!(normalize_path("./"), ".");
+        assert_eq!(normalize_path("../x"), "../x");
+        assert_eq!(normalize_path("a/../../x"), "../x");
+        assert_eq!(normalize_path("/etc/../etc/passwd"), "/etc/passwd");
+        assert_eq!(normalize_path("/../x"), "/x");
+        assert_eq!(normalize_path("dir/"), "dir");
+        // Commands, URLs, and search patterns are matched as written.
+        assert_eq!(call_subject(&bash("cat ./a/../b")).as_deref(), Some("cat ./a/../b"));
+        let search = call("search", json!({ "pattern": "a/./b" }));
+        assert_eq!(call_subject(&search).as_deref(), Some("a/./b"));
+        let fetch = call("web_fetch", json!({ "url": "https://example.com/a/../b" }));
+        assert_eq!(call_subject(&fetch).as_deref(), Some("https://example.com/a/../b"));
+        // The subject shown to the user stays what the model wrote.
+        let read = call("read_file", json!({ "path": "./a/../b" }));
+        assert_eq!(call_subject(&read).as_deref(), Some("./a/../b"));
     }
 
     #[test]
