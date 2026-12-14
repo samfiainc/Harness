@@ -12,7 +12,7 @@ use std::{
 
 use async_trait::async_trait;
 use harness_core::{RunId, SessionId, ToolCallId};
-use harness_runtime::{Steering, StoreError};
+use harness_runtime::{SessionStore, Steering, StoreError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::oneshot;
@@ -345,7 +345,8 @@ impl harness_runtime::ApprovalHandler for GatewayApprovals {
     }
 }
 
-/// Removes sessions. `SessionStore` has no delete operation, so deletion is a seam.
+/// Removes sessions. The default, [`StoreDeleter`], deletes through the store;
+/// supply another to archive, soft-delete, or audit deletions instead.
 #[async_trait]
 pub trait SessionDeleter: Send + Sync + 'static {
     /// Delete `id`. Deleting an already-deleted session is not an error.
@@ -354,6 +355,45 @@ pub trait SessionDeleter: Send + Sync + 'static {
     /// Whether `id` must be hidden even though the store may still hold it.
     fn is_deleted(&self, _id: SessionId) -> bool {
         false
+    }
+}
+
+/// Deletes sessions from the agent's [`SessionStore`], so they are gone from
+/// disk and stay gone after a restart.
+///
+/// A store that cannot delete ([`StoreError::Unsupported`]) falls back to
+/// hiding the session for the lifetime of the process, as [`TombstoneDeleter`]
+/// does. A session that is already gone is not an error.
+pub struct StoreDeleter {
+    store: Arc<dyn SessionStore>,
+    hidden: TombstoneDeleter,
+}
+
+impl StoreDeleter {
+    #[must_use]
+    pub fn new(store: Arc<dyn SessionStore>) -> Self {
+        Self { store, hidden: TombstoneDeleter::new() }
+    }
+}
+
+impl std::fmt::Debug for StoreDeleter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreDeleter").field("hidden", &self.hidden).finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl SessionDeleter for StoreDeleter {
+    async fn delete(&self, id: SessionId) -> Result<(), StoreError> {
+        match self.store.delete(id).await {
+            Ok(()) | Err(StoreError::NotFound(_)) => Ok(()),
+            Err(StoreError::Unsupported { .. }) => self.hidden.delete(id).await,
+            Err(error) => Err(error),
+        }
+    }
+
+    fn is_deleted(&self, id: SessionId) -> bool {
+        self.hidden.is_deleted(id)
     }
 }
 

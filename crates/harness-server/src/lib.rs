@@ -72,7 +72,7 @@ pub use runs::{RunStatus, RunView};
 pub use seams::{
     ApprovalGateway, ApprovalGatewayError, ApprovalResponse, ApprovalVerdict, GatewayApprovals,
     InMemoryApprovalGateway, InMemoryRunController, RunControlError, RunController, SessionDeleter,
-    SteeringController, TombstoneDeleter,
+    SteeringController, StoreDeleter, TombstoneDeleter,
 };
 pub use security::WS_BEARER_PROTOCOL_PREFIX;
 pub use serve::{ServeError, ServerHandle, ShutdownReport};
