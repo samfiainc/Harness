@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ApiError, ApprovalGateway, InMemoryApprovalGateway, RunController, ServerConfig,
-    ServerConfigError, SessionDeleter, SteeringController, TombstoneDeleter,
+    ServerConfigError, SessionDeleter, SteeringController, StoreDeleter,
     runs::{CancelOutcome, RunManager, RunView, run_from_events},
 };
 
@@ -63,7 +63,7 @@ impl ServerBuilder {
         self
     }
 
-    /// Delete sessions through `deleter` instead of process-local tombstones.
+    /// Delete sessions through `deleter` instead of removing them from the store.
     #[must_use]
     pub fn session_deleter(mut self, deleter: Arc<dyn SessionDeleter>) -> Self {
         self.deleter = Some(deleter);
@@ -118,6 +118,7 @@ impl Server {
             (None, Some(steering)) => steering.clone() as Arc<dyn RunController>,
             (None, None) => unreachable!("a steering controller exists whenever none was given"),
         };
+        let deleter = deleter.unwrap_or_else(|| Arc::new(StoreDeleter::new(store.clone())));
         Self {
             inner: Arc::new(Inner {
                 agent,
@@ -127,7 +128,7 @@ impl Server {
                 approvals: approvals.unwrap_or_else(|| Arc::new(InMemoryApprovalGateway::new())),
                 controller,
                 steering,
-                deleter: deleter.unwrap_or_else(|| Arc::new(TombstoneDeleter::new())),
+                deleter,
                 streams: CancellationToken::new(),
             }),
         }
