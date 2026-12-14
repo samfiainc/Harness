@@ -109,9 +109,13 @@ impl ProcessAgent {
     /// [`Self::harness`] with the offline `mock` provider replaying each
     /// task's reference script: a deterministic end-to-end run of the real
     /// tools and agent loop, with no network and no model.
+    ///
+    /// Context compaction is turned off. Compaction asks the model for a
+    /// summary, and with a scripted model that request would silently consume
+    /// the next scripted turn.
     #[must_use]
     pub fn harness_reference(binary: impl Into<String>) -> Self {
-        let mut agent = Self::harness(binary, &["--provider", "mock"])
+        let mut agent = Self::harness(binary, &["--provider", "mock", "--no-compaction"])
             .env("HARNESS_MOCK_SCRIPT", "{reference_script}");
         for variable in ["HARNESS_MODEL", "HARNESS_PROVIDER", "HARNESS_MODE", "HARNESS_DATA_DIR"] {
             agent = agent.env_remove(variable);
@@ -394,5 +398,7 @@ mod tests {
         let position = |flag: &str| reference.args.iter().position(|a| a == flag).unwrap();
         assert_eq!(reference.args[position("--provider") + 1], "mock");
         assert!(position("--provider") < position("--"));
+        assert!(position("--no-compaction") < position("--"));
+        assert!(!live.args.iter().any(|argument| argument == "--no-compaction"));
     }
 }
