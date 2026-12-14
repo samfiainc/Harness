@@ -29,6 +29,8 @@ pub enum LspError {
     InvalidState(&'static str),
     #[error("invalid LSP client options: {0}")]
     InvalidOptions(&'static str),
+    #[error("{0}")]
+    Config(String),
     #[error("workspace root is not an absolute file path: {0}")]
     InvalidWorkspaceRoot(PathBuf),
 }
