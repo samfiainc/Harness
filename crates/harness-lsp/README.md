@@ -168,8 +168,17 @@ avoid depending on installed binaries, and how a host could sandbox servers.
 types, then lints). `wait_for_diagnostics(uri, version, debounce, timeout)`
 resolves once a publication for that document version (or newer) has been
 followed by `debounce` of silence. Publications without a version count only if
-they arrived after the version was sent. Servers that support pull diagnostics
-(`textDocument/diagnostic`) are asked directly instead.
+they arrived after the version was sent. A server that has announced work in
+progress (`$/progress` begin without end — indexing, a build, `cargo check`) is
+not considered settled until that work ends or the timeout passes, so a fast
+"clean" syntax pass is not mistaken for the final answer. Servers that support
+pull diagnostics (`textDocument/diagnostic`) are asked directly, and then given
+the same chance to push the results of a background check.
+
+**Timeouts are honoured without wasting start-up.** `touch_file_with_timeout`
+and the edit hook return within their budget even when a server is still
+initializing; the start continues on its own task, so the next call finds the
+server running rather than launching it again.
 
 **`didSave` is sent after every sync from disk,** because several servers only
 run their full check on save (rust-analyzer's `cargo check`, for one).
@@ -233,3 +242,9 @@ cargo test -p harness-lsp --test rust_analyzer -- --ignored
   `workspace/didChangeWatchedFiles` is not sent — servers learn about a change
   when the file is touched.
 - Matching by file name (`Gemfile`, `Dockerfile`) rather than extension.
+- Servers that publish diagnostics without a document version cannot be told
+  apart from a late answer about the previous version; the debounce is the only
+  protection there.
+- A server is killed directly, not as a process group. After a graceful
+  `shutdown()` servers clean up their own children; after a hard kill (drop, or
+  a server ignoring `shutdown`) helper processes it spawned may linger briefly.
