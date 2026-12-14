@@ -1,14 +1,21 @@
 use std::{
     io,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use async_trait::async_trait;
+use futures::stream;
 use harness_core::{
-    Event, EventKind, FinishReason, Role, RuntimeConfig, Session, SessionId, SessionStatus,
+    Event, EventKind, FinishReason, Role, RuntimeConfig, Session, SessionId, SessionStatus, Usage,
 };
-use harness_provider::{ModelProvider, ScriptedProvider};
+use harness_provider::{
+    CompletionRequest, ModelProvider, ProviderError, ProviderStream, ScriptedProvider, StopReason,
+    StreamEvent, text_response,
+};
 use harness_runtime::{Agent, MemoryStore, RuntimeError, SessionStore, SessionSummary, StoreError};
 use harness_tools::ToolRegistry;
 use tempfile::tempdir;
@@ -150,4 +157,169 @@ async fn terminal_append_failure_never_claims_durable_completion() {
         events.last().unwrap().kind,
         EventKind::Message(ref message) if message.role == Role::Assistant
     ));
+}
+
+struct CancelWithReadyDoneProvider;
+
+#[async_trait]
+impl ModelProvider for CancelWithReadyDoneProvider {
+    fn id(&self) -> &str {
+        "cancel-with-ready-done"
+    }
+
+    async fn complete(
+        &self,
+        _: CompletionRequest,
+        cancellation: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        cancellation.cancel();
+        Ok(Box::pin(stream::iter([
+            Ok(StreamEvent::TextDelta("too late".into())),
+            Ok(StreamEvent::Done(StopReason::EndTurn)),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn pre_cancelled_run_persists_cancellation_without_calling_provider() {
+    let temp = tempdir().unwrap();
+    let provider = Arc::new(ScriptedProvider::text("not reached"));
+    let store = Arc::new(FaultInjectingStore::default());
+    let agent = agent(provider.clone(), store.clone());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+
+    let result = agent.run(&mut session, "Cancel before polling", cancellation).await;
+
+    assert!(matches!(result, Err(RuntimeError::Cancelled)));
+    assert_eq!(provider.requests(), 0);
+    assert_eq!(session.status, SessionStatus::Idle);
+    assert_eq!(store.load(session.id).await.unwrap(), session);
+    let events = store.events(session.id).await.unwrap();
+    assert_eq!(
+        events.iter().filter(|event| matches!(event.kind, EventKind::RunFinished { .. })).count(),
+        1
+    );
+    assert!(matches!(
+        events.last().unwrap().kind,
+        EventKind::RunFinished { reason: FinishReason::Cancelled, .. }
+    ));
+    assert_eq!(
+        events.iter().filter(|event| matches!(event.kind, EventKind::Message(_))).count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn cancellation_wins_when_provider_done_is_already_ready() {
+    let temp = tempdir().unwrap();
+    let store = Arc::new(FaultInjectingStore::default());
+    let agent = agent(Arc::new(CancelWithReadyDoneProvider), store.clone());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    let result = agent.run(&mut session, "Race cancellation", CancellationToken::new()).await;
+
+    assert!(matches!(result, Err(RuntimeError::Cancelled)));
+    assert_eq!(session.status, SessionStatus::Idle);
+    assert_eq!(store.load(session.id).await.unwrap(), session);
+    let events = store.events(session.id).await.unwrap();
+    assert!(!events.iter().any(|event| matches!(event.kind, EventKind::TextDelta { .. })));
+    assert!(!events.iter().any(|event| {
+        matches!(
+            event.kind,
+            EventKind::Message(ref message) if message.role == Role::Assistant
+        )
+    }));
+    assert_eq!(
+        events.iter().filter(|event| matches!(event.kind, EventKind::RunFinished { .. })).count(),
+        1
+    );
+    assert!(matches!(
+        events.last().unwrap().kind,
+        EventKind::RunFinished { reason: FinishReason::Cancelled, .. }
+    ));
+}
+
+#[derive(Default)]
+struct DisconnectOnceProvider {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl ModelProvider for DisconnectOnceProvider {
+    fn id(&self) -> &str {
+        "disconnect-once"
+    }
+
+    async fn complete(
+        &self,
+        _: CompletionRequest,
+        _: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        let events = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            vec![StreamEvent::TextDelta("partial".into())]
+        } else {
+            text_response("recovered", Usage::default())
+        };
+        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+    }
+}
+
+#[tokio::test]
+async fn provider_disconnect_persists_failed_state_and_allows_recovery_run() {
+    let temp = tempdir().unwrap();
+    let provider = Arc::new(DisconnectOnceProvider::default());
+    let store = Arc::new(FaultInjectingStore::default());
+    let agent = agent(provider.clone(), store.clone());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    let error = agent.run(&mut session, "Disconnect", CancellationToken::new()).await.unwrap_err();
+
+    assert!(matches!(
+        error,
+        RuntimeError::Protocol(ref message) if message.contains("without a terminal Done event")
+    ));
+    assert_eq!(session.status, SessionStatus::Failed);
+    assert_eq!(store.load(session.id).await.unwrap(), session);
+    let events = store.events(session.id).await.unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event.kind,
+        EventKind::TextDelta { ref delta, .. } if delta == "partial"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event.kind,
+        EventKind::Error { ref message, .. } if message.contains("without a terminal Done event")
+    )));
+    assert!(matches!(
+        events.last().unwrap().kind,
+        EventKind::RunFinished { reason: FinishReason::ProviderError, .. }
+    ));
+    assert!(!events.iter().any(|event| {
+        matches!(
+            event.kind,
+            EventKind::Message(ref message) if message.role == Role::Assistant
+        )
+    }));
+
+    let report = agent.run(&mut session, "Retry", CancellationToken::new()).await.unwrap();
+
+    assert_eq!(report.reason, FinishReason::Completed);
+    assert_eq!(report.response, "recovered");
+    assert_eq!(session.status, SessionStatus::Idle);
+    assert_eq!(store.load(session.id).await.unwrap(), session);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        session.messages.iter().map(|message| message.role).collect::<Vec<_>>(),
+        vec![Role::User, Role::User, Role::Assistant]
+    );
+    let events = store.events(session.id).await.unwrap();
+    let terminal_reasons = events
+        .iter()
+        .filter_map(|event| match event.kind {
+            EventKind::RunFinished { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(terminal_reasons, vec![FinishReason::ProviderError, FinishReason::Completed]);
 }
