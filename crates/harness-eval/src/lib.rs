@@ -14,6 +14,8 @@ mod glob;
 mod json;
 mod manifest;
 mod process;
+mod report;
+mod results;
 mod run;
 mod script;
 pub mod stats;
@@ -27,8 +29,10 @@ pub use agent::{
     TokenUsage,
 };
 pub use comparison::{
-    ComparisonInput, ComparisonSide, ComparisonSummary, PAIRED_COMPARISON_SCHEMA_VERSION,
-    PairedCase, PairedCaseSide, PairedComparisonRecord, Preference,
+    ComparisonInput, ComparisonSide, ComparisonSummary, DEFAULT_ALPHA,
+    PAIRED_COMPARISON_SCHEMA_VERSION, PairedCase, PairedCaseSide, PairedComparisonRecord,
+    Preference, RESULTS_COMPARISON_SCHEMA_VERSION, ResultsComparison, Significance, TaskComparison,
+    compare_results, compare_results_at,
 };
 pub use error::EvalError;
 pub use manifest::{
@@ -36,6 +40,12 @@ pub use manifest::{
     Script, ScriptStep, VerifierSpec,
 };
 pub use process::{CapturedText, DEFAULT_OUTPUT_LIMIT_BYTES};
+pub use report::{render_comparison, render_report};
+pub use results::{
+    ATTEMPT_RESULT_FILE, ATTEMPT_RESULT_SCHEMA_VERSION, AgentRecord, AttemptResult,
+    FINAL_DIFF_FILE, Outcome, REPORT_FILE, RESPONSE_FILE, RESULTS_FILE, ResultsSummary,
+    SUITE_RESULTS_SCHEMA_VERSION, SuiteResults, TaskResults, Timings, attempt_directory,
+};
 pub use run::{
     ArtifactPaths, CaseReport, EvaluationRunner, RUN_REPORT_SCHEMA_VERSION, RunArtifacts,
     RunReport, RunSummary, ScriptReport, ScriptStatus, StepReport, StepStatus, VerifierOutcome,
