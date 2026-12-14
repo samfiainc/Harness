@@ -165,7 +165,10 @@ pub(crate) fn create_private_tmp_dir() -> Result<PathBuf, SandboxError> {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         match builder.create(&dir) {
-            Ok(()) => return Ok(dir),
+            Ok(()) => {
+                seed_toolchain_cache(&base, &dir);
+                return Ok(dir);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_error = Some(error);
             }
@@ -181,6 +184,24 @@ pub(crate) fn create_private_tmp_dir() -> Result<PathBuf, SandboxError> {
         format!("create a private temporary directory in `{}`", base.display()),
         last_error.unwrap_or_else(|| std::io::ErrorKind::AlreadyExists.into()),
     ))
+}
+
+/// Apple's toolchain shims (`/usr/bin/git`, `cc`, `python3`, ...) resolve the real tool through
+/// `xcrun`, which caches its answers in `$TMPDIR/xcrun_db`. In a fresh private directory every
+/// sandboxed command would pay a second-long `xcodebuild` lookup and print its diagnostics, so
+/// start from the host's cache. The file only maps tool names to paths; failure is harmless.
+fn seed_toolchain_cache(host_tmp: &Path, private_tmp: &Path) {
+    const CACHE: &str = "xcrun_db";
+    if cfg!(target_os = "macos") {
+        let source = host_tmp.join(CACHE);
+        let is_regular_file =
+            std::fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_file());
+        if is_regular_file {
+            if let Err(error) = std::fs::copy(&source, private_tmp.join(CACHE)) {
+                tracing::debug!(%error, "could not seed the xcrun cache");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -228,6 +249,18 @@ mod tests {
         }
         drop(wrapped);
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn the_toolchain_cache_is_seeded_only_from_a_regular_file() {
+        let host = tempfile::tempdir().unwrap();
+        let private = tempfile::tempdir().unwrap();
+        seed_toolchain_cache(host.path(), private.path());
+        assert!(!private.path().join("xcrun_db").exists(), "nothing to seed from");
+        std::fs::write(host.path().join("xcrun_db"), "cache").unwrap();
+        seed_toolchain_cache(host.path(), private.path());
+        let seeded = std::fs::read_to_string(private.path().join("xcrun_db")).ok();
+        assert_eq!(seeded.as_deref(), cfg!(target_os = "macos").then_some("cache"));
     }
 
     #[test]
