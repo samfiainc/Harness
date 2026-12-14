@@ -27,11 +27,26 @@ const PREVIEW_LINES: usize = 4;
 const PREVIEW_DIFF_LINES: usize = 14;
 /// Output or diff lines shown on an expanded card; the rest is summarised.
 const MAX_EXPANDED_LINES: usize = 400;
+/// Report lines shown on a collapsed sub-agent card.
+const PREVIEW_REPORT_LINES: usize = 8;
+/// Rows one logical line of tool output or diff may wrap to on a collapsed card and on
+/// an expanded one; the rest of the line is summarised. Without this a single
+/// megabyte-long line (minified JSON, a base64 blob) fills thousands of rows.
+const PREVIEW_ROWS_PER_LINE: usize = 3;
+const EXPANDED_ROWS_PER_LINE: usize = 40;
 /// Reasoning lines shown live while the model is still thinking.
 const THINKING_TAIL_LINES: usize = 4;
 /// Wrapped lines kept in memory for off-screen entries before they are dropped (their
 /// heights are kept, and they are re-wrapped if scrolled back into view).
 const MAX_CACHED_LINES: usize = 8_000;
+
+/// Off-screen entries re-wrapped per frame after a layout change, and the bytes of
+/// entry text that may take. Bounds the cost of a frame for any transcript length.
+const SETTLE_ENTRIES_PER_FRAME: usize = 1_000;
+const SETTLE_BYTES_PER_FRAME: usize = 512 * 1024;
+/// Times the viewport is re-laid-out in one frame while stale entries in it change
+/// height. It converges in two or three; the limit only guards against a loop.
+const MAX_VIEWPORT_PASSES: usize = 8;
 
 pub(crate) const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -66,6 +81,10 @@ pub(crate) fn render_entry(
         TranscriptEntry::Tool(tool) => render_tool(tool, context),
         TranscriptEntry::Notice { level, text } => render_notice(*level, text, context),
         TranscriptEntry::Diff { title, diff } => render_diff_entry(title, diff, context),
+        TranscriptEntry::Compaction { summary, detail, expanded } => {
+            render_compaction(summary, detail, *expanded, context)
+        }
+        TranscriptEntry::HookNote { text, expanded } => render_hook_note(text, *expanded, context),
     }
 }
 
@@ -238,6 +257,11 @@ fn render_thinking(
     lines
 }
 
+/// Untrusted text made safe to show on one line.
+fn clean_line(text: &str) -> String {
+    text::sanitize(text).replace('\n', " ")
+}
+
 fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
@@ -257,6 +281,72 @@ fn render_notice(
     wrap_spans(&body, context.width, &[Span::styled(icon, style)], &[Span::raw("  ")])
 }
 
+/// A slim divider marking where earlier conversation was replaced by a summary in the
+/// model's view. Expanded, it shows the summary the model now works from.
+fn render_compaction(
+    summary: &str,
+    detail: &str,
+    expanded: bool,
+    context: &RenderContext<'_>,
+) -> Vec<Line<'static>> {
+    let theme = context.theme;
+    let expanded = expanded || context.expand_tools;
+    let has_summary = !summary.trim().is_empty();
+    let mut label = String::from("context compacted");
+    let detail = text::sanitize(detail).replace('\n', " ");
+    if !detail.trim().is_empty() {
+        label.push_str(" · ");
+        label.push_str(detail.trim());
+    }
+    if has_summary && !expanded {
+        label.push_str(" · click to read");
+    }
+    // "── label ──…" filled to the width; the label gives way before the rule does.
+    let label = text::truncate(&label, context.width.saturating_sub(6));
+    let mut spans = vec![Span::styled("── ", theme.rule), Span::styled(label, theme.dim)];
+    let used = text::spans_width(&spans);
+    if context.width > used + 1 {
+        spans.push(Span::styled(format!(" {}", "─".repeat(context.width - used - 1)), theme.rule));
+    }
+    if text::spans_width(&spans) > context.width {
+        spans = vec![Span::styled("─".repeat(context.width), theme.rule)];
+    }
+    let mut lines = vec![Line::from(spans)];
+    if expanded && has_summary {
+        let inner = context.width.saturating_sub(2).max(1);
+        let body =
+            markdown::render(summary, theme, MarkdownOptions { width: inner, streaming: false });
+        let hidden = body.len().saturating_sub(MAX_EXPANDED_LINES);
+        let bar = Span::styled("│ ", theme.thinking);
+        lines.extend(with_gutter(
+            body.into_iter().take(MAX_EXPANDED_LINES).collect(),
+            bar.clone(),
+            &bar,
+        ));
+        lines.extend(hidden_hint(hidden, false, false, context));
+    }
+    lines
+}
+
+/// Text a hook injected into the conversation: a dim note, not a prompt the user typed.
+fn render_hook_note(note: &str, expanded: bool, context: &RenderContext<'_>) -> Vec<Line<'static>> {
+    let theme = context.theme;
+    let expanded = expanded || context.expand_tools;
+    let label = [Span::styled("⚑ hook ", theme.dim.patch(theme.strong))];
+    let indent = [Span::raw("  ")];
+    let body = [Span::styled(text::sanitize(note.trim()).into_owned(), theme.dim)];
+    let wrapped = if context.width > 12 {
+        wrap_spans(&body, context.width, &label, &[Span::raw("       ")])
+    } else {
+        wrap_spans(&body, context.width, &[Span::styled("⚑ ", theme.dim)], &indent)
+    };
+    let limit = if expanded { MAX_EXPANDED_LINES } else { PREVIEW_LINES };
+    let hidden = wrapped.len().saturating_sub(limit);
+    let mut lines: Vec<Line<'static>> = wrapped.into_iter().take(limit).collect();
+    lines.extend(hidden_hint(hidden, false, !expanded, context));
+    lines
+}
+
 fn diff_style(kind: DiffKind, theme: &Theme) -> Style {
     match kind {
         DiffKind::Added => theme.diff_added,
@@ -272,16 +362,24 @@ fn diff_style(kind: DiffKind, theme: &Theme) -> Style {
 fn render_diff_lines(
     lines: &[DiffLine],
     limit: usize,
+    expanded: bool,
     context: &RenderContext<'_>,
 ) -> Vec<Line<'static>> {
     let theme = context.theme;
     let inner = context.width.saturating_sub(4).max(1);
     let mut output = Vec::new();
+    let rows_per_line = if expanded { EXPANDED_ROWS_PER_LINE } else { PREVIEW_ROWS_PER_LINE };
     for line in lines.iter().take(limit) {
         let style = diff_style(line.kind, theme);
-        let content = format!("{}{}", line.marker(), text::sanitize(&line.text));
+        // Clip before sanitising and wrapping, so a huge line costs what is shown.
+        // The marker takes the first cell of the first row.
+        let (shown, note) =
+            clip_source_line(&line.text, row_budget(inner, rows_per_line).saturating_sub(1));
+        let content = format!("{}{shown}", line.marker());
         let tinted = matches!(line.kind, DiffKind::Added | DiffKind::Removed);
-        for row in hard_wrap(&[Span::styled(content, style)], inner) {
+        let mut spans = vec![Span::styled(content, style)];
+        spans.extend(note.map(|note| Span::styled(note, theme.dim)));
+        for row in hard_wrap(&spans, inner) {
             let mut spans = vec![Span::raw("    ")];
             let mut row = row;
             if tinted {
@@ -294,11 +392,32 @@ fn render_diff_lines(
     output
 }
 
+/// Sanitises one logical line of untrusted output and clips it to `max_cells` cells
+/// (see [`text::clip_line`]). Only a bounded prefix of a huge line is ever sanitised.
+fn clip_source_line(line: &str, max_cells: usize) -> (String, Option<String>) {
+    // Escape sequences and tabs change the length; a generous prefix always suffices
+    // to fill the budget, and anything beyond it is counted as hidden.
+    let mut prefix_end = line.len().min(max_cells.saturating_mul(8).saturating_add(64));
+    while !line.is_char_boundary(prefix_end) {
+        prefix_end -= 1;
+    }
+    let clean = text::sanitize(&line[..prefix_end]).replace('\n', " ");
+    let beyond = line[prefix_end..].chars().count();
+    let (shown, note) = text::clip_line(&clean, max_cells, beyond);
+    (shown.to_owned(), note)
+}
+
+/// Cells of text that are certain to wrap into `rows` rows of `width` cells: a wide
+/// character that does not fit at the end of a row leaves one cell unused.
+const fn row_budget(width: usize, rows: usize) -> usize {
+    width.saturating_sub(1).saturating_mul(rows)
+}
+
 fn hidden_hint(
     hidden: usize,
     truncated: bool,
     expandable: bool,
-    theme: &Theme,
+    context: &RenderContext<'_>,
 ) -> Option<Line<'static>> {
     if hidden == 0 && !truncated {
         return None;
@@ -311,12 +430,123 @@ fn hidden_hint(
         }
     }
     if truncated {
-        hint.push_str(if hidden > 0 { " · output truncated" } else { "… output truncated" });
+        hint.push_str(if hidden > 0 { " · truncated" } else { "… output truncated" });
     }
-    Some(Line::styled(hint, theme.dim))
+    Some(Line::styled(text::truncate(&hint, context.width), context.theme.dim))
+}
+
+/// A sub-agent (`task`) call: who was asked to do what, a live timer while it works,
+/// and afterwards its report as Markdown with what the delegation cost.
+fn render_task(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'static>> {
+    let theme = context.theme;
+    let expanded = tool.expanded || context.expand_tools;
+    let argument = |key: &str| {
+        tool.arguments
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(|value| text::sanitize(value).replace('\n', " "))
+            .filter(|value| !value.trim().is_empty())
+    };
+    let agent = tool
+        .report
+        .as_ref()
+        .map(|report| text::sanitize(&report.agent).replace('\n', " "))
+        .filter(|agent| !agent.is_empty())
+        .or_else(|| argument("agent"))
+        .unwrap_or_else(|| "agent".to_owned());
+    let description = argument("description").unwrap_or_default();
+
+    let (mut status, status_style) = match tool.state {
+        ToolState::Running => {
+            let elapsed = context.clock.saturating_sub(tool.started_at);
+            let spinner = SPINNER[(context.frame % SPINNER.len() as u64) as usize];
+            (format!("{spinner} {}", tools::format_duration(elapsed)), theme.tool_running)
+        }
+        ToolState::Succeeded => (
+            format!("✓ {}", tools::format_duration(tool.duration.unwrap_or_default())),
+            theme.tool_ok,
+        ),
+        ToolState::Failed => (
+            format!("✗ failed · {}", tools::format_duration(tool.duration.unwrap_or_default())),
+            theme.tool_error,
+        ),
+        ToolState::Cancelled => ("⊘ cancelled".to_owned(), theme.dim),
+    };
+    if let Some(report) = &tool.report {
+        status.push_str(&format!(" · {} step{}", report.steps, plural(report.steps as usize)));
+        status.push_str(&format!(
+            " · ↑{} ↓{}",
+            crate::ui::format_tokens(report.usage.input_tokens),
+            crate::ui::format_tokens(report.usage.output_tokens)
+        ));
+        match report.finish_reason {
+            Some(harness_core::FinishReason::MaxSteps) => status.push_str(" · hit step limit"),
+            Some(harness_core::FinishReason::MaxTokens) => status.push_str(" · cut off"),
+            _ => {}
+        }
+    }
+
+    let icon = tools::icon(&tool.name);
+    let budget = context.width.saturating_sub(2 + text::display_width(&status) + 2).max(1);
+    let agent = text::truncate(&agent, budget);
+    let description =
+        text::truncate(&description, budget.saturating_sub(text::display_width(&agent) + 1));
+    let mut header = vec![
+        Span::styled(format!("{icon} "), status_style),
+        Span::styled(agent.clone(), theme.accent),
+    ];
+    if !description.is_empty() {
+        header.push(Span::styled(format!(" {description}"), theme.text));
+    }
+    header.push(Span::raw("  "));
+    header.push(Span::styled(status, status_style));
+    if text::spans_width(&header) > context.width {
+        header = vec![
+            Span::styled(format!("{icon} "), status_style),
+            Span::styled(text::truncate(&agent, context.width.saturating_sub(2)), theme.accent),
+        ];
+    }
+    let mut lines = vec![Line::from(header)];
+
+    let inner = context.width.saturating_sub(4).max(1);
+    let bar = Span::styled("  │ ", theme.dim);
+    if tool.state == ToolState::Running || (expanded && tool.output.is_empty()) {
+        // Until there is a report, an expanded card shows what was asked.
+        if expanded && let Some(prompt) = argument("prompt") {
+            let body = [Span::styled(prompt, theme.dim)];
+            let wrapped = wrap_spans(&body, inner, &[], &[]);
+            let hidden = wrapped.len().saturating_sub(MAX_EXPANDED_LINES);
+            lines.extend(with_gutter(
+                wrapped.into_iter().take(MAX_EXPANDED_LINES).collect(),
+                bar.clone(),
+                &bar,
+            ));
+            lines.extend(hidden_hint(hidden, false, false, context));
+        }
+        return lines;
+    }
+    let output = tool.output.trim_end();
+    if output.is_empty() {
+        lines.extend(hidden_hint(0, tool.truncated, false, context));
+        return lines;
+    }
+    let body = if tool.state == ToolState::Failed {
+        let spans = [Span::styled(text::sanitize(output).into_owned(), theme.tool_error)];
+        wrap_spans(&spans, inner, &[], &[])
+    } else {
+        markdown::render(output, theme, MarkdownOptions { width: inner, streaming: false })
+    };
+    let limit = if expanded { MAX_EXPANDED_LINES } else { PREVIEW_REPORT_LINES };
+    let hidden = body.len().saturating_sub(limit);
+    lines.extend(with_gutter(body.into_iter().take(limit).collect(), bar.clone(), &bar));
+    lines.extend(hidden_hint(hidden, tool.truncated, !expanded, context));
+    lines
 }
 
 fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'static>> {
+    if tool.name == harness_runtime::TASK_TOOL {
+        return render_task(tool, context);
+    }
     let theme = context.theme;
     let expanded = tool.expanded || context.expand_tools;
     let diffs =
@@ -389,43 +619,52 @@ fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'stat
         for file in &files {
             if multiple && budget > 0 {
                 lines.push(Line::styled(
-                    format!("    {}", text::truncate(&file.path, context.width.saturating_sub(4))),
+                    format!(
+                        "    {}",
+                        text::truncate(&clean_line(&file.path), context.width.saturating_sub(4))
+                    ),
                     theme.diff_meta,
                 ));
             }
             let shown = file.lines.len().min(budget);
-            lines.extend(render_diff_lines(&file.lines, shown, context));
+            lines.extend(render_diff_lines(&file.lines, shown, expanded, context));
             budget -= shown;
             hidden += file.lines.len() - shown;
         }
-        lines.extend(hidden_hint(hidden, false, !expanded, theme));
+        lines.extend(hidden_hint(hidden, false, !expanded, context));
         return lines;
     }
 
-    let output = text::sanitize(tool.output.trim_end());
+    // The pinned task panel shows the list; the card only records that it changed.
+    let in_panel = matches!(tool.name.as_str(), "todo_write" | "todo_read")
+        && tool.state == ToolState::Succeeded
+        && !expanded;
+    let output = if in_panel { "" } else { tool.output.trim_end() };
     if output.is_empty() {
-        lines.extend(hidden_hint(0, tool.truncated, false, theme));
+        lines.extend(hidden_hint(0, tool.truncated, false, context));
         return lines;
     }
     let limit = if expanded { MAX_EXPANDED_LINES } else { PREVIEW_LINES };
     let style = if tool.state == ToolState::Failed { theme.tool_error } else { theme.tool_output };
     let inner = context.width.saturating_sub(4).max(1);
+    let rows_per_line = if expanded { EXPANDED_ROWS_PER_LINE } else { PREVIEW_ROWS_PER_LINE };
     let mut total = 0usize;
     for (index, line) in output.lines().enumerate() {
         total += 1;
         if index >= limit {
             continue;
         }
-        for (row_index, row) in
-            hard_wrap(&[Span::styled(line.to_owned(), style)], inner).into_iter().enumerate()
-        {
+        let (shown, note) = clip_source_line(line, row_budget(inner, rows_per_line));
+        let mut spans = vec![Span::styled(shown, style)];
+        spans.extend(note.map(|note| Span::styled(note, theme.dim)));
+        for (row_index, row) in hard_wrap(&spans, inner).into_iter().enumerate() {
             let gutter = if index == 0 && row_index == 0 { "  ⎿ " } else { "    " };
             let mut spans = vec![Span::styled(gutter, theme.dim)];
             spans.extend(row);
             lines.push(Line::from(spans));
         }
     }
-    lines.extend(hidden_hint(total.saturating_sub(limit), tool.truncated, !expanded, theme));
+    lines.extend(hidden_hint(total.saturating_sub(limit), tool.truncated, !expanded, context));
     lines
 }
 
@@ -439,19 +678,22 @@ fn render_diff_entry(
     let (added, removed) = diff::counts(&parsed);
     let mut lines = vec![Line::from(vec![
         Span::styled("± ", theme.info),
-        Span::styled(text::truncate(title, context.width.saturating_sub(16)), theme.tool_name),
+        Span::styled(
+            text::truncate(&clean_line(title), context.width.saturating_sub(16)),
+            theme.tool_name,
+        ),
         Span::raw("  "),
         Span::styled(format!("+{added}"), theme.diff_added),
         Span::raw(" "),
         Span::styled(format!("−{removed}"), theme.diff_removed),
     ])];
     let limit = if context.expand_tools { MAX_EXPANDED_LINES } else { 60 };
-    lines.extend(render_diff_lines(&parsed, limit, context));
+    lines.extend(render_diff_lines(&parsed, limit, context.expand_tools, context));
     lines.extend(hidden_hint(
         parsed.len().saturating_sub(limit),
         false,
         !context.expand_tools,
-        theme,
+        context,
     ));
     lines
 }
@@ -469,9 +711,9 @@ pub struct RenderStats {
     pub streamed_bytes_parsed: u64,
 }
 
+/// Everything besides an entry's own content that decides how it wraps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ViewKey {
-    epoch: u64,
     width: usize,
     theme: ThemeName,
     show_thinking: bool,
@@ -482,6 +724,10 @@ struct CachedEntry {
     revision: u64,
     /// Animation frame the lines were rendered at; zero for static entries.
     frame: u64,
+    /// The layout generation (see [`TranscriptView::generation`]) the lines were
+    /// wrapped for. Lines from an older generation are stale.
+    generation: u64,
+    /// Exact when the entry is fresh; otherwise the last known height or an estimate.
     height: usize,
     /// `None` once evicted; the height stays valid.
     lines: Option<Vec<Line<'static>>>,
@@ -489,16 +735,42 @@ struct CachedEntry {
     stream: Option<StreamProgress>,
 }
 
+/// Where the viewport was in the last frame, in terms that survive off-screen entries
+/// changing height: the entry at its top and the line within that entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Anchor {
+    entry: usize,
+    line: usize,
+    /// The scroll offset this corresponded to. If the state's offset differs, the
+    /// user has scrolled since, and the anchor no longer applies.
+    offset: usize,
+}
+
 /// The transcript viewport: a per-entry line cache plus the scroll window over it.
+///
+/// Entries are wrapped lazily. What is on screen is always exact; everything else is
+/// brought up to date a bounded amount per frame (1,000 entries or 512 KiB of text), using
+/// each entry's previous height (or an estimate) until then. A resize or a theme change
+/// therefore costs one viewport of wrapping immediately, however long the session is,
+/// and [`TranscriptView::is_settling`] asks for further frames to finish the rest.
 #[derive(Default)]
 pub struct TranscriptView {
     key: Option<ViewKey>,
+    /// The transcript epoch the cache was built for.
+    epoch: Option<u64>,
+    /// Bumped whenever the key changes; entries wrapped for an earlier one are stale.
+    generation: u64,
     entries: Vec<CachedEntry>,
     cached_lines: usize,
     stats: RenderStats,
     area: Rect,
     /// Entry index drawn on each viewport row of the last frame.
     rows: Vec<Option<usize>>,
+    /// First transcript line of each entry in the last frame.
+    tops: Vec<usize>,
+    anchor: Option<Anchor>,
+    /// Entries still waiting to be wrapped for the current layout.
+    pending: usize,
 }
 
 impl TranscriptView {
@@ -510,6 +782,13 @@ impl TranscriptView {
     #[must_use]
     pub const fn stats(&self) -> RenderStats {
         self.stats
+    }
+
+    /// Whether off-screen entries are still being wrapped for the current layout. The
+    /// caller should draw another frame soon; scroll bounds are approximate until then.
+    #[must_use]
+    pub const fn is_settling(&self) -> bool {
+        self.pending > 0
     }
 
     /// Height of the viewport in the last frame, for page scrolling.
@@ -530,6 +809,12 @@ impl TranscriptView {
         self.rows.get(usize::from(row - self.area.y)).copied().flatten()
     }
 
+    /// The transcript line an entry started at in the last frame, for jumping to it.
+    #[must_use]
+    pub(crate) fn entry_top(&self, index: usize) -> Option<usize> {
+        self.tops.get(index).copied()
+    }
+
     fn gap_after(transcript: &[TranscriptEntry], index: usize) -> usize {
         match (transcript.get(index), transcript.get(index + 1)) {
             (_, None) => 0,
@@ -539,28 +824,162 @@ impl TranscriptView {
         }
     }
 
+    /// A rough height for an entry that has never been wrapped, so the scroll bounds
+    /// are plausible until it is.
+    fn estimate_height(entry: &TranscriptEntry, width: usize) -> usize {
+        let bytes = match entry {
+            TranscriptEntry::Message { text, .. }
+            | TranscriptEntry::Notice { text, .. }
+            | TranscriptEntry::HookNote { text, .. } => text.len(),
+            TranscriptEntry::Tool(_) => width,
+            TranscriptEntry::Diff { .. } => width * 8,
+            TranscriptEntry::Compaction { .. } => 0,
+        };
+        1 + bytes / width.max(1)
+    }
+
+    /// How much wrapping an entry costs, for the per-frame budget.
+    fn weight(entry: &TranscriptEntry) -> usize {
+        256 + match entry {
+            TranscriptEntry::Message { text, reasoning, .. } => text.len() + reasoning.len(),
+            TranscriptEntry::Tool(tool) => tool.output.len().min(64 * 1024),
+            TranscriptEntry::Notice { text, .. } | TranscriptEntry::HookNote { text, .. } => {
+                text.len()
+            }
+            TranscriptEntry::Diff { diff, .. } => diff.len(),
+            TranscriptEntry::Compaction { summary, .. } => summary.len(),
+        }
+    }
+
+    /// The animation frame an entry's rendering depends on (zero if it is static).
+    fn entry_frame(entry: &TranscriptEntry, context: &RenderContext<'_>) -> u64 {
+        if is_animated(entry) { context.frame + 1 } else { 0 }
+    }
+
+    fn is_fresh(&self, index: usize, revision: u64, entry_frame: u64) -> bool {
+        self.entries.get(index).is_some_and(|cached| {
+            cached.generation == self.generation
+                && cached.revision == revision
+                && cached.frame == entry_frame
+        })
+    }
+
+    /// Wraps one entry for the current layout and caches the result.
+    fn refresh(
+        &mut self,
+        index: usize,
+        entry: &TranscriptEntry,
+        revision: u64,
+        context: &RenderContext<'_>,
+    ) {
+        let generation = self.generation;
+        let (lines, stream) = match entry {
+            TranscriptEntry::Message {
+                role: Role::Assistant,
+                text,
+                reasoning,
+                streaming: true,
+                ..
+            } if !text.is_empty() => {
+                // Reuse the finished part of the previous render of this message, if it
+                // was wrapped for this layout.
+                let previous = self.entries.get_mut(index).and_then(|cached| {
+                    if cached.generation != generation {
+                        return None;
+                    }
+                    let progress = cached.stream?;
+                    let lines = cached.lines.take()?;
+                    self.cached_lines -= lines.len();
+                    Some((progress, lines))
+                });
+                let reused = previous.as_ref().map_or(0, |(progress, _)| progress.text_bytes);
+                let (lines, progress) = render_streaming(text, reasoning, context, previous);
+                // A discarded cache re-parses everything; either way this is an upper
+                // bound on the Markdown parsed for this frame.
+                let parsed =
+                    if progress.text_bytes >= reused { text.len() - reused } else { text.len() };
+                self.stats.streamed_bytes_parsed += parsed as u64;
+                (lines, Some(progress))
+            }
+            _ => (render_entry(entry, context), None),
+        };
+        self.stats.entries_rendered += 1;
+        self.cached_lines += lines.len();
+        let cached = CachedEntry {
+            revision,
+            frame: Self::entry_frame(entry, context),
+            generation,
+            height: lines.len(),
+            lines: Some(lines),
+            stream,
+        };
+        if let Some(slot) = self.entries.get_mut(index) {
+            self.cached_lines -= slot.lines.as_ref().map_or(0, Vec::len);
+            *slot = cached;
+        }
+    }
+
+    /// Recomputes every entry's first line from the current heights. Returns the total.
+    fn layout(&mut self, transcript: &[TranscriptEntry]) -> usize {
+        self.tops.clear();
+        let mut total = 0;
+        for (index, cached) in self.entries.iter().enumerate() {
+            self.tops.push(total);
+            total += cached.height + Self::gap_after(transcript, index);
+        }
+        total
+    }
+
+    /// The entry whose lines (or trailing gap) contain transcript line `offset`.
+    fn entry_containing(&self, offset: usize) -> usize {
+        self.tops.partition_point(|top| *top <= offset).saturating_sub(1)
+    }
+
+    /// Where the viewport starts: at the end when following, at the anchored entry when
+    /// the user has not scrolled since the last frame, otherwise where the user put it.
+    fn viewport_offset(&self, follow: bool, requested: usize, max_offset: usize) -> usize {
+        if follow {
+            return max_offset;
+        }
+        let anchored = self.anchor.filter(|anchor| anchor.offset == requested).and_then(|anchor| {
+            let top = self.tops.get(anchor.entry)?;
+            let next = self.tops.get(anchor.entry + 1).copied().unwrap_or(usize::MAX);
+            Some((top + anchor.line).min(next.saturating_sub(1)))
+        });
+        anchored.unwrap_or(requested).min(max_offset)
+    }
+
     /// Draws the visible slice of the transcript into `area` and updates the scroll
     /// bounds in `state`.
     pub(crate) fn draw(&mut self, frame: &mut Frame, area: Rect, state: &mut AppState) {
         self.area = area;
         self.rows.clear();
         if area.width == 0 || area.height == 0 {
+            // Nothing can be wrapped for no width; whatever is stale waits for a size.
+            self.tops.clear();
+            self.pending = 0;
             return;
         }
         let scrollbar_width = usize::from(area.width > 8);
         let width = usize::from(area.width) - scrollbar_width;
         let height = usize::from(area.height);
         let key = ViewKey {
-            epoch: state.epoch(),
             width,
             theme: state.theme().name,
             show_thinking: state.shows_thinking(),
             expand_tools: state.expands_tools(),
         };
-        if self.key != Some(key) {
-            self.key = Some(key);
+        if self.epoch != Some(state.epoch()) {
+            // The transcript was rebuilt: cached entries no longer line up with it.
+            self.epoch = Some(state.epoch());
             self.entries.clear();
             self.cached_lines = 0;
+            self.anchor = None;
+        }
+        if self.key != Some(key) {
+            // Every entry is now stale, but keeps its old height until it is re-wrapped.
+            self.key = Some(key);
+            self.generation += 1;
         }
         let theme = state.theme().clone();
         let context = RenderContext {
@@ -571,119 +990,132 @@ impl TranscriptView {
             frame: state.animation_frame(),
             clock: state.clock(),
         };
+        let follow = state.scroll().is_following();
+        let requested = state.scroll().offset();
 
-        // Pass 1: bring every entry's height up to date. Only entries whose revision (or
-        // animation frame) changed are wrapped again.
         let transcript = state.transcript();
-        self.entries.truncate(transcript.len());
-        for (index, entry) in transcript.iter().enumerate() {
-            let revision = state.entry_revision(index);
-            let entry_frame = if is_animated(entry) { context.frame + 1 } else { 0 };
-            if self
-                .entries
-                .get(index)
-                .is_some_and(|cached| cached.revision == revision && cached.frame == entry_frame)
-            {
-                continue;
-            }
-            let (lines, stream) = match entry {
-                TranscriptEntry::Message {
-                    role: Role::Assistant,
-                    text,
-                    reasoning,
-                    streaming: true,
-                    ..
-                } if !text.is_empty() => {
-                    // Reuse the finished part of the previous render of this message.
-                    let previous = self.entries.get_mut(index).and_then(|cached| {
-                        let progress = cached.stream?;
-                        let lines = cached.lines.take()?;
-                        self.cached_lines -= lines.len();
-                        Some((progress, lines))
-                    });
-                    let reused = previous.as_ref().map_or(0, |(progress, _)| progress.text_bytes);
-                    let (lines, progress) = render_streaming(text, reasoning, &context, previous);
-                    // A discarded cache re-parses everything; either way this is an
-                    // upper bound on the Markdown parsed for this frame.
-                    let parsed = if progress.text_bytes >= reused {
-                        text.len() - reused
-                    } else {
-                        text.len()
-                    };
-                    self.stats.streamed_bytes_parsed += parsed as u64;
-                    (lines, Some(progress))
-                }
-                _ => (render_entry(entry, &context), None),
-            };
-            self.stats.entries_rendered += 1;
-            self.cached_lines += lines.len();
-            let cached = CachedEntry {
-                revision,
-                frame: entry_frame,
-                height: lines.len(),
-                lines: Some(lines),
-                stream,
-            };
-            if let Some(slot) = self.entries.get_mut(index) {
-                self.cached_lines -= slot.lines.as_ref().map_or(0, Vec::len);
-                *slot = cached;
-            } else {
-                self.entries.push(cached);
-            }
+        for removed in self.entries.drain(transcript.len().min(self.entries.len())..) {
+            self.cached_lines -= removed.lines.as_ref().map_or(0, Vec::len);
         }
-
+        for entry in &transcript[self.entries.len()..] {
+            self.entries.push(CachedEntry {
+                revision: 0,
+                frame: 0,
+                generation: 0,
+                height: Self::estimate_height(entry, width),
+                lines: None,
+                stream: None,
+            });
+        }
         if transcript.is_empty() {
+            self.tops.clear();
+            self.pending = 0;
+            self.anchor = None;
             state.scroll_mut().set_max_offset(0);
             self.draw_welcome(frame, area, &theme);
             return;
         }
 
-        let total: usize = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(index, cached)| cached.height + Self::gap_after(transcript, index))
-            .sum();
-        let max_offset = total.saturating_sub(height);
-        let transcript_len = transcript.len();
+        // Step 1: make what is on screen exact. Wrapping a stale entry can change its
+        // height and so what is on screen, so repeat until the viewport is stable.
+        let mut offset;
+        let mut max_offset;
+        let mut passes = 0;
+        loop {
+            let total = self.layout(transcript);
+            max_offset = total.saturating_sub(height);
+            offset = self.viewport_offset(follow, requested, max_offset);
+            let mut changed = false;
+            let mut index = self.entry_containing(offset);
+            while index < transcript.len() && self.tops[index] < offset + height {
+                let revision = state.entry_revision(index);
+                let entry = &transcript[index];
+                if !self.is_fresh(index, revision, Self::entry_frame(entry, &context)) {
+                    self.refresh(index, entry, revision, &context);
+                    changed = true;
+                }
+                index += 1;
+            }
+            passes += 1;
+            if !changed || passes >= MAX_VIEWPORT_PASSES {
+                break;
+            }
+        }
+        // From here on the viewport is pinned to an entry, not to a line number, so
+        // re-wrapping entries above it cannot move what is shown.
+        let first = self.entry_containing(offset);
+        let pinned = Anchor { entry: first, line: offset - self.tops[first], offset: requested };
+        if !follow {
+            self.anchor = Some(pinned);
+        }
+
+        // Step 2: bring a bounded number of off-screen entries up to date, newest
+        // first. The rest keep their old heights and are counted as pending.
+        let mut entries_left = SETTLE_ENTRIES_PER_FRAME;
+        let mut bytes_left = SETTLE_BYTES_PER_FRAME;
+        let mut settled_any = false;
+        self.pending = 0;
+        for index in (0..transcript.len()).rev() {
+            let revision = state.entry_revision(index);
+            let entry = &transcript[index];
+            if self.is_fresh(index, revision, Self::entry_frame(entry, &context)) {
+                continue;
+            }
+            if entries_left == 0 || bytes_left == 0 {
+                self.pending += 1;
+                continue;
+            }
+            self.refresh(index, entry, revision, &context);
+            entries_left -= 1;
+            bytes_left = bytes_left.saturating_sub(Self::weight(entry));
+            settled_any = true;
+        }
+        if settled_any {
+            let total = self.layout(transcript);
+            max_offset = total.saturating_sub(height);
+            offset = self.viewport_offset(follow, requested, max_offset);
+        }
+
         state.scroll_mut().set_max_offset(max_offset);
-        let offset = state.scroll().offset();
+        if !follow {
+            state.scroll_mut().reposition(offset);
+        }
+        self.anchor = (!follow).then(|| {
+            let entry = self.entry_containing(offset);
+            Anchor { entry, line: offset - self.tops[entry], offset: state.scroll().offset() }
+        });
         let transcript = state.transcript();
 
-        // Pass 2: copy only the lines inside the viewport.
+        // Step 3: copy only the lines inside the viewport.
         let mut visible: Vec<Line<'static>> = Vec::with_capacity(height);
-        let mut top = 0;
-        let (mut first_visible, mut last_visible) = (usize::MAX, 0);
-        for index in 0..transcript_len {
-            let entry_height = self.entries[index].height;
-            let bottom = top + entry_height + Self::gap_after(transcript, index);
-            if bottom > offset && top < offset + height {
-                first_visible = first_visible.min(index);
-                last_visible = index;
-                if self.entries[index].lines.is_none() {
-                    let lines = render_entry(&transcript[index], &context);
-                    self.stats.entries_rendered += 1;
-                    self.cached_lines += lines.len();
-                    self.entries[index].height = lines.len();
-                    self.entries[index].lines = Some(lines);
-                }
-                let lines = self.entries[index].lines.as_deref().unwrap_or(&[]);
-                let skip = offset.saturating_sub(top);
-                for line in lines.iter().skip(skip) {
-                    if visible.len() == height {
-                        break;
-                    }
-                    visible.push(line.clone());
-                    self.rows.push(Some(index));
-                }
-                if skip <= lines.len() && visible.len() < height && bottom > top + lines.len() {
-                    visible.push(Line::default());
-                    self.rows.push(None);
-                }
-            }
-            top = bottom;
+        let first_visible = self.entry_containing(offset);
+        let mut last_visible = first_visible;
+        for index in first_visible..transcript.len() {
+            let top = self.tops[index];
             if top >= offset + height {
                 break;
+            }
+            last_visible = index;
+            let revision = state.entry_revision(index);
+            let stale =
+                !self.is_fresh(index, revision, Self::entry_frame(&transcript[index], &context));
+            if stale || self.entries[index].lines.is_none() {
+                // Evicted lines, or an entry the bounded passes above did not reach.
+                self.refresh(index, &transcript[index], revision, &context);
+            }
+            let gap = Self::gap_after(transcript, index);
+            let lines = self.entries[index].lines.as_deref().unwrap_or(&[]);
+            let skip = offset.saturating_sub(top);
+            for line in lines.iter().skip(skip) {
+                if visible.len() == height {
+                    break;
+                }
+                visible.push(line.clone());
+                self.rows.push(Some(index));
+            }
+            if gap > 0 && skip <= lines.len() && visible.len() < height {
+                visible.push(Line::default());
+                self.rows.push(None);
             }
         }
         self.stats.lines_drawn += visible.len() as u64;
@@ -695,6 +1127,8 @@ impl TranscriptView {
                     && let Some(lines) = cached.lines.take()
                 {
                     self.cached_lines -= lines.len();
+                    // Without its lines a streaming entry cannot be continued from.
+                    cached.stream = None;
                 }
             }
         }
@@ -736,7 +1170,11 @@ impl TranscriptView {
             ]),
             Line::default(),
             Line::styled("  Ask for a change, a review, or an explanation.", theme.text),
-            Line::styled("  /  commands    @  attach a file path    ?  /help for keys", theme.dim),
+            Line::styled("  /  commands    @  attach a file path    ?  keys and help", theme.dim),
+            Line::styled(
+                "  Shift+Tab cycles the permission mode: plan, ask, accept-edits, auto.",
+                theme.dim,
+            ),
             Line::styled("  Shift+Enter (or Alt+Enter, Ctrl+J) inserts a new line.", theme.dim),
         ];
         frame.render_widget(Paragraph::new(lines), area);
@@ -781,6 +1219,7 @@ mod tests {
             truncated: false,
             started_at: Duration::from_millis(8_800),
             expanded: false,
+            report: None,
         }
     }
 
@@ -842,6 +1281,158 @@ mod tests {
         );
     }
 
+    fn task(state: ToolState, output: &str, report: Option<crate::TaskReport>) -> ToolStatus {
+        let mut status = tool(
+            "task",
+            json!({
+                "agent": "explore",
+                "description": "Find the parser bug",
+                "prompt": "Look through src/parse.rs\nand report where ranges are built.",
+            }),
+            state,
+            output,
+        );
+        status.report = report;
+        status
+    }
+
+    fn report(steps: u64, reason: harness_core::FinishReason) -> crate::TaskReport {
+        crate::TaskReport {
+            agent: "explore".into(),
+            steps,
+            usage: harness_core::Usage {
+                input_tokens: 12_345,
+                output_tokens: 950,
+                ..harness_core::Usage::default()
+            },
+            finish_reason: Some(reason),
+        }
+    }
+
+    #[test]
+    fn sub_agent_cards_show_who_is_working_on_what_and_for_how_long() {
+        let theme = Theme::default();
+        let context = context(&theme, 70);
+        let running = task(ToolState::Running, "", None);
+        let lines = render_entry(&TranscriptEntry::Tool(running.clone()), &context);
+        assert_eq!(
+            lines.iter().map(line_text).collect::<Vec<_>>(),
+            ["◈ explore Find the parser bug  ⠋ 1.2s"]
+        );
+        assert_eq!(lines[0].spans[1].style, theme.accent, "the agent name stands out");
+        assert!(is_animated(&TranscriptEntry::Tool(running.clone())));
+
+        // Expanding a card that has no report yet shows what was asked.
+        let expanded = RenderContext { expand_tools: true, ..context };
+        assert_eq!(
+            rendered(&TranscriptEntry::Tool(running), &expanded)[1..],
+            ["  │ Look through src/parse.rs and report where ranges are built."]
+        );
+
+        let cancelled = task(ToolState::Cancelled, "", None);
+        assert_eq!(
+            rendered(&TranscriptEntry::Tool(cancelled), &context),
+            ["◈ explore Find the parser bug  ⊘ cancelled"]
+        );
+    }
+
+    #[test]
+    fn finished_sub_agents_report_in_markdown_with_steps_and_tokens() {
+        let theme = Theme::default();
+        let context = context(&theme, 70);
+        let output = "The bug is in **`parse_range`**:\n\n- the end bound is inclusive\n- `len + 1` overshoots";
+        let done = task(
+            ToolState::Succeeded,
+            output,
+            Some(report(7, harness_core::FinishReason::Completed)),
+        );
+        let lines = render_entry(&TranscriptEntry::Tool(done), &context);
+        let text: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            text,
+            [
+                "◈ explore Find the parser bug  ✓ 17ms · 7 steps · ↑12.3k ↓950",
+                "  │ The bug is in parse_range:",
+                "  │ ",
+                "  │ • the end bound is inclusive",
+                "  │ • len + 1 overshoots",
+            ]
+        );
+        assert!(
+            lines[1].spans.iter().any(|span| span.style.bg == theme.inline_code.bg
+                && span.content.contains("parse_range")),
+            "the report is rendered, not shown as source"
+        );
+
+        // A long report is previewed; expanding shows all of it.
+        let long: String = (1..=30).map(|n| format!("Finding {n}.\n\n")).collect();
+        let mut card = task(
+            ToolState::Succeeded,
+            &long,
+            Some(report(1, harness_core::FinishReason::MaxSteps)),
+        );
+        let collapsed = rendered(&TranscriptEntry::Tool(card.clone()), &context);
+        assert!(
+            collapsed[0].ends_with("· 1 step · ↑12.3k ↓950 · hit step limit"),
+            "{collapsed:#?}"
+        );
+        assert_eq!(collapsed.len(), 1 + PREVIEW_REPORT_LINES + 1);
+        assert_eq!(collapsed.last().unwrap(), "    … +51 lines (ctrl+o or click to expand)");
+        card.expanded = true;
+        let expanded = rendered(&TranscriptEntry::Tool(card), &context);
+        assert_eq!(expanded.len(), 1 + 59);
+        assert_eq!(expanded.last().unwrap(), "  │ Finding 30.");
+
+        // A failure shows the error as plain text, never as Markdown or escapes.
+        let failed = task(ToolState::Failed, "the sub-agent failed: **boom** \u{1b}[2J", None);
+        let lines = render_entry(&TranscriptEntry::Tool(failed), &context);
+        assert_eq!(line_text(&lines[0]), "◈ explore Find the parser bug  ✗ failed · 17ms");
+        assert_eq!(line_text(&lines[1]), "  │ the sub-agent failed: **boom**");
+        assert_eq!(lines[1].spans[1].style, theme.tool_error);
+    }
+
+    #[test]
+    fn sub_agent_cards_fit_any_width_and_survive_missing_arguments() {
+        let theme = Theme::default();
+        let bare = ToolStatus {
+            arguments: json!(null),
+            ..task(
+                ToolState::Succeeded,
+                "done",
+                Some(report(2, harness_core::FinishReason::Completed)),
+            )
+        };
+        assert_eq!(
+            rendered(&TranscriptEntry::Tool(bare), &context(&theme, 60)),
+            ["◈ explore  ✓ 17ms · 2 steps · ↑12.3k ↓950", "  │ done",]
+        );
+        let unnamed = ToolStatus { arguments: json!({}), ..task(ToolState::Running, "", None) };
+        assert_eq!(
+            rendered(&TranscriptEntry::Tool(unnamed), &context(&theme, 60)),
+            ["◈ agent  ⠋ 1.2s"]
+        );
+        let long =
+            "界 wide | table |\n|---|---|\n| a | b |\n\n```\ncode that is quite long indeed\n```";
+        let card = task(
+            ToolState::Succeeded,
+            long,
+            Some(report(3, harness_core::FinishReason::Completed)),
+        );
+        for width in 1..60 {
+            for line in render_entry(&TranscriptEntry::Tool(card.clone()), &context(&theme, width))
+            {
+                // Below this a Markdown table cannot shrink any further.
+                if width >= 16 {
+                    assert!(
+                        text::spans_width(&line.spans) <= width,
+                        "{width}: {:?}",
+                        line_text(&line)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn output_previews_collapse_and_expand() {
         let theme = Theme::default();
@@ -852,7 +1443,7 @@ mod tests {
         let collapsed = rendered(&TranscriptEntry::Tool(status.clone()), &context(&theme, 60));
         assert_eq!(collapsed.len(), 1 + PREVIEW_LINES + 1);
         assert_eq!(collapsed[1], "  ⎿ line 1");
-        assert_eq!(collapsed[5], "    … +6 lines (ctrl+o or click to expand) · output truncated");
+        assert_eq!(collapsed[5], "    … +6 lines (ctrl+o or click to expand) · truncated");
 
         status.expanded = true;
         let expanded = rendered(&TranscriptEntry::Tool(status.clone()), &context(&theme, 60));
@@ -862,6 +1453,94 @@ mod tests {
         status.expanded = false;
         let global = RenderContext { expand_tools: true, ..context(&theme, 60) };
         assert_eq!(rendered(&TranscriptEntry::Tool(status), &global).len(), 12);
+    }
+
+    #[test]
+    fn a_megabyte_single_line_of_output_stays_a_small_card() {
+        let theme = Theme::default();
+        let context = context(&theme, 80);
+        let blob = "x".repeat(1024 * 1024);
+        let mut card = tool(
+            "run_command",
+            json!({"command": "cat", "args": ["min.js"]}),
+            ToolState::Succeeded,
+            &blob,
+        );
+        let collapsed = render_entry(&TranscriptEntry::Tool(card.clone()), &context);
+        assert_eq!(collapsed.len(), 1 + PREVIEW_ROWS_PER_LINE, "one line of output, three rows");
+        let last = line_text(collapsed.last().unwrap());
+        assert!(last.ends_with("more characters on this line"), "{last}");
+        assert!(last.contains("+1048"), "the note says how much is hidden: {last}");
+        card.expanded = true;
+        let expanded = render_entry(&TranscriptEntry::Tool(card), &context);
+        assert_eq!(expanded.len(), 1 + EXPANDED_ROWS_PER_LINE, "expanding shows more, not all");
+        for line in collapsed.iter().chain(&expanded) {
+            assert!(text::spans_width(&line.spans) <= 80, "{:?}", line_text(line));
+        }
+
+        // The same for escapes, tabs and wide characters, which change the length.
+        let noisy = "\u{1b}[31m界\tz\u{1b}]0;t\u{7}".repeat(60_000);
+        let card = tool("run_command", json!({"command": "x"}), ToolState::Failed, &noisy);
+        let lines = render_entry(&TranscriptEntry::Tool(card), &context);
+        assert_eq!(lines.len(), 1 + PREVIEW_ROWS_PER_LINE);
+        let text: String = lines.iter().map(line_text).collect();
+        assert!(!text.contains('\u{1b}') && !text.contains("[31m") && !text.contains("0;t"));
+        assert!(text.contains("界    z界    z"));
+
+        // Many long lines: the line limit and the per-line limit both apply.
+        let many: String = (0..50).map(|n| format!("{n}{}\n", "y".repeat(5_000))).collect();
+        let card = tool("run_command", json!({"command": "x"}), ToolState::Succeeded, &many);
+        let lines = render_entry(&TranscriptEntry::Tool(card), &context);
+        assert_eq!(lines.len(), 1 + PREVIEW_LINES * PREVIEW_ROWS_PER_LINE + 1);
+        assert!(line_text(lines.last().unwrap()).contains("+46 lines"));
+    }
+
+    #[test]
+    fn a_megabyte_single_line_in_an_edit_stays_a_small_diff() {
+        let theme = Theme::default();
+        let context = context(&theme, 80);
+        let blob = "界".repeat(400_000);
+        let write = tool(
+            "write_file",
+            json!({"path": "dist/bundle.js", "content": blob.clone()}),
+            ToolState::Succeeded,
+            "",
+        );
+        let lines = render_entry(&TranscriptEntry::Tool(write.clone()), &context);
+        assert_eq!(line_text(&lines[0]), "✎ write_file dist/bundle.js (1 line)  +1 −0  ✓ 17ms");
+        assert_eq!(lines.len(), 1 + PREVIEW_ROWS_PER_LINE);
+        let last = line_text(lines.last().unwrap());
+        assert!(last.trim_end().ends_with("more characters on this line"), "{last}");
+        let expanded = RenderContext { expand_tools: true, ..context };
+        assert_eq!(
+            render_entry(&TranscriptEntry::Tool(write), &expanded).len(),
+            1 + EXPANDED_ROWS_PER_LINE
+        );
+
+        let edit = tool(
+            "edit_file",
+            json!({"path": "a", "old_string": blob.clone(), "new_string": format!("{blob}!")}),
+            ToolState::Succeeded,
+            "",
+        );
+        let lines = render_entry(&TranscriptEntry::Tool(edit), &context);
+        assert_eq!(lines.len(), 1 + 2 * PREVIEW_ROWS_PER_LINE, "one removed and one added line");
+        for line in &lines {
+            assert!(text::spans_width(&line.spans) <= 80);
+        }
+        let diff = TranscriptEntry::Diff { title: "t".into(), diff: format!("+{blob}\n-short") };
+        assert_eq!(render_entry(&diff, &context).len(), 1 + PREVIEW_ROWS_PER_LINE + 1);
+        assert_eq!(render_entry(&diff, &expanded).len(), 1 + EXPANDED_ROWS_PER_LINE + 1);
+
+        // The summary line of a call with huge arguments is bounded too.
+        let command = tool(
+            "run_command",
+            json!({"command": "x".repeat(1024 * 1024)}),
+            ToolState::Running,
+            "",
+        );
+        let header = line_text(&render_entry(&TranscriptEntry::Tool(command), &context)[0]);
+        assert!(text::display_width(&header) <= 80 && header.contains('…'), "{header}");
     }
 
     #[test]
@@ -970,7 +1649,7 @@ mod tests {
         assert_eq!(rendered(&user, &context), ["❯ please fix the", "  parser bug"]);
         let notice =
             TranscriptEntry::Notice { level: NoticeLevel::Error, text: "boom \u{1b}[31m".into() };
-        assert_eq!(rendered(&notice, &context), ["✗ boom [31m"]);
+        assert_eq!(rendered(&notice, &context), ["✗ boom"]);
         let diff = TranscriptEntry::Diff {
             title: "uncommitted changes".into(),
             diff: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new".into(),
@@ -978,6 +1657,67 @@ mod tests {
         let text = rendered(&diff, &RenderContext { width: 50, ..context });
         assert_eq!(text[0], "± uncommitted changes  +1 −1");
         assert_eq!(text[4].trim_end(), "    -old");
+    }
+
+    #[test]
+    fn a_compaction_is_a_slim_divider_that_expands_to_its_summary() {
+        let theme = Theme::default();
+        let entry = |expanded| TranscriptEntry::Compaction {
+            summary: "## 1. User goals\n\nShip the **parser** fix.".into(),
+            detail: "42 earlier messages summarised (about 90000 → 1200 tokens)".into(),
+            expanded,
+        };
+        let collapsed = render_entry(&entry(false), &context(&theme, 100));
+        let text: Vec<String> = collapsed.iter().map(line_text).collect();
+        assert_eq!(text.len(), 1, "the summary is not shown as a huge message");
+        assert!(
+            text[0].starts_with(
+                "── context compacted · 42 earlier messages summarised (about 90000 → 1200 tokens) · click to read ─"
+            ),
+            "{text:?}"
+        );
+        assert_eq!(text::display_width(&text[0]), 100, "the rule spans the width");
+        assert!(collapsed[0].spans.iter().all(|span| span.style != theme.text));
+
+        let expanded = rendered(&entry(true), &context(&theme, 60));
+        assert!(!expanded[0].contains("click to read"));
+        assert_eq!(expanded[1..], ["│ 1. User goals", "│ ", "│ Ship the parser fix."]);
+        let global = RenderContext { expand_tools: true, ..context(&theme, 60) };
+        assert_eq!(rendered(&entry(false), &global).len(), 4);
+
+        // Without a summary there is nothing to expand, and the label yields to width.
+        let bare = TranscriptEntry::Compaction {
+            summary: String::new(),
+            detail: String::new(),
+            expanded: true,
+        };
+        assert_eq!(rendered(&bare, &context(&theme, 24)), ["── context compacted ───"]);
+        for width in 1..40 {
+            for line in render_entry(&entry(true), &context(&theme, width)) {
+                assert!(text::spans_width(&line.spans) <= width.max(3), "{width}");
+            }
+        }
+    }
+
+    #[test]
+    fn hook_notes_are_dim_labelled_and_previewed() {
+        let theme = Theme::default();
+        let note = |text: &str, expanded| TranscriptEntry::HookNote { text: text.into(), expanded };
+        let lines = render_entry(&note("Run cargo fmt \u{1b}[31mnow", false), &context(&theme, 40));
+        assert_eq!(line_text(&lines[0]), "⚑ hook Run cargo fmt now");
+        assert_eq!(lines[0].spans[1].style, theme.dim, "not styled as a user prompt");
+
+        let long: String = (1..=10).map(|n| format!("rule {n}\n")).collect();
+        let collapsed = rendered(&note(&long, false), &context(&theme, 60));
+        assert_eq!(collapsed.len(), PREVIEW_LINES + 1);
+        assert_eq!(collapsed[1], "       rule 2");
+        assert_eq!(collapsed[4], "    … +6 lines (ctrl+o or click to expand)");
+        assert_eq!(rendered(&note(&long, true), &context(&theme, 60)).len(), 10);
+        for width in 1..30 {
+            for line in render_entry(&note(&long, true), &context(&theme, width)) {
+                assert!(text::spans_width(&line.spans) <= width.max(3), "{width}");
+            }
+        }
     }
 
     #[test]
@@ -1063,6 +1803,178 @@ mod tests {
         terminal.draw(|frame| view.draw(frame, frame.area(), state)).unwrap();
     }
 
+    /// Draws until no entry is waiting to be re-wrapped; returns the frames it took.
+    fn settle(
+        terminal: &mut Terminal<TestBackend>,
+        view: &mut TranscriptView,
+        state: &mut AppState,
+    ) -> usize {
+        let mut frames = 0;
+        while view.is_settling() {
+            draw(terminal, view, state);
+            frames += 1;
+            assert!(frames < 500, "the view never settles");
+        }
+        frames
+    }
+
+    /// The screen a brand-new, fully settled view shows for `state` at this size.
+    fn reference(state: &mut AppState, width: u16, height: u16) -> (Vec<String>, usize) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut view = TranscriptView::new();
+        let mut copy = state.clone();
+        draw(&mut terminal, &mut view, &mut copy);
+        settle(&mut terminal, &mut view, &mut copy);
+        draw(&mut terminal, &mut view, &mut copy);
+        (buffer_text(&terminal), copy.scroll().max_offset())
+    }
+
+    #[test]
+    fn a_resize_storm_wraps_a_bounded_amount_per_frame_and_stays_exact_on_screen() {
+        let (_, mut state) = long_session(12_000);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut view = TranscriptView::new();
+        draw(&mut terminal, &mut view, &mut state);
+        settle(&mut terminal, &mut view, &mut state);
+
+        // Sixty resizes, one frame each: the terminal is being dragged.
+        let sizes = (0..60u16).map(|step| (40 + (step * 37) % 90, 8 + (step * 11) % 40));
+        for (step, (width, height)) in sizes.enumerate() {
+            terminal.backend_mut().resize(width, height);
+            let before = view.stats();
+            draw(&mut terminal, &mut view, &mut state);
+            let after = view.stats();
+            assert!(
+                after.entries_rendered - before.entries_rendered
+                    <= (SETTLE_ENTRIES_PER_FRAME + usize::from(height)) as u64,
+                "{width}x{height}: one frame re-wrapped {} entries",
+                after.entries_rendered - before.entries_rendered
+            );
+            assert!(after.lines_drawn - before.lines_drawn <= u64::from(height));
+            assert!(view.is_settling(), "12,000 entries cannot be re-wrapped in one frame");
+            assert!(state.scroll().is_following());
+            // What is on screen is exact even though most heights are still stale.
+            let screen = buffer_text(&terminal);
+            assert_eq!(screen[usize::from(height) - 1], "  closing line 11999", "{width}x{height}");
+            // Checking against a freshly settled view is slow; sample the storm.
+            if step % 10 == 0 {
+                assert_eq!(screen, reference(&mut state, width, height).0, "{width}x{height}");
+            }
+        }
+
+        // When the dragging stops the rest catches up in the background.
+        terminal.backend_mut().resize(72, 24);
+        draw(&mut terminal, &mut view, &mut state);
+        let frames = settle(&mut terminal, &mut view, &mut state);
+        assert!((10..=14).contains(&frames), "{frames} frames for 12,000 entries");
+        draw(&mut terminal, &mut view, &mut state);
+        let (screen, max_offset) = reference(&mut state, 72, 24);
+        assert_eq!(buffer_text(&terminal), screen);
+        assert_eq!(state.scroll().max_offset(), max_offset, "the scroll bounds are exact again");
+        assert!(view.cached_lines <= MAX_CACHED_LINES + 24 * 7);
+    }
+
+    #[test]
+    fn a_scrolled_up_view_stays_on_the_same_entry_while_the_rest_is_rewrapped() {
+        let session = Session::new("/workspace".into(), "mock");
+        let mut state = AppState::new(&session);
+        for index in 0..4_000u64 {
+            // Long enough to wrap differently at every width.
+            let text = format!("entry {index} {}", "lorem ipsum dolor sit amet ".repeat(8));
+            state.apply(Event::new(session.id, index + 1, EventKind::Message(Message::user(text))));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let mut view = TranscriptView::new();
+        draw(&mut terminal, &mut view, &mut state);
+        settle(&mut terminal, &mut view, &mut state);
+        // Put entry 1,000 at the top of the viewport.
+        state.scroll_mut().set_offset(view.entry_top(1_000).unwrap());
+        draw(&mut terminal, &mut view, &mut state);
+        assert!(buffer_text(&terminal)[0].starts_with("❯ entry 1000 lorem"));
+
+        for width in [60, 33, 140, 81, 47] {
+            terminal.backend_mut().resize(width, 20);
+            loop {
+                draw(&mut terminal, &mut view, &mut state);
+                let top = buffer_text(&terminal)[0].clone();
+                assert!(top.starts_with("❯ entry 1000 lorem"), "width {width}: {top:?}");
+                assert!(!state.scroll().is_following());
+                if !view.is_settling() {
+                    break;
+                }
+            }
+            assert_eq!(state.scroll().offset(), view.entry_top(1_000).unwrap());
+        }
+
+        // Scrolling still moves by lines from wherever the view now is.
+        let anchored = state.scroll().offset();
+        state.scroll_mut().down(2);
+        draw(&mut terminal, &mut view, &mut state);
+        assert_eq!(state.scroll().offset(), anchored + 2);
+        assert!(buffer_text(&terminal)[0].starts_with("  "), "two lines into entry 1000");
+        state.scroll_mut().up(3);
+        draw(&mut terminal, &mut view, &mut state);
+        assert!(buffer_text(&terminal)[1].starts_with("❯ entry 1000 lorem"), "the gap, then it");
+
+        // A line inside an entry stays inside it when the entry gets shorter.
+        state.scroll_mut().set_offset(view.entry_top(2_000).unwrap() + 4);
+        draw(&mut terminal, &mut view, &mut state);
+        terminal.backend_mut().resize(200, 20);
+        draw(&mut terminal, &mut view, &mut state);
+        settle(&mut terminal, &mut view, &mut state);
+        let offset = state.scroll().offset();
+        let (top, next) = (view.entry_top(2_000).unwrap(), view.entry_top(2_001).unwrap());
+        assert!((top..next).contains(&offset), "{top} <= {offset} < {next}");
+    }
+
+    #[test]
+    fn a_fifty_thousand_entry_transcript_opens_scrolls_and_resizes_within_a_budget() {
+        let (session, mut state) = long_session(50_000);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut view = TranscriptView::new();
+        let per_frame = (SETTLE_ENTRIES_PER_FRAME + 40) as u64;
+
+        // Opening it shows the end at once and wraps the rest a batch at a time.
+        draw(&mut terminal, &mut view, &mut state);
+        assert!(view.stats().entries_rendered <= per_frame);
+        assert_eq!(buffer_text(&terminal)[39], "  closing line 49999");
+
+        // Jumping to the top before it has settled shows the true beginning.
+        state.scroll_mut().top();
+        let before = view.stats().entries_rendered;
+        draw(&mut terminal, &mut view, &mut state);
+        assert!(view.stats().entries_rendered - before <= per_frame);
+        assert_eq!(buffer_text(&terminal)[0], "❯ message 0");
+        assert_eq!(buffer_text(&terminal)[7], "❯ message 1");
+
+        let frames = settle(&mut terminal, &mut view, &mut state);
+        assert!((45..=52).contains(&frames), "{frames} frames to wrap 50,000 entries");
+        assert_eq!(view.stats().entries_rendered, 50_000, "each entry was wrapped once");
+        assert_eq!(state.scroll().max_offset(), 50_000 * 7 - 1 - 40);
+        assert!(view.cached_lines <= MAX_CACHED_LINES + 40 * 7, "memory stays bounded");
+
+        // A settled transcript costs nothing to redraw, and new output only itself.
+        let before = view.stats();
+        draw(&mut terminal, &mut view, &mut state);
+        assert_eq!(view.stats().entries_rendered, before.entries_rendered);
+        state.scroll_mut().bottom();
+        state.apply(Event::new(session.id, 60_000, EventKind::Message(Message::user("newest"))));
+        draw(&mut terminal, &mut view, &mut state);
+        assert!(view.stats().entries_rendered - before.entries_rendered <= 8);
+        assert_eq!(buffer_text(&terminal)[39], "❯ newest");
+        assert!(!view.is_settling());
+
+        // Shrinking to nothing and back loses nothing and never panics.
+        for (width, height) in [(0, 0), (1, 1), (0, 40), (120, 0), (9, 3), (120, 40)] {
+            terminal.backend_mut().resize(width, height);
+            draw(&mut terminal, &mut view, &mut state);
+        }
+        assert_eq!(buffer_text(&terminal)[39], "❯ newest");
+        assert!(state.scroll().is_following());
+        settle(&mut terminal, &mut view, &mut state);
+        assert_eq!(state.scroll().max_offset(), 50_000 * 7 + 1 - 40);
+    }
+
     #[test]
     fn render_work_is_bounded_by_changes_and_the_viewport_for_long_transcripts() {
         // 2,500 entries of seven lines (six plus a gap): a 17,500-line transcript.
@@ -1071,9 +1983,17 @@ mod tests {
         let mut view = TranscriptView::new();
 
         draw(&mut terminal, &mut view, &mut state);
-        assert_eq!(view.stats().entries_rendered, 2_500, "the first frame wraps each entry once");
-        assert!(state.scroll().max_offset() >= 17_000);
-        assert!(view.stats().lines_drawn <= 30, "only the viewport is copied");
+        assert!(
+            view.stats().entries_rendered <= (SETTLE_ENTRIES_PER_FRAME + 30) as u64,
+            "the first frame wraps the viewport and a bounded batch: {:?}",
+            view.stats()
+        );
+        assert!(view.is_settling(), "the rest is wrapped over the next frames");
+        assert_eq!(buffer_text(&terminal)[29], "  closing line 2499", "the viewport is exact");
+        assert_eq!(settle(&mut terminal, &mut view, &mut state), 2);
+        assert_eq!(view.stats().entries_rendered, 2_500, "each entry is wrapped exactly once");
+        assert_eq!(state.scroll().max_offset(), 2_500 * 7 - 1 - 30);
+        assert!(view.stats().lines_drawn <= 3 * 30, "only the viewport is copied");
         assert!(view.cached_lines <= MAX_CACHED_LINES, "off-screen lines are evicted");
 
         let before = view.stats();

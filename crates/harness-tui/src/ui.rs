@@ -11,7 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     APPROVAL_OPTIONS, AppState, ApprovalModal, COMMANDS, CompletionKind, InputState, Overlay,
-    RunState, SessionPicker, Theme, TranscriptView, diff,
+    RunState, SessionPicker, Theme, TodoEntry, TodoState, TranscriptView, diff, keymap,
     text::{self, display_width, wrap_spans},
     tools,
     transcript::SPINNER,
@@ -19,29 +19,10 @@ use crate::{
 
 /// Rows the editor may occupy before it scrolls.
 const MAX_INPUT_ROWS: usize = 8;
+/// Tasks listed in the expanded task panel; the rest are counted.
+const MAX_TODO_ROWS: usize = 6;
 /// Rows of a completion popup.
 const MAX_POPUP_ROWS: usize = 8;
-
-/// Key bindings shown by `/help`, as (keys, action).
-pub(crate) const KEY_HELP: &[(&str, &str)] = &[
-    ("Enter", "send (queues while a run is active)"),
-    ("Shift+Enter  Alt+Enter  Ctrl+J", "new line"),
-    ("Esc", "interrupt run / close popup / clear input"),
-    ("Ctrl+C", "interrupt run; press again to quit"),
-    ("Ctrl+D", "quit when the input is empty"),
-    ("Up  Down", "move between lines; prompt history"),
-    ("Ctrl+A  Ctrl+E  Home  End", "start / end of line"),
-    ("Alt+B  Alt+F  Ctrl+Left  Ctrl+Right", "previous / next word"),
-    ("Ctrl+K  Ctrl+U  Ctrl+W  Alt+D", "kill to end / to start / word back / word forward"),
-    ("Ctrl+Y", "yank the last kill"),
-    ("Tab", "accept the highlighted completion"),
-    ("PageUp  PageDown  mouse wheel", "scroll the transcript"),
-    ("Ctrl+Home  Ctrl+End", "jump to the top / follow the end"),
-    ("Ctrl+O", "expand or collapse tool output (or click a card)"),
-    ("Ctrl+T", "show or hide thinking"),
-    ("Ctrl+L", "redraw the screen"),
-    ("Ctrl+Z", "suspend to the shell"),
-];
 
 /// Draws one frame of the whole interface into `frame`.
 ///
@@ -59,13 +40,21 @@ pub fn draw(
     let theme = state.theme().clone();
     let bordered = area.height >= 8 && area.width >= 20;
     let text_width = usize::from(area.width).saturating_sub(if bordered { 4 } else { 2 }).max(1);
-    let layout = layout_input(state.input(), text_width);
+    // During a history search the editor previews the match instead of the draft.
+    let preview = state.history_search_preview().map(|preview| {
+        let mut shown = InputState::default();
+        shown.set(preview);
+        shown
+    });
+    let layout = layout_input(preview.as_ref().unwrap_or(state.input()), text_width);
     let max_rows = MAX_INPUT_ROWS.min(usize::from(area.height) / 3).max(1);
     let input_height = if bordered { layout.rows.len().min(max_rows) as u16 + 2 } else { 1 };
     let status_height = u16::from(area.height >= 4);
     let queue_height = if area.height >= 12 { state.queued().len().min(3) as u16 } else { 0 };
+    let todo_height = todo_panel_height(state, area.height);
     let areas = Layout::vertical([
         Constraint::Min(0),
+        Constraint::Length(todo_height),
         Constraint::Length(queue_height),
         Constraint::Length(input_height),
         Constraint::Length(status_height),
@@ -73,22 +62,27 @@ pub fn draw(
     .split(area);
 
     view.draw(frame, areas[0], state);
-    draw_queue(frame, areas[1], state, &theme);
-    let cursor = draw_input(frame, areas[2], state, &layout, bordered, &theme);
-    draw_status(frame, areas[3], state, &theme);
-    draw_completion(frame, area, areas[2], state, &theme);
+    draw_todos(frame, areas[1], state, &theme);
+    state.set_todo_rows(areas[1].y, areas[1].height);
+    draw_queue(frame, areas[2], state, &theme);
+    let cursor = draw_input(frame, areas[3], state, &layout, bordered, &theme);
+    draw_status(frame, areas[4], state, &theme);
+    draw_completion(frame, area, areas[3], state, &theme);
 
     let modal_cursor = if let Some(modal) = state.approval() {
         Some(draw_approval(frame, area, modal, &theme))
     } else {
         match state.overlay() {
             Overlay::None => None,
-            Overlay::Help => {
-                draw_help(frame, area, &theme);
-                Some(None)
-            }
+            Overlay::Help => None,
             Overlay::Sessions(picker) => Some(draw_sessions(frame, area, picker, &theme)),
         }
+    };
+    let modal_cursor = if state.approval().is_none() && *state.overlay() == Overlay::Help {
+        draw_help(frame, area, state, &theme);
+        Some(None)
+    } else {
+        modal_cursor
     };
     // A modal owns the cursor (or hides it); otherwise it sits in the editor.
     let position = modal_cursor.unwrap_or(cursor).filter(|position| area.contains(*position))?;
@@ -140,6 +134,119 @@ pub(crate) fn layout_input(input: &InputState, width: usize) -> InputLayout {
     InputLayout { rows, cursor: position }
 }
 
+/// Rows the task panel takes: none without tasks or on a tiny screen, one when
+/// collapsed or finished, otherwise a header plus up to [`MAX_TODO_ROWS`] tasks.
+fn todo_panel_height(state: &AppState, screen_height: u16) -> u16 {
+    let counts = state.todo_counts();
+    if counts.total() == 0 || screen_height < 10 {
+        return 0;
+    }
+    let finished = counts.completed == counts.total();
+    if state.todos_collapsed() || finished || screen_height < 16 {
+        return 1;
+    }
+    1 + counts.total().min(MAX_TODO_ROWS) as u16
+}
+
+/// The first task shown so that the task in progress (or, failing that, the next
+/// pending one) is inside a window of `rows` tasks, with one finished task above it
+/// for context when there is room.
+fn todo_window_start(todos: &[TodoEntry], rows: usize) -> usize {
+    let focus = todos
+        .iter()
+        .position(|todo| todo.state == TodoState::InProgress)
+        .or_else(|| todos.iter().position(|todo| todo.state == TodoState::Pending))
+        .unwrap_or(0);
+    focus.saturating_sub(1).min(todos.len().saturating_sub(rows))
+}
+
+fn draw_todos(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let width = usize::from(area.width);
+    let todos = state.todos();
+    let counts = state.todo_counts();
+    let total = counts.total();
+    let finished = counts.completed == total;
+    let mut summary = format!("{}/{total} done", counts.completed);
+    if counts.in_progress > 0 {
+        summary.push_str(&format!(" · {} in progress", counts.in_progress));
+    }
+    if counts.pending > 0 {
+        summary.push_str(&format!(" · {} pending", counts.pending));
+    }
+    let glyph = |state: TodoState| match state {
+        TodoState::Pending => ("☐", theme.dim),
+        TodoState::InProgress => ("▸", theme.tool_running),
+        TodoState::Completed => ("✓", theme.tool_ok),
+    };
+
+    let mut header = vec![
+        Span::styled(if finished { " ✓ " } else { " ☰ " }, theme.tool_ok),
+        Span::styled("Tasks ", theme.tool_name),
+        Span::styled(summary, theme.dim),
+    ];
+    let mut lines = Vec::new();
+    if area.height == 1 {
+        // One line: the counts and whatever is being worked on right now.
+        let current = todos
+            .iter()
+            .find(|todo| todo.state == TodoState::InProgress)
+            .or_else(|| todos.iter().find(|todo| todo.state == TodoState::Pending));
+        if let Some(current) = current.filter(|_| !finished) {
+            let (mark, style) = glyph(current.state);
+            header.push(Span::styled(format!(" · {mark} "), style));
+            let room = width.saturating_sub(text::spans_width(&header));
+            header.push(Span::styled(
+                text::truncate(&text::sanitize(&current.content), room),
+                theme.text,
+            ));
+        }
+        lines.push(Line::from(header));
+    } else {
+        let hint = " alt+t to collapse";
+        if text::spans_width(&header) + display_width(hint) < width {
+            header.push(Span::styled(hint, theme.dim));
+        }
+        lines.push(Line::from(header));
+        let rows = usize::from(area.height) - 1;
+        let start = todo_window_start(todos, rows);
+        for (index, todo) in todos.iter().enumerate().skip(start).take(rows) {
+            let (mark, style) = glyph(todo.state);
+            // The last row says how many tasks follow instead of cutting silently.
+            let after = total - index - 1;
+            let more = if index + 1 == start + rows && after > 0 {
+                format!(" (+{after} more)")
+            } else {
+                String::new()
+            };
+            let room = width.saturating_sub(5 + display_width(&more));
+            let content_style = match todo.state {
+                TodoState::Pending => theme.text,
+                TodoState::InProgress => theme.tool_name,
+                TodoState::Completed => theme.dim,
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("   {mark} "), style),
+                Span::styled(text::truncate(&text::sanitize(&todo.content), room), content_style),
+                Span::styled(more, theme.dim),
+            ]));
+        }
+    }
+    let lines: Vec<Line<'static>> = lines
+        .into_iter()
+        .map(|line| {
+            if text::spans_width(&line.spans) > width {
+                Line::styled(text::truncate(&text::line_text(&line), width), theme.dim)
+            } else {
+                line
+            }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
 fn draw_queue(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     if area.height == 0 {
         return;
@@ -157,7 +264,8 @@ fn draw_queue(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
                 String::new()
             };
             let room = usize::from(area.width).saturating_sub(10 + display_width(&more));
-            let first_line = prompt.lines().next().unwrap_or("");
+            let clean = text::sanitize(prompt);
+            let first_line = clean.lines().next().unwrap_or("");
             Line::from(vec![
                 Span::styled("  queued ", theme.dim),
                 Span::styled(text::truncate(first_line, room), theme.text),
@@ -183,9 +291,24 @@ fn draw_input(
     if area.height == 0 || area.width == 0 {
         return None;
     }
+    let search = state.history_search().map(|search| {
+        let label = if search.is_failing() { "no match for: " } else { "search history: " };
+        // The cursor sits after the query, so its tail must stay visible.
+        let room = usize::from(area.width).saturating_sub(display_width(label) + 6);
+        (label, text::truncate_start(&text::sanitize(search.query()), room))
+    });
+    let mut search_cursor = None;
     let inner = if bordered {
         let activity = match state.run_state() {
             _ if state.approval().is_some() => " waiting for your approval ".to_owned(),
+            _ if search.is_some() => {
+                let (label, query) = search.as_ref().map_or(("", ""), |(l, q)| (l, q.as_str()));
+                search_cursor = Some(Position::new(
+                    area.x + 2 + (display_width(label) + display_width(query)) as u16,
+                    area.y,
+                ));
+                format!(" {label}{query} ")
+            }
             RunState::Running => format!(
                 " {} working · {} · esc to interrupt ",
                 spinner(state),
@@ -197,6 +320,8 @@ fn draw_input(
             RunState::Idle => String::new(),
         };
         let hint = match state.run_state() {
+            _ if search.is_some() => " enter use · ctrl+r older · ctrl+s newer · esc cancel ",
+            _ if state.escape_armed() => " esc again to clear ",
             RunState::Idle => " enter send · shift+enter newline · / commands · @ files ",
             RunState::Running | RunState::Cancelling => " enter queues a follow-up ",
         };
@@ -222,7 +347,31 @@ fn draw_input(
     let visible = usize::from(inner.height);
     let (cursor_row, cursor_column) = layout.cursor;
     let scroll = cursor_row.saturating_sub(visible - 1);
-    let lines: Vec<Line<'static>> = if state.input().is_empty() {
+    let shown_empty = layout.rows.iter().all(String::is_empty);
+    let lines: Vec<Line<'static>> = if let (Some((label, query)), false) = (&search, bordered) {
+        // No border to carry the search line: it takes the editor's row.
+        let room = usize::from(inner.width).saturating_sub(display_width(label));
+        let query = text::truncate_start(query, room.saturating_sub(1));
+        search_cursor = Some(Position::new(
+            inner.x + (display_width(label) + display_width(&query)) as u16,
+            inner.y,
+        ));
+        vec![Line::from(vec![
+            Span::styled(text::truncate(label, usize::from(inner.width)), theme.dim),
+            Span::styled(query, theme.text),
+        ])]
+    } else if shown_empty && search.is_some() {
+        vec![Line::from(vec![
+            Span::styled("❯ ", theme.user),
+            Span::styled(
+                text::truncate(
+                    "type to search your prompts",
+                    usize::from(inner.width).saturating_sub(2),
+                ),
+                theme.dim,
+            ),
+        ])]
+    } else if state.input().is_empty() && search.is_none() {
         vec![Line::from(vec![
             Span::styled("❯ ", theme.user),
             Span::styled(
@@ -247,6 +396,9 @@ fn draw_input(
             .collect()
     };
     frame.render_widget(Paragraph::new(lines), inner);
+    if search.is_some() {
+        return search_cursor.filter(|position| area.contains(*position));
+    }
     let column = (cursor_column + 2).min(usize::from(inner.width).saturating_sub(1));
     Some(Position::new(inner.x + column as u16, inner.y + (cursor_row - scroll) as u16))
 }
@@ -316,26 +468,36 @@ fn draw_status(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
     right.extend(status_cost(state));
     let right = right.join(" · ");
 
+    let mode = state.permission_mode();
+    let mode_label = format!(" {mode} ");
+    let mode_style =
+        if mode == harness_runtime::PermissionMode::Auto { theme.mode_auto } else { theme.mode };
+    let mode_width = display_width(&mode_label);
     let mut left = vec![state.model().to_owned(), state.session_id().short()];
     let mut location = short_path(state.workspace());
     if let Some(branch) = state.git_branch() {
         location.push_str(&format!(" ({branch})"));
     }
     left.push(location);
-    let left = left.join(" · ");
+    // The model name, path, and branch come from configuration and the repository.
+    let left = text::sanitize(&left.join(" · ")).replace('\n', " ");
 
     let right_width = display_width(&right);
-    let line = if right_width + 4 > width {
-        Line::styled(text::truncate(&left, width.saturating_sub(1)), theme.status_bar)
+    // The mode always leads: it decides what the agent may do unasked.
+    let mut spans = vec![Span::styled(text::truncate(&mode_label, width), mode_style)];
+    if mode_width + right_width + 5 > width {
+        let left = text::truncate(&left, width.saturating_sub(mode_width + 1));
+        if !left.is_empty() {
+            spans.push(Span::styled(format!(" {left}"), theme.status_bar));
+        }
     } else {
-        let left = text::truncate(&left, width - right_width - 3);
-        let gap = width - 1 - display_width(&left) - right_width;
-        Line::from(vec![
-            Span::styled(format!(" {left}"), theme.status_bar),
-            Span::raw(" ".repeat(gap.saturating_sub(1))),
-            Span::styled(right, theme.status_bar),
-        ])
-    };
+        let left = text::truncate(&left, width - mode_width - right_width - 3);
+        let gap = width - mode_width - 1 - display_width(&left) - right_width;
+        spans.push(Span::styled(format!(" {left}"), theme.status_bar));
+        spans.push(Span::raw(" ".repeat(gap.saturating_sub(1))));
+        spans.push(Span::styled(right, theme.status_bar));
+    }
+    let line = Line::from(spans);
     frame.render_widget(Paragraph::new(line), area);
 }
 
@@ -364,6 +526,11 @@ pub(crate) fn cost_report(state: &AppState) -> String {
         )),
         None => report.push_str(&format!("\nContext: about {} tokens", state.context_tokens())),
     }
+    report.push_str(if state.context_is_measured() {
+        ", measured from what is sent to the model"
+    } else {
+        ", estimated from the whole transcript"
+    });
     report
 }
 
@@ -403,16 +570,18 @@ fn draw_completion(
         .take(height)
         .map(|(index, item)| {
             let style = if index == popup.selected { theme.popup_selected } else { theme.popup };
+            // File names and custom command names are not ours to trust.
+            let clean = clean_line(&item.label);
             // Paths are most recognisable by their tail; commands by their head.
             let label = match popup.kind {
-                CompletionKind::File => text::truncate_start(&item.label, width - 2),
-                CompletionKind::Command => text::truncate(&item.label, width - 2),
+                CompletionKind::File => text::truncate_start(&clean, width - 2),
+                CompletionKind::Command => text::truncate(&clean, width - 2),
             };
             let mut spans = vec![Span::styled(format!(" {label}"), style)];
             let used = display_width(&label) + 1;
             let pad = (label_width + 3).saturating_sub(used).max(2);
             if !item.detail.is_empty() && used + pad < width {
-                let detail = text::truncate(&item.detail, width - used - pad);
+                let detail = text::truncate(&clean_line(&item.detail), width - used - pad);
                 spans.push(Span::styled(" ".repeat(pad), style));
                 spans.push(Span::styled(
                     detail,
@@ -425,6 +594,11 @@ fn draw_completion(
         .collect();
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines), rect);
+}
+
+/// Untrusted text made safe to show on one line.
+fn clean_line(text: &str) -> String {
+    text::sanitize(text).replace('\n', " ")
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -475,7 +649,10 @@ fn approval_preview(
     if let Some(files) = diff::for_tool(name, &request.arguments) {
         for file in files {
             lines.push(Line::from(vec![
-                Span::styled(text::truncate(&file.path, width.saturating_sub(12)), theme.diff_meta),
+                Span::styled(
+                    text::truncate(&clean_line(&file.path), width.saturating_sub(12)),
+                    theme.diff_meta,
+                ),
                 Span::raw("  "),
                 Span::styled(format!("+{}", file.added), theme.diff_added),
                 Span::raw(" "),
@@ -518,9 +695,10 @@ fn draw_approval(
     let request = modal.request();
     let name = request.tool_name.as_deref().unwrap_or("tool call");
     let summary = tools::summarize(name, &request.arguments);
+    let shown_name = clean_line(name);
     let mut lines = wrap_spans(
         &[
-            Span::styled(format!("{} {name}", tools::icon(name)), theme.tool_name),
+            Span::styled(format!("{} {shown_name}", tools::icon(name)), theme.tool_name),
             Span::styled(format!(" {summary}"), theme.text),
         ],
         inner_width,
@@ -586,38 +764,70 @@ fn draw_approval(
     inner.contains(position).then_some(position)
 }
 
-fn draw_help(frame: &mut Frame, area: Rect, theme: &Theme) {
-    let width = area.width.saturating_sub(2).clamp(1, 92);
-    let inner_width = usize::from(width.saturating_sub(4)).max(1);
-    let key_width = KEY_HELP
+/// The help overlay's content: commands, then the key table section by section.
+fn help_lines(
+    inner_width: usize,
+    custom: &[(String, String)],
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let sections = keymap::help_sections();
+    let left_width = sections
         .iter()
-        .map(|(keys, _)| display_width(keys))
+        .flat_map(|(_, rows)| rows.iter().map(|(keys, _)| display_width(keys)))
+        .chain(COMMANDS.iter().map(|spec| display_width(&spec.usage())))
         .max()
         .unwrap_or(0)
         .min(inner_width / 2);
-    let command_width = COMMANDS
-        .iter()
-        .map(|spec| display_width(&spec.usage()))
-        .max()
-        .unwrap_or(0)
-        .min(inner_width / 2);
-    let row = |left: &str, left_width: usize, right: &str| -> Line<'static> {
+    // A description that does not fit beside its keys continues on the next row.
+    let row = |left: &str, right: &str| -> Vec<Line<'static>> {
         let left = text::truncate(left, left_width);
         let pad = left_width - display_width(&left) + 2;
-        let right = text::truncate(right, inner_width.saturating_sub(left_width + 2));
-        Line::from(vec![
-            Span::styled(format!(" {left}"), theme.status_key),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(right, theme.text),
-        ])
+        let first =
+            [Span::styled(format!(" {left}"), theme.status_key), Span::raw(" ".repeat(pad))];
+        let rest = [Span::raw(" ".repeat(left_width + 3))];
+        wrap_spans(&[Span::styled(right.to_owned(), theme.text)], inner_width + 1, &first, &rest)
     };
     let mut lines = vec![Line::styled(" Commands", theme.heading)];
-    lines.extend(COMMANDS.iter().map(|spec| row(&spec.usage(), command_width, spec.summary)));
-    lines.push(Line::default());
-    lines.push(Line::styled(" Keys", theme.heading));
-    lines.extend(KEY_HELP.iter().map(|(keys, action)| row(keys, key_width, action)));
-    lines.push(Line::default());
-    lines.push(Line::styled(" press any key to close", theme.dim));
+    lines.extend(COMMANDS.iter().flat_map(|spec| row(&spec.usage(), spec.summary)));
+    if !custom.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::styled(" Custom commands", theme.heading));
+        lines.extend(custom.iter().flat_map(|(name, description)| {
+            row(
+                &format!("/{}", text::sanitize(name)),
+                &text::sanitize(description).replace('\n', " "),
+            )
+        }));
+    }
+    for (title, rows) in sections {
+        lines.push(Line::default());
+        lines.push(Line::styled(format!(" Keys · {title}"), theme.heading));
+        lines.extend(rows.iter().flat_map(|(keys, help)| row(keys, help)));
+    }
+    lines
+}
+
+fn draw_help(frame: &mut Frame, area: Rect, state: &mut AppState, theme: &Theme) {
+    let width = area.width.saturating_sub(2).clamp(1, 96);
+    let inner_width = usize::from(width.saturating_sub(4)).max(1);
+    let mut lines = help_lines(inner_width, state.custom_commands(), theme);
+    // Borders and the footer take three rows; the rest scrolls.
+    let room = usize::from(area.height).saturating_sub(3).max(1);
+    let max_scroll = lines.len().saturating_sub(room);
+    state.clamp_help_scroll(max_scroll);
+    let scroll = state.help_scroll();
+    let total = lines.len();
+    lines = lines.into_iter().skip(scroll).take(room).collect();
+    let footer = if max_scroll == 0 {
+        " esc close".to_owned()
+    } else {
+        format!(
+            " ↑↓ PageUp PageDown scroll · esc close · {}–{} of {total}",
+            scroll + 1,
+            scroll + lines.len()
+        )
+    };
+    lines.push(Line::styled(text::truncate(&footer, inner_width + 1), theme.dim));
     draw_modal(frame, area, "Help", lines, width, theme);
 }
 
@@ -631,7 +841,7 @@ fn draw_sessions(
     let inner_width = usize::from(width.saturating_sub(4)).max(1);
     let visible = picker.visible();
     let rows = usize::from(area.height).saturating_sub(7).clamp(1, 12);
-    let filter = text::truncate_start(picker.filter(), inner_width.saturating_sub(10));
+    let filter = text::truncate_start(&clean_line(picker.filter()), inner_width.saturating_sub(10));
     let mut lines = vec![
         Line::from(vec![
             Span::styled(" filter ❯ ", theme.dim),
@@ -646,9 +856,10 @@ fn draw_sessions(
     for (index, choice) in visible.iter().enumerate().skip(first).take(rows) {
         let selected = index == picker.selected();
         let style = if selected { theme.popup_selected } else { theme.text };
-        let detail = text::truncate(&choice.detail, inner_width / 2);
+        let detail = text::truncate(&clean_line(&choice.detail), inner_width / 2);
         let title_room = inner_width.saturating_sub(display_width(&detail) + 3);
-        let title = text::truncate(&choice.title, title_room);
+        // Titles are taken from prompts, which may have been pasted from anywhere.
+        let title = text::truncate(&text::sanitize(&choice.title).replace('\n', " "), title_room);
         let gap = inner_width.saturating_sub(display_width(&title) + display_width(&detail) + 1);
         lines.push(Line::from(vec![
             Span::styled(format!(" {title}"), style),
@@ -762,6 +973,155 @@ mod tests {
     }
 
     #[test]
+    fn the_status_bar_leads_with_the_permission_mode_and_marks_auto() {
+        use harness_runtime::PermissionMode;
+        let (_, mut state) = state();
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        let mut view = TranscriptView::new();
+        let mut styles = Vec::new();
+        for mode in PermissionMode::ALL {
+            state.set_permission_mode(mode);
+            terminal
+                .draw(|frame| {
+                    draw(frame, &mut state, &mut view);
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row: String = (0..80).map(|column| buffer[(column, 9)].symbol()).collect();
+            assert!(row.starts_with(&format!(" {mode}  mock-model")), "{row}");
+            styles.push(buffer[(1, 9)].style());
+        }
+        let theme = Theme::default();
+        assert_eq!(styles[3].bg, theme.mode_auto.bg, "auto has its own colour");
+        assert_ne!(styles[3], styles[1]);
+        assert_eq!(styles[0], styles[1], "the other modes share one");
+
+        // Even a narrow status bar keeps the mode.
+        state.set_permission_mode(PermissionMode::AcceptEdits);
+        for width in [8, 14, 20] {
+            let rows = screen(&mut state, width, 5);
+            assert!(rows[4].starts_with(" accept"), "{width}: {rows:?}");
+        }
+    }
+
+    fn with_todos(statuses: &[&str]) -> (Session, AppState) {
+        let (session, mut state) = state();
+        let todos: Vec<serde_json::Value> = statuses
+            .iter()
+            .enumerate()
+            .map(|(n, status)| json!({"id": n.to_string(), "content": format!("Task number {n}"), "status": status}))
+            .collect();
+        let call = ToolCall::new("todo_write", json!({"todos": todos.clone()}));
+        let mut result = harness_core::ToolResult::success(call.id.clone(), "Todos");
+        result.structured = json!({"todos": todos});
+        state.apply(Event::new(session.id, 1, EventKind::ToolCallStarted(call)));
+        state.apply(Event::new(session.id, 2, EventKind::ToolCallFinished(result)));
+        (session, state)
+    }
+
+    #[test]
+    fn the_task_panel_is_pinned_above_the_editor_with_counts() {
+        let (_, mut state) = with_todos(&["completed", "in_progress", "pending"]);
+        let rows = screen(&mut state, 70, 20);
+        assert_eq!(rows[0], "☑ todo_write 3 tasks · 1 done  ✓ 0ms", "the card stays compact");
+        assert_eq!(rows[1], "", "its output is in the panel, not repeated");
+        assert!(rows[12].starts_with(" ☰ Tasks 1/3 done · 1 in progress · 1 pending"), "{rows:#?}");
+        assert!(rows[12].ends_with("alt+t to collapse"));
+        assert_eq!(rows[13], "   ✓ Task number 0");
+        assert_eq!(rows[14], "   ▸ Task number 1");
+        assert_eq!(rows[15], "   ☐ Task number 2");
+        assert!(rows[16].starts_with('╭'), "the editor follows directly");
+
+        state.toggle_todos();
+        let rows = screen(&mut state, 70, 20);
+        assert_eq!(rows[15], " ☰ Tasks 1/3 done · 1 in progress · 1 pending · ▸ Task number 1");
+        assert!(rows[16].starts_with('╭'));
+
+        // With no tasks the panel takes no room at all.
+        let (_, mut empty) = state_without_todos();
+        let rows = screen(&mut empty, 70, 20);
+        assert!(!rows.join("\n").contains("Tasks"));
+        assert!(rows[16].starts_with('╭'));
+    }
+
+    fn state_without_todos() -> (Session, AppState) {
+        with_todos(&[])
+    }
+
+    #[test]
+    fn long_task_lists_show_a_window_around_the_current_task() {
+        let mut statuses = vec!["completed"; 5];
+        statuses.push("in_progress");
+        statuses.extend(["pending"; 6]);
+        let (_, mut state) = with_todos(&statuses);
+        let rows = screen(&mut state, 60, 24);
+        let header = rows.iter().position(|row| row.contains("Tasks 5/12 done")).unwrap();
+        assert_eq!(rows[header + 1], "   ✓ Task number 4", "one finished task for context");
+        assert_eq!(rows[header + 2], "   ▸ Task number 5");
+        assert_eq!(rows[header + MAX_TODO_ROWS], "   ☐ Task number 9 (+2 more)");
+        assert!(rows[header + MAX_TODO_ROWS + 1].starts_with('╭'));
+
+        // A finished list shrinks to one line; small screens get one line or none.
+        let (_, mut done) = with_todos(&["completed", "completed"]);
+        let rows = screen(&mut done, 60, 24);
+        assert_eq!(rows[19], " ✓ Tasks 2/2 done");
+        let rows = screen(&mut state, 60, 12);
+        assert!(
+            rows[7].starts_with(" ☰ Tasks 5/12 done") && rows[7].ends_with("▸ Task num…"),
+            "{rows:#?}"
+        );
+        assert!(!screen(&mut state, 60, 9).join("\n").contains("Tasks 5/12"));
+        for width in 0..40 {
+            for height in 0..22 {
+                screen(&mut state, width, height);
+            }
+        }
+    }
+
+    #[test]
+    fn a_history_search_previews_the_match_and_keeps_the_cursor_on_the_query() {
+        let (_, mut state) = state();
+        state.set_history(crate::PromptHistory::from_entries(
+            ["first line\nsecond line".to_owned(), "cargo test".to_owned()],
+            10,
+        ));
+        type_text(&mut state, "my draft");
+        state.start_history_search();
+        let (rows, cursor) = render(&mut state, 70, 16);
+        assert!(rows[12].starts_with("╭ search history:  ─"), "{rows:#?}");
+        assert!(rows[13].contains("❯ my draft"), "the draft shows until something matches");
+        assert!(rows[14].contains("enter use · ctrl+r older · ctrl+s newer · esc cancel"));
+        assert_eq!(cursor, Some(Position::new(2 + 16, 12)));
+
+        state.update_history_search(|search, history| {
+            for character in "line".chars() {
+                search.push(character, history);
+            }
+        });
+        let (rows, cursor) = render(&mut state, 70, 16);
+        assert!(rows[11].starts_with("╭ search history: line ─"), "{rows:#?}");
+        assert!(rows[12].contains("❯ first line") && rows[13].contains("  second line"));
+        assert_eq!(cursor, Some(Position::new(2 + 16 + 4, 11)));
+
+        state.update_history_search(|search, history| search.push('!', history));
+        let rows = screen(&mut state, 70, 16);
+        assert!(rows[12].starts_with("╭ no match for: line! ─"), "{rows:#?}");
+        assert!(rows[13].contains("❯ my draft"));
+
+        // Without room for a border the search line takes the editor's row.
+        let (rows, cursor) = render(&mut state, 30, 5);
+        assert_eq!(rows[3], "no match for: line!");
+        assert_eq!(cursor, Some(Position::new(19, 3)));
+        for width in 0..40 {
+            for height in 0..12 {
+                screen(&mut state, width, height);
+            }
+        }
+        state.cancel_history_search();
+        assert!(screen(&mut state, 70, 16)[13].contains("❯ my draft"));
+    }
+
+    #[test]
     fn the_editor_grows_with_multi_line_input_and_places_the_cursor() {
         let (_, mut state) = state();
         type_text(&mut state, "first\nsecond 界");
@@ -794,6 +1154,7 @@ mod tests {
             2,
             EventKind::RunFinished { reason: FinishReason::Completed, usage },
         ));
+        state.set_context_view_tokens(200);
         type_text(&mut state, "go");
         state.submit();
         state.tick(Duration::from_secs(75));
@@ -894,7 +1255,38 @@ mod tests {
         for spec in COMMANDS {
             assert!(text.contains(&format!("/{}", spec.name)), "{}", spec.name);
         }
-        assert!(text.contains("Ctrl+O") && text.contains("press any key"));
+        assert!(text.contains("Keys · Prompt") && text.contains("esc close"), "{text}");
+        assert!(text.contains("1–41 of"), "a long help says where it is: {text}");
+        assert!(text.contains("interrupt the run; otherwise press twice to clear the"), "{text}");
+
+        // Every row of the key table can be reached by scrolling.
+        let mut seen = String::new();
+        for _ in 0..40 {
+            seen.push_str(&screen(&mut state, 100, 24).join("\n"));
+            state.scroll_help(10);
+        }
+        for (title, rows) in keymap::help_sections() {
+            assert!(seen.contains(title), "{title}");
+            for (keys, help) in rows {
+                assert!(seen.contains(&keys), "{keys}");
+                // Long descriptions wrap, so look for their words rather than the line.
+                for word in help.split_whitespace() {
+                    assert!(seen.contains(word), "{keys}: {help} (missing {word:?})");
+                }
+            }
+        }
+        let last = screen(&mut state, 100, 24).join("\n");
+        assert!(last.contains("Shift+drag"), "scrolling stops at the end: {last}");
+        assert!(!seen.contains("Custom commands"));
+        state.set_custom_commands(vec![("review".into(), "Review the\ncurrent diff".into())]);
+        state.set_overlay(Overlay::Help);
+        let mut seen = String::new();
+        for _ in 0..6 {
+            seen.push_str(&screen(&mut state, 100, 24).join("\n"));
+            state.scroll_help(10);
+        }
+        assert!(seen.contains("Custom commands"), "{seen}");
+        assert!(seen.contains("/review") && seen.contains("Review the current diff"));
 
         let choices = (0..30)
             .map(|n| SessionChoice {
@@ -1000,7 +1392,13 @@ mod tests {
         let report = cost_report(&state);
         assert!(report.contains("input 1000000 · output 100000"));
         assert!(report.contains("Estimated cost: $0.0450"), "{report}");
-        assert!(report.contains("of the window"));
+        assert!(report.contains("of the window), estimated from the whole transcript"), "{report}");
+        state.set_context_view_tokens(50_000);
+        let report = cost_report(&state);
+        assert!(
+            report.contains("about 50000 tokens (~25% of the window), measured from what is sent"),
+            "{report}"
+        );
         assert!(screen(&mut state, 80, 10)[9].ends_with("$0.0450"));
     }
 }

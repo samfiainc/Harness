@@ -15,11 +15,12 @@ use harness_core::{
     Event, EventKind, FinishReason, Message, MessageId, ModelPricing, Role, RunCost, Session,
     SessionId, ToolCallId, Usage,
 };
+use harness_runtime::PermissionMode;
 use serde_json::Value;
 
 use crate::{
-    ApprovalModal, ApprovalRequest, Command, Completion, InputState, PromptHistory, Theme,
-    ThemeName, commands, completion,
+    ApprovalModal, ApprovalRequest, Command, Completion, HistorySearch, InputState, PromptHistory,
+    Theme, ThemeName, commands, completion,
 };
 
 /// Bytes of output retained per tool call; the rest is dropped and marked truncated.
@@ -28,8 +29,12 @@ pub const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_QUEUED_PROMPTS: usize = 16;
 /// Bytes retained per notice.
 const MAX_NOTICE_BYTES: usize = 16 * 1024;
-/// Rough characters-per-token ratio used for the context estimate.
-const CHARS_PER_TOKEN: u64 = 4;
+/// Tasks kept from one `todo_write` result.
+pub const MAX_TODOS: usize = 200;
+/// Bytes kept of one task's text.
+const MAX_TODO_BYTES: usize = 512;
+/// What the runtime's compaction warning starts with.
+const COMPACTION_WARNING: &str = "context compacted:";
 /// Period of one spinner frame.
 pub(crate) const ANIMATION_FRAME: Duration = Duration::from_millis(80);
 
@@ -63,6 +68,44 @@ pub struct ToolStatus {
     pub started_at: Duration,
     /// Whether this card shows its full output rather than a preview.
     pub expanded: bool,
+    /// For a finished sub-agent (`task`) call: what the delegation cost.
+    pub report: Option<TaskReport>,
+}
+
+/// The structured result of a sub-agent (`task`) call.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskReport {
+    /// The sub-agent type that ran.
+    pub agent: String,
+    /// Model round-trips the sub-agent took.
+    pub steps: u64,
+    /// Tokens the sub-agent spent (already charged to this session's run).
+    pub usage: Usage,
+    /// Why the sub-agent stopped, when the runtime said.
+    pub finish_reason: Option<FinishReason>,
+}
+
+/// Reads a `task` tool's structured result
+/// (`{agent, session_id, finish_reason, steps, usage}`). Missing or malformed fields
+/// fall back to neutral values; a result that is not an object at all yields `None`.
+#[must_use]
+pub(crate) fn parse_task_report(structured: &Value) -> Option<TaskReport> {
+    let object = structured.as_object()?;
+    Some(TaskReport {
+        agent: object
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(|agent| bounded(agent.to_owned(), 64).0)
+            .unwrap_or_default(),
+        steps: object.get("steps").and_then(Value::as_u64).unwrap_or(0),
+        usage: object
+            .get("usage")
+            .and_then(|usage| serde_json::from_value(usage.clone()).ok())
+            .unwrap_or_default(),
+        finish_reason: object
+            .get("finish_reason")
+            .and_then(|reason| serde_json::from_value(reason.clone()).ok()),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,6 +135,84 @@ pub enum TranscriptEntry {
         title: String,
         diff: String,
     },
+    /// The point where earlier conversation was replaced by a summary in what the
+    /// model sees. Drawn as a divider; expanding it shows the summary.
+    Compaction {
+        /// The summary the model now works from (empty when the runtime only reported
+        /// that a compaction happened).
+        summary: String,
+        /// What the compaction did, e.g. how many messages it summarised.
+        detail: String,
+        expanded: bool,
+    },
+    /// Text a hook injected into the conversation as a user message.
+    HookNote {
+        text: String,
+        expanded: bool,
+    },
+}
+
+/// Progress of one task in the model's task list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TodoState {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+/// One task from the model's `todo_write` list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TodoEntry {
+    pub id: String,
+    /// The task, on one line.
+    pub content: String,
+    pub state: TodoState,
+}
+
+/// How many tasks are in each state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TodoCounts {
+    pub pending: usize,
+    pub in_progress: usize,
+    pub completed: usize,
+}
+
+impl TodoCounts {
+    #[must_use]
+    pub const fn total(self) -> usize {
+        self.pending + self.in_progress + self.completed
+    }
+}
+
+/// Reads the task list out of a `todo_write`/`todo_read` structured result
+/// (`{"todos": [{"id", "content", "status"}], ...}`). Returns `None` when the value has
+/// no such list, so an unrelated tool's result never clears the panel. Entries that are
+/// not well formed are skipped rather than trusted.
+#[must_use]
+pub(crate) fn parse_todos(structured: &Value) -> Option<Vec<TodoEntry>> {
+    let items = structured.get("todos")?.as_array()?;
+    let todos = items
+        .iter()
+        .filter_map(|item| {
+            let state = match item.get("status")?.as_str()? {
+                "pending" => TodoState::Pending,
+                "in_progress" => TodoState::InProgress,
+                "completed" => TodoState::Completed,
+                _ => return None,
+            };
+            let content = item.get("content")?.as_str()?;
+            let content = content.split_whitespace().collect::<Vec<_>>().join(" ");
+            let (content, _) = bounded(content, MAX_TODO_BYTES);
+            let id = match item.get("id") {
+                Some(Value::String(id)) => bounded(id.clone(), 64).0,
+                Some(Value::Number(id)) => id.to_string(),
+                _ => String::new(),
+            };
+            (!content.is_empty()).then_some(TodoEntry { id, content, state })
+        })
+        .take(MAX_TODOS)
+        .collect();
+    Some(todos)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -136,6 +257,21 @@ impl ScrollState {
 
     pub fn top(&mut self) {
         self.up(usize::MAX);
+    }
+
+    /// Moves a scrolled-up view to the line its content moved to (after text above it
+    /// was re-wrapped). Unlike [`ScrollState::set_offset`] this is not the user
+    /// scrolling, so it never starts following the end.
+    pub(crate) fn reposition(&mut self, offset: usize) {
+        if !self.follow {
+            self.offset = offset.min(self.max_offset);
+        }
+    }
+
+    /// Scrolls to an absolute line, clamped to the end (where following resumes).
+    pub fn set_offset(&mut self, offset: usize) {
+        self.offset = offset.min(self.max_offset);
+        self.follow = self.offset == self.max_offset;
     }
 
     pub fn bottom(&mut self) {
@@ -186,16 +322,18 @@ impl SessionPicker {
         self.selected
     }
 
-    /// Choices whose title or id contains the filter, case-insensitively.
+    /// Choices matching the filter: every whitespace-separated term must appear in the
+    /// title, the detail, or the id, case-insensitively.
     #[must_use]
     pub fn visible(&self) -> Vec<&SessionChoice> {
         let filter = self.filter.to_lowercase();
+        let terms: Vec<&str> = filter.split_whitespace().collect();
         self.choices
             .iter()
             .filter(|choice| {
-                filter.is_empty()
-                    || choice.title.to_lowercase().contains(&filter)
-                    || choice.id.to_string().contains(&filter)
+                let haystack =
+                    format!("{}\n{}\n{}", choice.title, choice.detail, choice.id).to_lowercase();
+                terms.iter().all(|term| haystack.contains(term))
             })
             .collect()
     }
@@ -247,6 +385,9 @@ pub enum Submission {
     Queued,
     /// A slash command to execute.
     Command(Command),
+    /// A line naming a host-supplied command, to be expanded into a prompt and handed
+    /// back through [`AppState::submit_prompt`].
+    Custom(String),
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +397,7 @@ pub struct AppState {
     workspace: PathBuf,
     model: String,
     git_branch: Option<String>,
+    permission_mode: PermissionMode,
 
     transcript: Vec<TranscriptEntry>,
     revisions: Vec<u64>,
@@ -269,7 +411,13 @@ pub struct AppState {
     cost: RunCost,
     pricing: Option<ModelPricing>,
     context_window: Option<u64>,
-    context_chars: u64,
+    /// Tokens in the model's view when it was last measured exactly (see
+    /// [`AppState::set_context_view_tokens`]), and the event sequence that was current.
+    context_base: Option<(u64, u64)>,
+    /// Estimated tokens of messages that arrived after the base was measured.
+    context_live: u64,
+    /// The compaction divider still waiting for the runtime's description of it.
+    pending_compaction: Option<usize>,
     last_finish: Option<FinishReason>,
     run_state: RunState,
     run_started_at: Option<Duration>,
@@ -278,14 +426,24 @@ pub struct AppState {
 
     input: InputState,
     history: PromptHistory,
+    history_search: Option<HistorySearch>,
     unsaved_history: Vec<String>,
     queued: VecDeque<String>,
     completion: Option<Completion>,
     files: Arc<Vec<String>>,
+    custom_commands: Arc<Vec<(String, String)>>,
     scroll: ScrollState,
+
+    todos: Vec<TodoEntry>,
+    todos_collapsed: bool,
+    /// Terminal rows (first, count) the task panel occupied in the last frame.
+    todo_rows: (u16, u16),
 
     approvals: VecDeque<ApprovalModal>,
     overlay: Overlay,
+    help_scroll: usize,
+    /// Esc was pressed on a draft; a second Esc clears it.
+    escape_armed: bool,
     theme: Theme,
     show_thinking: bool,
     expand_tools: bool,
@@ -300,6 +458,7 @@ impl AppState {
             workspace: session.workspace.clone(),
             model: session.model.clone(),
             git_branch: None,
+            permission_mode: PermissionMode::default(),
             transcript: Vec::new(),
             revisions: Vec::new(),
             next_revision: 1,
@@ -311,7 +470,9 @@ impl AppState {
             cost: RunCost::new(),
             pricing: None,
             context_window: None,
-            context_chars: 0,
+            context_base: None,
+            context_live: 0,
+            pending_compaction: None,
             last_finish: None,
             run_state: RunState::Idle,
             run_started_at: None,
@@ -319,13 +480,20 @@ impl AppState {
             clock: Duration::ZERO,
             input: InputState::default(),
             history: PromptHistory::default(),
+            history_search: None,
             unsaved_history: Vec::new(),
             queued: VecDeque::new(),
             completion: None,
             files: Arc::new(Vec::new()),
+            custom_commands: Arc::new(Vec::new()),
             scroll: ScrollState::following(),
+            todos: Vec::new(),
+            todos_collapsed: false,
+            todo_rows: (0, 0),
             approvals: VecDeque::new(),
             overlay: Overlay::None,
+            help_scroll: 0,
+            escape_armed: false,
             theme: Theme::default(),
             show_thinking: false,
             expand_tools: false,
@@ -357,10 +525,13 @@ impl AppState {
         next.unsaved_history = std::mem::take(&mut self.unsaved_history);
         next.input = std::mem::take(&mut self.input);
         next.files = Arc::clone(&self.files);
+        next.custom_commands = Arc::clone(&self.custom_commands);
         next.pricing = self.pricing;
         next.context_window = self.context_window;
+        next.permission_mode = self.permission_mode;
         next.clock = self.clock;
         next.show_thinking = self.show_thinking;
+        next.todos_collapsed = self.todos_collapsed;
         next.expand_tools = self.expand_tools;
         next.epoch = self.epoch + 1;
         // Usage recorded before pricing was known must be re-priced.
@@ -379,12 +550,13 @@ impl AppState {
         self.reset_transcript();
         self.usage = Usage::default();
         self.cost = RunCost::new();
-        self.context_chars = 0;
+        self.context_live = 0;
         self.last_finish = None;
         self.run_state = RunState::Idle;
         self.run_started_at = None;
         self.last_sequence = 0;
         self.approvals.clear();
+        self.todos.clear();
         let cleared_through = self.cleared_through;
         let mut hidden = cleared_through > 0;
         for event in events {
@@ -406,6 +578,7 @@ impl AppState {
         self.revisions.clear();
         self.tool_index.clear();
         self.message_index.clear();
+        self.pending_compaction = None;
         self.epoch += 1;
     }
 
@@ -430,6 +603,9 @@ impl AppState {
             return false;
         }
         self.last_sequence = event.sequence;
+        // Everything up to the measured base is already counted in it.
+        let counts_toward_context =
+            self.context_base.is_none_or(|(_, sequence)| event.sequence > sequence);
         match event.kind {
             EventKind::SessionCreated { title, workspace, model } => {
                 self.title = title;
@@ -464,7 +640,7 @@ impl AppState {
                 self.finish_run();
                 self.last_finish = Some(FinishReason::Cancelled);
             }
-            EventKind::Message(message) => self.apply_message(message),
+            EventKind::Message(message) => self.apply_message(message, counts_toward_context),
             EventKind::TextDelta { message_id, delta } => {
                 let index = self.assistant_entry(message_id);
                 if let Some(TranscriptEntry::Message { text, streaming, .. }) =
@@ -486,7 +662,6 @@ impl AppState {
                 self.touch(index);
             }
             EventKind::ToolCallStarted(call) => {
-                self.context_chars += call.arguments.to_string().len() as u64;
                 let status = ToolStatus {
                     id: call.id.clone(),
                     name: call.name,
@@ -497,6 +672,7 @@ impl AppState {
                     truncated: false,
                     started_at: self.clock,
                     expanded: false,
+                    report: None,
                 };
                 match self.tool_index.get(&call.id).copied() {
                     Some(index) => {
@@ -510,7 +686,6 @@ impl AppState {
                 }
             }
             EventKind::ToolCallFinished(result) => {
-                self.context_chars += result.output.len() as u64;
                 let index = match self.tool_index.get(&result.call_id).copied() {
                     Some(index) => index,
                     None => {
@@ -524,6 +699,7 @@ impl AppState {
                             truncated: false,
                             started_at: self.clock,
                             expanded: false,
+                            report: None,
                         }));
                         self.tool_index.insert(result.call_id.clone(), index);
                         index
@@ -536,6 +712,15 @@ impl AppState {
                     tool.output = output;
                     tool.duration = Some(result.duration);
                     tool.truncated = result.truncated || cut;
+                    if tool.name == harness_runtime::TASK_TOOL {
+                        tool.report = parse_task_report(&result.structured);
+                    }
+                    if !result.is_error
+                        && matches!(tool.name.as_str(), "todo_write" | "todo_read")
+                        && let Some(todos) = parse_todos(&result.structured)
+                    {
+                        self.todos = todos;
+                    }
                 }
                 self.touch(index);
                 self.approvals.retain(|modal| modal.request().call_id != result.call_id);
@@ -559,7 +744,16 @@ impl AppState {
                     self.push_notice(NoticeLevel::Info, format!("denied {name}"));
                 }
             }
-            EventKind::Warning { message } => self.push_notice(NoticeLevel::Warning, message),
+            EventKind::Warning { message } => match message.strip_prefix(COMPACTION_WARNING) {
+                Some(detail) => {
+                    self.apply_compaction_notice(
+                        detail.trim(),
+                        event.sequence,
+                        counts_toward_context,
+                    );
+                }
+                None => self.push_notice(NoticeLevel::Warning, message),
+            },
             EventKind::Error { message, .. } => self.push_notice(NoticeLevel::Error, message),
             EventKind::Checkpoint { label } => {
                 self.push_notice(NoticeLevel::Info, format!("checkpoint: {label}"));
@@ -568,9 +762,58 @@ impl AppState {
         true
     }
 
-    fn apply_message(&mut self, message: Message) {
+    /// The runtime reported a compaction: describe it on the divider its summary
+    /// message created (or on a new one, when no summary was persisted) and restart the
+    /// context estimate from the size the runtime reported.
+    fn apply_compaction_notice(&mut self, detail: &str, sequence: u64, counts: bool) {
+        let (detail, _) = bounded(detail.to_owned(), MAX_NOTICE_BYTES);
+        if counts && let Some(tokens) = tokens_after_compaction(&detail) {
+            self.context_base = Some((tokens, sequence));
+            self.context_live = 0;
+        }
+        let pending = self.pending_compaction.take();
+        match pending.and_then(|index| self.transcript.get_mut(index).map(|entry| (index, entry))) {
+            Some((index, TranscriptEntry::Compaction { detail: shown, .. })) => {
+                *shown = detail;
+                self.touch(index);
+            }
+            _ => {
+                self.push_entry(TranscriptEntry::Compaction {
+                    summary: String::new(),
+                    detail,
+                    expanded: false,
+                });
+            }
+        }
+    }
+
+    fn apply_message(&mut self, message: Message, counts_toward_context: bool) {
+        if harness_runtime::is_compaction_marker(&message) {
+            // The summary replaces earlier messages in the model's view; the transcript
+            // above it stays. It is not a prompt the user typed.
+            let summary = harness_context::parse_summary_message(&message)
+                .map_or_else(|| message.text(), |summary| summary.body);
+            let (summary, _) = bounded(summary, MAX_TOOL_OUTPUT_BYTES);
+            let index = self.push_entry(TranscriptEntry::Compaction {
+                summary,
+                detail: String::new(),
+                expanded: false,
+            });
+            self.pending_compaction = Some(index);
+            return;
+        }
+        if counts_toward_context {
+            self.context_live =
+                self.context_live.saturating_add(harness_context::estimate_message(&message));
+        }
         let text = message.text();
-        self.context_chars += text.len() as u64;
+        if message.role == Role::User
+            && message.metadata.get("source").and_then(Value::as_str) == Some("hook")
+        {
+            let (text, _) = bounded(text, MAX_TOOL_OUTPUT_BYTES);
+            self.push_entry(TranscriptEntry::HookNote { text, expanded: false });
+            return;
+        }
         match message.role {
             // Tool results are shown on their tool card.
             Role::Tool => {}
@@ -701,6 +944,15 @@ impl AppState {
         if text.is_empty() {
             return Submission::Nothing;
         }
+        let custom = commands::slash_word(&text).is_some_and(|name| {
+            !commands::is_builtin(name)
+                && self.custom_commands.iter().any(|(custom, _)| custom == name)
+        });
+        if custom {
+            self.record_history(&text);
+            self.clear_input();
+            return Submission::Custom(text);
+        }
         if commands::is_command(&text) {
             return match commands::parse(&text) {
                 Ok(command) if command.requires_idle() && self.run_state != RunState::Idle => {
@@ -722,24 +974,34 @@ impl AppState {
                 }
             };
         }
-        if self.run_state != RunState::Idle {
-            if self.queued.len() >= MAX_QUEUED_PROMPTS {
-                self.push_notice(
-                    NoticeLevel::Warning,
-                    format!("{MAX_QUEUED_PROMPTS} prompts are already queued; wait for the run to catch up"),
-                );
-                return Submission::Nothing;
-            }
-            self.record_history(&text);
-            self.clear_input();
-            self.queued.push_back(text);
-            return Submission::Queued;
+        if self.run_state != RunState::Idle && self.queued.len() >= MAX_QUEUED_PROMPTS {
+            // The text stays in the editor so it is not lost.
+            self.push_notice(NoticeLevel::Warning, queue_full_message());
+            return Submission::Nothing;
         }
         self.record_history(&text);
         self.clear_input();
+        self.submit_prompt(text)
+    }
+
+    /// Sends a prompt that did not come straight from the editor (an expanded custom
+    /// command): starts a run when idle, queues behind an active one, and reports a
+    /// full queue. Empty prompts are ignored.
+    pub fn submit_prompt(&mut self, prompt: String) -> Submission {
+        if prompt.trim().is_empty() {
+            return Submission::Nothing;
+        }
+        if self.run_state != RunState::Idle {
+            if self.queued.len() >= MAX_QUEUED_PROMPTS {
+                self.push_notice(NoticeLevel::Warning, queue_full_message());
+                return Submission::Nothing;
+            }
+            self.queued.push_back(prompt);
+            return Submission::Queued;
+        }
         self.begin_run();
         self.scroll.bottom();
-        Submission::Run(text)
+        Submission::Run(prompt)
     }
 
     /// Takes the next queued prompt once the run is idle, marking the state running.
@@ -791,6 +1053,54 @@ impl AppState {
         true
     }
 
+    // --- history search ------------------------------------------------------------
+
+    /// Starts a reverse search through the prompt history (Ctrl+R). The draft is kept
+    /// and comes back if the search is cancelled.
+    pub fn start_history_search(&mut self) {
+        self.history.reset_navigation();
+        self.completion = None;
+        self.history_search = Some(HistorySearch::new(self.input.value()));
+    }
+
+    #[must_use]
+    pub const fn history_search(&self) -> Option<&HistorySearch> {
+        self.history_search.as_ref()
+    }
+
+    /// What the editor shows during a search: the matching prompt, or the draft while
+    /// nothing matches.
+    #[must_use]
+    pub fn history_search_preview(&self) -> Option<&str> {
+        let search = self.history_search.as_ref()?;
+        Some(search.matched(&self.history).unwrap_or(search.draft()))
+    }
+
+    /// Applies an edit or a step to the active search, if there is one.
+    pub fn update_history_search(
+        &mut self,
+        update: impl FnOnce(&mut HistorySearch, &PromptHistory),
+    ) {
+        if let Some(search) = &mut self.history_search {
+            update(search, &self.history);
+        }
+    }
+
+    /// Ends the search and puts the matching prompt in the editor to edit or send. With
+    /// no match the draft stays as it was.
+    pub fn accept_history_search(&mut self) {
+        let Some(search) = self.history_search.take() else { return };
+        if let Some(entry) = search.matched(&self.history).map(str::to_owned) {
+            self.input.set(&entry);
+        }
+        self.refresh_completion();
+    }
+
+    /// Ends the search and leaves the draft untouched.
+    pub fn cancel_history_search(&mut self) {
+        self.history_search = None;
+    }
+
     pub fn push_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {
         let (text, _) = bounded(text.into(), MAX_NOTICE_BYTES);
         self.push_entry(TranscriptEntry::Notice { level, text });
@@ -832,6 +1142,20 @@ impl AppState {
 
     // --- completion ---------------------------------------------------------------
 
+    /// Host-supplied slash commands as `(name, description)`, offered in the completion
+    /// popup and the help overlay.
+    pub fn set_custom_commands(&mut self, commands: Vec<(String, String)>) {
+        self.custom_commands = Arc::new(commands);
+        if self.completion.is_some() {
+            self.refresh_completion();
+        }
+    }
+
+    #[must_use]
+    pub fn custom_commands(&self) -> &[(String, String)] {
+        &self.custom_commands
+    }
+
     pub fn set_files(&mut self, files: Arc<Vec<String>>) {
         self.files = files;
         if self.completion.is_some() {
@@ -841,9 +1165,14 @@ impl AppState {
 
     /// Recomputes the completion popup; call after every edit or cursor movement.
     pub fn refresh_completion(&mut self) {
-        let selected = self.completion.as_ref().and_then(|popup| popup.selected_item().cloned());
-        self.completion = completion::compute(&self.input, &self.files);
-        // Keep the highlighted item stable while the list narrows.
+        // An item the user moved to stays highlighted while the list narrows; the
+        // default highlight follows the list, whose first item is the best match.
+        let selected = self
+            .completion
+            .as_ref()
+            .filter(|popup| popup.selected > 0)
+            .and_then(|popup| popup.selected_item().cloned());
+        self.completion = completion::compute(&self.input, &self.files, &self.custom_commands);
         if let (Some(popup), Some(selected)) = (&mut self.completion, selected)
             && let Some(index) = popup.items.iter().position(|item| item.label == selected.label)
         {
@@ -900,6 +1229,34 @@ impl AppState {
 
     pub fn set_overlay(&mut self, overlay: Overlay) {
         self.overlay = overlay;
+        self.help_scroll = 0;
+    }
+
+    /// Whether the next Esc clears the prompt (the first one only armed it, so a
+    /// stray Esc never throws a draft away).
+    #[must_use]
+    pub const fn escape_armed(&self) -> bool {
+        self.escape_armed
+    }
+
+    pub(crate) fn set_escape_armed(&mut self, armed: bool) {
+        self.escape_armed = armed;
+    }
+
+    /// First row of the help overlay that is shown.
+    #[must_use]
+    pub const fn help_scroll(&self) -> usize {
+        self.help_scroll
+    }
+
+    /// Scrolls the help overlay by `rows` (negative is up). The render layer clamps the
+    /// position to the help's length with [`AppState::clamp_help_scroll`].
+    pub fn scroll_help(&mut self, rows: isize) {
+        self.help_scroll = self.help_scroll.saturating_add_signed(rows);
+    }
+
+    pub fn clamp_help_scroll(&mut self, max: usize) {
+        self.help_scroll = self.help_scroll.min(max);
     }
 
     // --- preferences --------------------------------------------------------------
@@ -929,6 +1286,61 @@ impl AppState {
         self.git_branch = branch;
     }
 
+    /// Records the permission mode for display. The runtime's
+    /// [`Permissions`](harness_runtime::Permissions) remain the source of truth; the
+    /// shell copies the mode here whenever it changes.
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        self.permission_mode = mode;
+    }
+
+    #[must_use]
+    pub const fn permission_mode(&self) -> PermissionMode {
+        self.permission_mode
+    }
+
+    // --- task list ----------------------------------------------------------------
+
+    /// The model's current task list, as last written by `todo_write`.
+    #[must_use]
+    pub fn todos(&self) -> &[TodoEntry] {
+        &self.todos
+    }
+
+    #[must_use]
+    pub fn todo_counts(&self) -> TodoCounts {
+        let mut counts = TodoCounts::default();
+        for todo in &self.todos {
+            match todo.state {
+                TodoState::Pending => counts.pending += 1,
+                TodoState::InProgress => counts.in_progress += 1,
+                TodoState::Completed => counts.completed += 1,
+            }
+        }
+        counts
+    }
+
+    /// Whether the task panel shows one summary line instead of the list.
+    #[must_use]
+    pub const fn todos_collapsed(&self) -> bool {
+        self.todos_collapsed
+    }
+
+    pub fn toggle_todos(&mut self) {
+        self.todos_collapsed = !self.todos_collapsed;
+    }
+
+    /// Records where the task panel was drawn, for mouse hits.
+    pub(crate) fn set_todo_rows(&mut self, first: u16, count: u16) {
+        self.todo_rows = (first, count);
+    }
+
+    /// Whether a terminal row belongs to the task panel drawn in the last frame.
+    #[must_use]
+    pub(crate) fn is_todo_row(&self, row: u16) -> bool {
+        let (first, count) = self.todo_rows;
+        row >= first && row - first < count
+    }
+
     pub fn toggle_thinking(&mut self) {
         self.show_thinking = !self.show_thinking;
     }
@@ -937,13 +1349,18 @@ impl AppState {
         self.expand_tools = !self.expand_tools;
     }
 
-    /// Toggles one tool card between preview and full output. Returns whether `index`
-    /// names a tool card.
+    /// Toggles one expandable entry (a tool card, a compaction divider, a hook note)
+    /// between its preview and its full content. Returns whether `index` names one.
     pub fn toggle_entry(&mut self, index: usize) -> bool {
-        let Some(TranscriptEntry::Tool(tool)) = self.transcript.get_mut(index) else {
-            return false;
+        let expanded = match self.transcript.get_mut(index) {
+            Some(TranscriptEntry::Tool(tool)) => &mut tool.expanded,
+            Some(
+                TranscriptEntry::Compaction { expanded, .. }
+                | TranscriptEntry::HookNote { expanded, .. },
+            ) => expanded,
+            _ => return false,
         };
-        tool.expanded = !tool.expanded;
+        *expanded = !*expanded;
         self.touch(index);
         true
     }
@@ -1021,6 +1438,18 @@ impl AppState {
         })
     }
 
+    /// The most recent fenced code block the model wrote, for `/copy code`: the last
+    /// block of the newest response that has one.
+    #[must_use]
+    pub fn last_code_block(&self) -> Option<String> {
+        self.transcript.iter().rev().find_map(|entry| match entry {
+            TranscriptEntry::Message { role: Role::Assistant, text, .. } => {
+                crate::markdown::code_blocks(text).pop()
+            }
+            _ => None,
+        })
+    }
+
     #[must_use]
     pub const fn usage(&self) -> Usage {
         self.usage
@@ -1036,10 +1465,27 @@ impl AppState {
         self.pricing
     }
 
-    /// Estimated tokens currently in the conversation (about four characters each).
+    /// Records the size of what is actually sent to the model: the estimated tokens of
+    /// the model's view of the session (after pruning and compaction), measured by the
+    /// shell whenever it holds the session. Messages that arrive later are added to it.
+    pub fn set_context_view_tokens(&mut self, tokens: u64) {
+        self.context_base = Some((tokens, self.last_sequence));
+        self.context_live = 0;
+    }
+
+    /// Estimated tokens in the model's context: the last measured view plus what has
+    /// arrived since. Before any measurement it falls back to an estimate over every
+    /// message in the transcript, which overstates a compacted session.
     #[must_use]
-    pub const fn context_tokens(&self) -> u64 {
-        self.context_chars / CHARS_PER_TOKEN
+    pub fn context_tokens(&self) -> u64 {
+        self.context_base.map_or(0, |(tokens, _)| tokens).saturating_add(self.context_live)
+    }
+
+    /// Whether [`AppState::context_tokens`] starts from a measured model view rather
+    /// than from the transcript-wide fallback.
+    #[must_use]
+    pub const fn context_is_measured(&self) -> bool {
+        self.context_base.is_some()
     }
 
     /// Estimated share of the model's context window in use, when the window is known.
@@ -1106,6 +1552,19 @@ impl AppState {
     pub const fn expands_tools(&self) -> bool {
         self.expand_tools
     }
+}
+
+fn queue_full_message() -> String {
+    format!("{MAX_QUEUED_PROMPTS} prompts are already queued; wait for the run to catch up")
+}
+
+/// The size the runtime reports a compaction shrank the context to, from its warning
+/// text (`… (about 90000 → 12000 tokens)`).
+fn tokens_after_compaction(detail: &str) -> Option<u64> {
+    let (_, after) = detail.rsplit_once('→')?;
+    let digits: String =
+        after.trim_start().chars().take_while(|character| character.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 /// Truncates `text` to at most `limit` bytes on a character boundary.
@@ -1264,6 +1723,125 @@ mod tests {
         assert_eq!(tool.state, ToolState::Succeeded);
         assert!(tool.output.len() <= MAX_TOOL_OUTPUT_BYTES);
         assert!(tool.truncated);
+    }
+
+    /// Applies a finished tool call with a structured result, as the runtime emits it.
+    fn finish_tool(
+        state: &mut AppState,
+        session: &Session,
+        sequence: u64,
+        name: &str,
+        structured: Value,
+        is_error: bool,
+    ) -> ToolCallId {
+        let call = ToolCall::new(name, json!({}));
+        state.apply(event(session, sequence, EventKind::ToolCallStarted(call.clone())));
+        let mut result = ToolResult::success(call.id.clone(), "text output");
+        result.structured = structured;
+        result.is_error = is_error;
+        state.apply(event(session, sequence + 1, EventKind::ToolCallFinished(result)));
+        call.id
+    }
+
+    #[test]
+    fn the_task_list_follows_the_latest_successful_todo_write() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        assert!(state.todos().is_empty());
+        let list = json!({"todos": [
+            {"id": "a", "content": "Read  the\ncode", "status": "completed", "priority": "high"},
+            {"id": "b", "content": "Write the fix", "status": "in_progress"},
+            {"id": 3, "content": "Run the tests", "status": "pending"},
+            {"id": "bad", "content": "unknown status", "status": "done"},
+            {"id": "empty", "content": "   ", "status": "pending"},
+            "not an object",
+        ], "counts": {"pending": 1, "in_progress": 1, "completed": 1}});
+        finish_tool(&mut state, &session, 1, "todo_write", list.clone(), false);
+        let todos = state.todos();
+        assert_eq!(todos.len(), 3, "malformed entries are skipped: {todos:?}");
+        assert_eq!(
+            todos[0],
+            TodoEntry {
+                id: "a".into(),
+                content: "Read the code".into(),
+                state: TodoState::Completed
+            }
+        );
+        assert_eq!((todos[2].id.as_str(), todos[2].state), ("3", TodoState::Pending));
+        assert_eq!(state.todo_counts(), TodoCounts { pending: 1, in_progress: 1, completed: 1 });
+        assert_eq!(state.todo_counts().total(), 3);
+
+        // A failed write, another tool, and a result without a list change nothing.
+        finish_tool(&mut state, &session, 3, "todo_write", json!({"todos": []}), true);
+        finish_tool(&mut state, &session, 5, "mcp__x__todos", json!({"todos": []}), false);
+        finish_tool(&mut state, &session, 7, "todo_write", json!({"other": 1}), false);
+        finish_tool(&mut state, &session, 9, "todo_write", Value::Null, false);
+        assert_eq!(state.todos().len(), 3);
+
+        // todo_read reports the same shape; an empty list clears the panel.
+        finish_tool(&mut state, &session, 11, "todo_read", json!({"todos": []}), false);
+        assert!(state.todos().is_empty());
+    }
+
+    #[test]
+    fn sub_agent_results_keep_their_steps_usage_and_finish_reason() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        let structured = json!({
+            "agent": "explore",
+            "session_id": SessionId::new(),
+            "finish_reason": "max_steps",
+            "steps": 12,
+            "usage": {"input_tokens": 9_000, "output_tokens": 400},
+        });
+        let id = finish_tool(&mut state, &session, 1, "task", structured, false);
+        let report = state.tool(&id).unwrap().report.clone().unwrap();
+        assert_eq!(report.agent, "explore");
+        assert_eq!(report.steps, 12);
+        assert_eq!((report.usage.input_tokens, report.usage.output_tokens), (9_000, 400));
+        assert_eq!(report.finish_reason, Some(FinishReason::MaxSteps));
+
+        // Malformed fields degrade to neutral values; other tools never get a report.
+        let odd = json!({"agent": 7, "steps": "many", "usage": [], "finish_reason": "odd"});
+        let id = finish_tool(&mut state, &session, 3, "task", odd, false);
+        assert_eq!(
+            state.tool(&id).unwrap().report,
+            Some(TaskReport {
+                agent: String::new(),
+                steps: 0,
+                usage: Usage::default(),
+                finish_reason: None
+            })
+        );
+        let id = finish_tool(&mut state, &session, 5, "task", Value::Null, true);
+        assert_eq!(state.tool(&id).unwrap().report, None, "a failure has no report");
+        let id = finish_tool(&mut state, &session, 7, "read_file", json!({"steps": 1}), false);
+        assert_eq!(state.tool(&id).unwrap().report, None);
+    }
+
+    #[test]
+    fn the_task_list_is_bounded_and_rebuilt_on_replay() {
+        let session = session();
+        let many: Vec<Value> = (0..MAX_TODOS + 50)
+            .map(|n| json!({"id": n.to_string(), "content": "界".repeat(400), "status": "pending"}))
+            .collect();
+        let call = ToolCall::new("todo_write", json!({}));
+        let mut result = ToolResult::success(call.id.clone(), "");
+        result.structured = json!({"todos": many});
+        let events = vec![
+            event(&session, 1, EventKind::ToolCallStarted(call)),
+            event(&session, 2, EventKind::ToolCallFinished(result)),
+        ];
+        let mut state = AppState::resume(&session, events.clone());
+        assert_eq!(state.todos().len(), MAX_TODOS);
+        assert!(state.todos().iter().all(|todo| todo.content.len() <= MAX_TODO_BYTES));
+
+        state.toggle_todos();
+        state.clear_transcript();
+        assert_eq!(state.todos().len(), MAX_TODOS, "/clear hides history, not the task list");
+        state.replay(events.into_iter().take(1));
+        assert!(state.todos().is_empty(), "a replay starts from nothing");
+        assert!(state.todos_collapsed(), "and keeps the panel preference");
     }
 
     #[test]
@@ -1430,6 +2008,53 @@ mod tests {
     }
 
     #[test]
+    fn custom_commands_are_handed_to_the_shell_and_their_prompts_queue() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        state.set_custom_commands(vec![
+            ("review".into(), "Review the diff".into()),
+            ("team:deploy_v2".into(), "Deploy".into()),
+            ("help".into(), "never reached: built-ins win".into()),
+        ]);
+        assert_eq!(state.custom_commands().len(), 3);
+
+        type_text(&mut state, "/review src/lib.rs");
+        assert_eq!(state.submit(), Submission::Custom("/review src/lib.rs".into()));
+        assert!(state.input().is_empty());
+        assert_eq!(state.run_state(), RunState::Idle, "nothing runs until it is expanded");
+        assert_eq!(
+            state.submit_prompt("Review src/lib.rs carefully.".into()),
+            Submission::Run("Review src/lib.rs carefully.".into())
+        );
+        assert_eq!(state.run_state(), RunState::Running);
+
+        // Names that are not valid built-in command names still resolve when listed.
+        type_text(&mut state, "/team:deploy_v2 now");
+        assert_eq!(state.submit(), Submission::Custom("/team:deploy_v2 now".into()));
+        assert_eq!(state.submit_prompt("Deploy now.".into()), Submission::Queued);
+        assert_eq!(state.queued().collect::<Vec<_>>(), ["Deploy now."]);
+        assert_eq!(state.submit_prompt("  ".into()), Submission::Nothing);
+
+        type_text(&mut state, "/help");
+        assert_eq!(state.submit(), Submission::Command(Command::Help));
+        type_text(&mut state, "/reviews");
+        assert_eq!(state.submit(), Submission::Nothing, "an unlisted name is still unknown");
+        assert!(notices(&state).last().unwrap().1.contains("unknown command /reviews"));
+        state.input_mut().clear();
+
+        for index in 1..MAX_QUEUED_PROMPTS {
+            assert_eq!(state.submit_prompt(format!("p{index}")), Submission::Queued);
+        }
+        assert_eq!(state.submit_prompt("overflow".into()), Submission::Nothing);
+        assert!(notices(&state).last().unwrap().1.contains("already queued"));
+        assert_eq!(
+            state.take_unsaved_history(),
+            ["/review src/lib.rs", "/team:deploy_v2 now", "/help"],
+            "the typed line is what history remembers"
+        );
+    }
+
+    #[test]
     fn history_navigation_recalls_prompts_and_restores_the_draft() {
         let session = session();
         let mut state = AppState::new(&session);
@@ -1493,22 +2118,188 @@ mod tests {
         state.set_context_window(Some(1_000));
         assert_eq!(state.context_percent(), Some(0));
         let usage = Usage { input_tokens: 1_000_000, output_tokens: 500_000, ..Usage::default() };
-        state.apply(event(&session, 1, EventKind::Message(Message::user("x".repeat(2_000)))));
+        let prompt = Message::user("word ".repeat(400));
+        let prompt_tokens = harness_context::estimate_message(&prompt);
+        assert!((300..700).contains(&prompt_tokens), "{prompt_tokens}");
+        state.apply(event(&session, 1, EventKind::Message(prompt)));
         state.apply(event(
             &session,
             2,
             EventKind::RunFinished { reason: FinishReason::Completed, usage },
         ));
-        assert_eq!(state.context_tokens(), 500);
-        assert_eq!(state.context_percent(), Some(50));
+        assert_eq!(state.context_tokens(), prompt_tokens, "a run's usage is not prompt size");
+        assert_eq!(state.context_percent(), Some((prompt_tokens / 10) as u8));
+        assert!(!state.context_is_measured());
         assert_eq!(state.cost().total_micros(), None, "unpriced usage has no total");
 
         state.set_pricing(Some(ModelPricing::new(2_000_000, 10_000_000, 0, 0)));
         assert_eq!(state.cost().total_micros(), Some(7_000_000));
-        state.apply(event(&session, 3, EventKind::Message(Message::user("y".repeat(40_000)))));
+        state.apply(event(&session, 3, EventKind::Message(Message::user("y ".repeat(40_000)))));
         assert_eq!(state.context_percent(), Some(100), "the estimate is capped");
         state.set_context_window(Some(0));
         assert_eq!(state.context_percent(), None);
+    }
+
+    fn compaction_marker(summary: &str) -> Message {
+        let mut marker = harness_context::summary_message(summary, 1, "model");
+        marker.metadata[harness_runtime::COMPACTION_METADATA_KEY] = json!({"kept_from": null});
+        marker
+    }
+
+    #[test]
+    fn a_measured_model_view_replaces_the_transcript_estimate() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        let first = Message::user("a long prompt ".repeat(200));
+        let reply = Message::assistant("a long answer ".repeat(200));
+        let (first_tokens, reply_tokens) =
+            (harness_context::estimate_message(&first), harness_context::estimate_message(&reply));
+        let events = vec![
+            event(&session, 1, EventKind::Message(first)),
+            event(&session, 2, EventKind::Message(reply.clone())),
+        ];
+        for event in events.clone() {
+            state.apply(event);
+        }
+        assert_eq!(state.context_tokens(), first_tokens + reply_tokens);
+
+        // The shell measured the model view (say, after a compaction): that is the base.
+        state.set_context_view_tokens(120);
+        assert!(state.context_is_measured());
+        assert_eq!(state.context_tokens(), 120);
+        let next = Message::user("and one more thing");
+        let next_tokens = harness_context::estimate_message(&next);
+        let later = event(&session, 3, EventKind::Message(next));
+        state.apply(later.clone());
+        assert_eq!(state.context_tokens(), 120 + next_tokens, "later messages add to it");
+
+        // A lag replay re-applies every event without counting the measured ones twice.
+        let mut all = events;
+        all.push(later);
+        state.replay(all);
+        assert_eq!(state.context_tokens(), 120 + next_tokens);
+
+        // Tool calls and results are counted once, from their messages.
+        let call = ToolCall::new("read_file", json!({"path": "src/lib.rs"}));
+        let assistant = Message::assistant("").with_tool_calls(vec![call.clone()]);
+        let result = Message::tool(call.id.clone(), "read_file", "contents ".repeat(100));
+        let expected = state.context_tokens()
+            + harness_context::estimate_message(&assistant)
+            + harness_context::estimate_message(&result);
+        state.apply(event(&session, 4, EventKind::Message(assistant)));
+        state.apply(event(&session, 5, EventKind::ToolCallStarted(call.clone())));
+        state.apply(event(
+            &session,
+            6,
+            EventKind::ToolCallFinished(ToolResult::success(call.id, "contents ".repeat(100))),
+        ));
+        state.apply(event(&session, 7, EventKind::Message(result)));
+        assert_eq!(state.context_tokens(), expected);
+    }
+
+    #[test]
+    fn a_compaction_becomes_a_divider_and_restarts_the_context_estimate() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        state.apply(event(&session, 1, EventKind::Message(Message::user("x ".repeat(5_000)))));
+        let before = state.context_tokens();
+        state.apply(event(
+            &session,
+            2,
+            EventKind::Message(compaction_marker("## 1. User goals\nShip the parser fix.")),
+        ));
+        assert_eq!(state.context_tokens(), before, "the summary is not added on top");
+        let warning =
+            "context compacted: 42 earlier messages summarised (about 90000 → 1200 tokens)";
+        let compacted = event(&session, 3, EventKind::Warning { message: warning.into() });
+        state.apply(compacted.clone());
+
+        assert_eq!(state.transcript().len(), 2, "one divider, no user message, no notice");
+        assert_eq!(
+            state.transcript()[1],
+            TranscriptEntry::Compaction {
+                summary: "## 1. User goals\nShip the parser fix.".into(),
+                detail: "42 earlier messages summarised (about 90000 → 1200 tokens)".into(),
+                expanded: false,
+            }
+        );
+        assert!(notices(&state).is_empty());
+        assert_eq!(state.context_tokens(), 1_200, "the estimate restarts from the reported size");
+        assert!(state.context_is_measured());
+
+        let revision = state.entry_revision(1);
+        assert!(state.toggle_entry(1));
+        assert!(matches!(
+            state.transcript()[1],
+            TranscriptEntry::Compaction { expanded: true, .. }
+        ));
+        assert!(state.entry_revision(1) > revision);
+
+        // A warning with no persisted summary still gets a divider; a second warning
+        // never overwrites an earlier divider.
+        state.apply(event(
+            &session,
+            4,
+            EventKind::Warning {
+                message: "context compacted: 3 earlier messages summarised".into(),
+            },
+        ));
+        assert_eq!(
+            state.transcript()[2],
+            TranscriptEntry::Compaction {
+                summary: String::new(),
+                detail: "3 earlier messages summarised".into(),
+                expanded: false,
+            }
+        );
+        assert_eq!(state.context_tokens(), 1_200, "an unparseable size changes nothing");
+
+        // A newer exact measurement wins over the reported size, also across a replay.
+        state.set_context_view_tokens(900);
+        state.replay(vec![compacted]);
+        assert_eq!(state.context_tokens(), 900);
+        assert_eq!(tokens_after_compaction("(about 5 → 77 tokens)"), Some(77));
+        assert_eq!(tokens_after_compaction("no numbers"), None);
+    }
+
+    #[test]
+    fn hook_messages_are_notes_and_other_warnings_are_notices() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        let mut injected = Message::user("Remember: run cargo fmt before finishing.");
+        injected.metadata = json!({"source": "hook"});
+        state.apply(event(&session, 1, EventKind::Message(injected)));
+        let mut other = Message::user("typed by the user");
+        other.metadata = json!({"source": "editor"});
+        state.apply(event(&session, 2, EventKind::Message(other)));
+        state.apply(event(&session, 3, EventKind::Warning { message: "rate limited".into() }));
+        // The prefix must match exactly; similar text is an ordinary warning.
+        state.apply(event(
+            &session,
+            4,
+            EventKind::Warning { message: "the context compacted: is not a prefix".into() },
+        ));
+
+        assert_eq!(
+            state.transcript()[0],
+            TranscriptEntry::HookNote {
+                text: "Remember: run cargo fmt before finishing.".into(),
+                expanded: false
+            }
+        );
+        assert!(matches!(
+            &state.transcript()[1],
+            TranscriptEntry::Message { role: Role::User, text, .. } if text == "typed by the user"
+        ));
+        assert_eq!(
+            notices(&state),
+            [
+                (NoticeLevel::Warning, "rate limited"),
+                (NoticeLevel::Warning, "the context compacted: is not a prefix")
+            ]
+        );
+        assert!(state.toggle_entry(0), "a long hook note can be expanded");
+        assert!(state.context_tokens() > 0, "hook text is sent to the model, so it counts");
     }
 
     #[test]
@@ -1594,9 +2385,8 @@ mod tests {
         let popup = state.completion().unwrap();
         assert_eq!(popup.selected_item().unwrap().label, "/compact [focus]", "selection is stable");
         state.completion_mut().unwrap().select_next();
-        state.completion_mut().unwrap().select_next();
         assert!(state.accept_completion(), "an argument-less command can run on accept");
-        assert_eq!(state.input().value(), "/copy");
+        assert_eq!(state.input().value(), "/cost");
         state.dismiss_completion();
         assert!(state.completion().is_none());
     }
@@ -1659,6 +2449,24 @@ mod tests {
         assert_eq!(picker.selected_id(), None);
         picker.pop_filter();
         assert_eq!(picker.filter(), "FIX");
+
+        // Every term must match somewhere: title, detail, or id.
+        let detailed = SessionChoice {
+            id: SessionId::new(),
+            title: "Refactor the store".into(),
+            detail: "3d ago · 12 msgs".into(),
+        };
+        let id_prefix = detailed.id.to_string()[..6].to_owned();
+        let mut picker = SessionPicker::new(vec![choice("Store notes"), detailed.clone()]);
+        for character in "store 12 msgs".chars() {
+            picker.push_filter(character);
+        }
+        assert_eq!(picker.visible(), [&detailed]);
+        let mut picker = SessionPicker::new(vec![choice("Store notes"), detailed.clone()]);
+        for character in id_prefix.chars() {
+            picker.push_filter(character);
+        }
+        assert_eq!(picker.visible(), [&detailed], "sessions can be found by id");
     }
 
     #[test]
@@ -1680,6 +2488,10 @@ mod tests {
         assert_eq!(scroll.offset(), 0, "a scrolled-up view stays put as content grows");
         scroll.bottom();
         assert!(scroll.is_following());
+        scroll.set_offset(12);
+        assert_eq!((scroll.offset(), scroll.is_following()), (12, false));
+        scroll.set_offset(10_000);
+        assert_eq!((scroll.offset(), scroll.is_following()), (30, true));
         let mut empty = ScrollState::following();
         empty.up(3);
         assert!(empty.is_following(), "scrolling up with nothing above keeps following");

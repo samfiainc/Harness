@@ -23,6 +23,7 @@ mod gitinfo;
 mod highlight;
 mod history;
 mod input;
+mod keymap;
 mod keys;
 mod markdown;
 mod state;
@@ -40,20 +41,21 @@ pub use approval::{
     ApprovalResponder, ApprovalResponse, ChannelApprovalResponder, UnconfiguredApprovals,
 };
 pub use commands::{
-    COMMANDS, Command, CommandError, CommandHandler, CommandOutcome, CommandSpec,
-    UnavailableCommands,
+    COMMANDS, Command, CommandError, CommandHandler, CommandOutcome, CommandSpec, CopyTarget,
+    CustomCommands, ExportFormat, UnavailableCommands,
 };
 pub use completion::{
     Completion, CompletionItem, CompletionKind, MAX_INDEXED_FILES, index_workspace,
 };
 pub use gitinfo::current_branch;
 pub use history::{
-    DEFAULT_HISTORY_LIMIT, HISTORY_FILE_NAME, MAX_HISTORY_ENTRY_BYTES, PromptHistory,
+    DEFAULT_HISTORY_LIMIT, HISTORY_FILE_NAME, HistorySearch, MAX_HISTORY_ENTRY_BYTES, PromptHistory,
 };
 pub use input::{InputState, MAX_INPUT_BYTES};
 pub use state::{
-    AppState, MAX_QUEUED_PROMPTS, MAX_TOOL_OUTPUT_BYTES, NoticeLevel, Overlay, RunState,
-    ScrollState, SessionChoice, SessionPicker, Submission, ToolState, ToolStatus, TranscriptEntry,
+    AppState, MAX_QUEUED_PROMPTS, MAX_TODOS, MAX_TOOL_OUTPUT_BYTES, NoticeLevel, Overlay, RunState,
+    ScrollState, SessionChoice, SessionPicker, Submission, TaskReport, TodoCounts, TodoEntry,
+    TodoState, ToolState, ToolStatus, TranscriptEntry,
 };
 pub use theme::{Theme, ThemeName, UnknownTheme};
 pub use transcript::{RenderStats, TranscriptView};

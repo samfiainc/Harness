@@ -73,6 +73,21 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Clears the screen and makes the next frame repaint every cell.
+///
+/// This deliberately avoids [`ratatui::Terminal::clear`]: since Ratatui 0.30 it first
+/// asks the terminal where the cursor is and waits for the answer. That is a round
+/// trip through the same input stream the event loop reads, it blocks for up to two
+/// seconds when the terminal is slow to answer, and it fails outright when nothing
+/// answers at all (output going to a pipe, a recorder, some multiplexers). Resizing
+/// the viewport to its current size clears and invalidates it without asking anything.
+pub(crate) fn repaint<B: ratatui::backend::Backend>(
+    terminal: &mut ratatui::Terminal<B>,
+) -> std::result::Result<(), B::Error> {
+    let size = terminal.size()?;
+    terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))
+}
+
 /// Returns the terminal to its normal state. Idempotent and best-effort: every step is
 /// attempted even if an earlier one fails, because this also runs from the panic hook.
 pub(crate) fn restore() {
@@ -177,6 +192,114 @@ pub(crate) async fn termination_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A terminal that never answers a cursor position query, like a pipe or a
+    /// recorder. Counts what it was asked to do.
+    struct MuteTerminal {
+        inner: ratatui::backend::TestBackend,
+        clears: usize,
+    }
+
+    #[derive(Debug)]
+    struct NoAnswer;
+
+    impl std::fmt::Display for NoAnswer {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("the cursor position could not be read")
+        }
+    }
+
+    impl std::error::Error for NoAnswer {}
+
+    impl ratatui::backend::Backend for MuteTerminal {
+        type Error = NoAnswer;
+
+        fn draw<'a, I>(&mut self, content: I) -> std::result::Result<(), NoAnswer>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            self.inner.draw(content).map_err(|_| NoAnswer)
+        }
+
+        fn hide_cursor(&mut self) -> std::result::Result<(), NoAnswer> {
+            self.inner.hide_cursor().map_err(|_| NoAnswer)
+        }
+
+        fn show_cursor(&mut self) -> std::result::Result<(), NoAnswer> {
+            self.inner.show_cursor().map_err(|_| NoAnswer)
+        }
+
+        fn get_cursor_position(
+            &mut self,
+        ) -> std::result::Result<ratatui::layout::Position, NoAnswer> {
+            Err(NoAnswer)
+        }
+
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            position: P,
+        ) -> std::result::Result<(), NoAnswer> {
+            self.inner.set_cursor_position(position).map_err(|_| NoAnswer)
+        }
+
+        fn clear(&mut self) -> std::result::Result<(), NoAnswer> {
+            self.clears += 1;
+            self.inner.clear().map_err(|_| NoAnswer)
+        }
+
+        fn clear_region(
+            &mut self,
+            clear_type: ratatui::backend::ClearType,
+        ) -> std::result::Result<(), NoAnswer> {
+            self.clears += 1;
+            self.inner.clear_region(clear_type).map_err(|_| NoAnswer)
+        }
+
+        fn size(&self) -> std::result::Result<ratatui::layout::Size, NoAnswer> {
+            self.inner.size().map_err(|_| NoAnswer)
+        }
+
+        fn window_size(&mut self) -> std::result::Result<ratatui::backend::WindowSize, NoAnswer> {
+            self.inner.window_size().map_err(|_| NoAnswer)
+        }
+
+        fn flush(&mut self) -> std::result::Result<(), NoAnswer> {
+            self.inner.flush().map_err(|_| NoAnswer)
+        }
+    }
+
+    #[test]
+    fn repainting_clears_and_redraws_without_asking_the_terminal_anything() {
+        use ratatui::{Terminal, backend::TestBackend, widgets::Paragraph};
+        let backend = MuteTerminal { inner: TestBackend::new(12, 2), clears: 0 };
+        let mut terminal = Terminal::new(backend).unwrap();
+        let draw = |terminal: &mut Terminal<MuteTerminal>| {
+            terminal
+                .draw(|frame| frame.render_widget(Paragraph::new("hello"), frame.area()))
+                .unwrap();
+        };
+        let first_cell = |terminal: &Terminal<MuteTerminal>| {
+            terminal.backend().inner.buffer()[(0, 0)].symbol().to_owned()
+        };
+        draw(&mut terminal);
+        assert_eq!(first_cell(&terminal), "h");
+
+        // Ratatui's own clear needs the cursor position, which this terminal never
+        // gives: that is the failure repaint exists to avoid.
+        assert!(terminal.clear().is_err());
+
+        repaint(&mut terminal).unwrap();
+        assert_eq!(terminal.backend().clears, 1, "the screen was cleared exactly once");
+        assert_eq!(first_cell(&terminal), " ", "nothing is left on screen");
+        // The next frame repaints cells that did not change since the last one.
+        draw(&mut terminal);
+        assert_eq!(first_cell(&terminal), "h");
+
+        // It works at any size, including none.
+        terminal.backend_mut().inner.resize(0, 0);
+        repaint(&mut terminal).unwrap();
+        draw(&mut terminal);
+    }
 
     #[test]
     fn restoring_without_entering_is_harmless_and_repeatable() {

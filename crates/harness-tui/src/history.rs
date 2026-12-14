@@ -24,6 +24,111 @@ pub struct PromptHistory {
     limit: usize,
 }
 
+/// Characters a history search query may hold.
+const MAX_SEARCH_QUERY_CHARS: usize = 256;
+
+/// An incremental reverse search through the prompt history (Ctrl+R).
+///
+/// The query matches as a substring, ignoring case unless it contains an upper-case
+/// letter. Matches are visited from the newest prompt backwards.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HistorySearch {
+    query: String,
+    /// Index of the matching entry, if the query matches anything.
+    matched: Option<usize>,
+    /// What was in the editor when the search began; restored on cancel.
+    draft: String,
+}
+
+impl HistorySearch {
+    #[must_use]
+    pub fn new(draft: impl Into<String>) -> Self {
+        Self { query: String::new(), matched: None, draft: draft.into() }
+    }
+
+    #[must_use]
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    #[must_use]
+    pub fn draft(&self) -> &str {
+        &self.draft
+    }
+
+    /// The prompt the search currently points at.
+    #[must_use]
+    pub fn matched<'a>(&self, history: &'a PromptHistory) -> Option<&'a str> {
+        history.entries.get(self.matched?).map(String::as_str)
+    }
+
+    /// Whether something was typed and nothing matches it.
+    #[must_use]
+    pub fn is_failing(&self) -> bool {
+        !self.query.is_empty() && self.matched.is_none()
+    }
+
+    fn matches(&self, entry: &str) -> bool {
+        if self.query.chars().any(char::is_uppercase) {
+            entry.contains(&self.query)
+        } else {
+            entry.to_lowercase().contains(&self.query)
+        }
+    }
+
+    /// The newest matching entry strictly older than index `before`.
+    fn find_before(&self, history: &PromptHistory, before: usize) -> Option<usize> {
+        if self.query.is_empty() {
+            return None;
+        }
+        let before = before.min(history.entries.len());
+        (0..before).rev().find(|index| self.matches(&history.entries[*index]))
+    }
+
+    /// Extends the query. The search continues from the current match, so typing
+    /// narrows it instead of jumping back to the newest prompt.
+    pub fn push(&mut self, character: char, history: &PromptHistory) {
+        if character.is_control() || self.query.chars().count() >= MAX_SEARCH_QUERY_CHARS {
+            return;
+        }
+        self.query.push(character);
+        let from = self.matched.map_or(history.entries.len(), |index| index + 1);
+        self.matched = self.find_before(history, from);
+    }
+
+    /// Removes the last query character and searches again from the newest prompt.
+    pub fn pop(&mut self, history: &PromptHistory) {
+        self.query.pop();
+        self.matched = self.find_before(history, history.entries.len());
+    }
+
+    /// Moves to the next older match. Returns `false` (and stays put) at the oldest.
+    pub fn older(&mut self, history: &PromptHistory) -> bool {
+        let Some(current) = self.matched else { return false };
+        match self.find_before(history, current) {
+            Some(index) => {
+                self.matched = Some(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Moves back to the next newer match. Returns `false` (and stays put) at the newest.
+    pub fn newer(&mut self, history: &PromptHistory) -> bool {
+        let Some(current) = self.matched else { return false };
+        let newer = (current + 1..history.entries.len())
+            .find(|index| self.matches(&history.entries[*index]));
+        match newer {
+            Some(index) => {
+                self.matched = Some(index);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 impl Default for PromptHistory {
     fn default() -> Self {
         Self::new(DEFAULT_HISTORY_LIMIT)
@@ -178,6 +283,89 @@ fn private_file(path: &Path, append: bool) -> io::Result<fs::File> {
         options.mode(0o600);
     }
     options.open(path)
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    fn history() -> PromptHistory {
+        PromptHistory::from_entries(
+            ["fix the Parser", "run cargo test", "explain the parser error", "cargo fmt"]
+                .map(str::to_owned),
+            10,
+        )
+    }
+
+    fn typed(search: &mut HistorySearch, history: &PromptHistory, text: &str) {
+        for character in text.chars() {
+            search.push(character, history);
+        }
+    }
+
+    #[test]
+    fn typing_narrows_from_the_newest_match_backwards() {
+        let history = history();
+        let mut search = HistorySearch::new("my draft");
+        assert_eq!((search.matched(&history), search.is_failing()), (None, false));
+        assert_eq!(search.draft(), "my draft");
+
+        typed(&mut search, &history, "cargo");
+        assert_eq!(search.matched(&history), Some("cargo fmt"));
+        assert!(search.older(&history));
+        assert_eq!(search.matched(&history), Some("run cargo test"));
+        assert!(!search.older(&history), "nothing older matches");
+        assert_eq!(search.matched(&history), Some("run cargo test"), "it stays on the oldest");
+
+        // More typing keeps the current match when it still fits.
+        typed(&mut search, &history, " t");
+        assert_eq!((search.query(), search.matched(&history)), ("cargo t", Some("run cargo test")));
+        assert!(!search.newer(&history) && !search.older(&history));
+        search.pop(&history);
+        search.pop(&history);
+        assert_eq!(search.matched(&history), Some("cargo fmt"), "deleting searches afresh");
+        assert!(search.older(&history) && search.newer(&history));
+        assert_eq!(search.matched(&history), Some("cargo fmt"));
+    }
+
+    #[test]
+    fn case_is_ignored_unless_the_query_has_capitals() {
+        let history = history();
+        let mut search = HistorySearch::new("");
+        typed(&mut search, &history, "parser");
+        assert_eq!(search.matched(&history), Some("explain the parser error"));
+        assert!(search.older(&history));
+        assert_eq!(search.matched(&history), Some("fix the Parser"));
+
+        let mut exact = HistorySearch::new("");
+        typed(&mut exact, &history, "Parser");
+        assert_eq!(exact.matched(&history), Some("fix the Parser"));
+        assert!(!exact.older(&history));
+    }
+
+    #[test]
+    fn a_query_with_no_match_fails_without_losing_the_draft() {
+        let history = history();
+        let mut search = HistorySearch::new("draft");
+        typed(&mut search, &history, "zzz");
+        assert!(search.is_failing());
+        assert_eq!(search.matched(&history), None);
+        assert!(!search.older(&history) && !search.newer(&history));
+        search.pop(&history);
+        search.pop(&history);
+        search.pop(&history);
+        assert!(!search.is_failing(), "an empty query is not a failure");
+        search.pop(&history);
+
+        search.push('\u{1b}', &history);
+        assert_eq!(search.query(), "", "control characters are not searched for");
+        typed(&mut search, &history, &"x".repeat(MAX_SEARCH_QUERY_CHARS + 20));
+        assert_eq!(search.query().chars().count(), MAX_SEARCH_QUERY_CHARS);
+        let empty = PromptHistory::new(5);
+        let mut nothing = HistorySearch::new("");
+        nothing.push('a', &empty);
+        assert!(nothing.is_failing());
+    }
 }
 
 #[cfg(test)]

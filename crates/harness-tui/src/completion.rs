@@ -155,7 +155,11 @@ impl Completion {
 /// Computes the popup for the text around the cursor, if any applies: a slash command
 /// being typed as the first word, or an `@`-prefixed word anywhere.
 #[must_use]
-pub(crate) fn compute(input: &InputState, files: &[String]) -> Option<Completion> {
+pub(crate) fn compute(
+    input: &InputState,
+    files: &[String],
+    custom: &[(String, String)],
+) -> Option<Completion> {
     let value = input.value();
     let cursor = input.cursor();
     let before = &value[..cursor];
@@ -167,7 +171,8 @@ pub(crate) fn compute(input: &InputState, files: &[String]) -> Option<Completion
     if word_start == 0 && word.starts_with('/') && !word[1..].contains('/') {
         let word_end =
             value[cursor..].find(char::is_whitespace).map_or(value.len(), |index| cursor + index);
-        let items: Vec<CompletionItem> = commands::matching(&word[1..])
+        let prefix = word[1..].to_lowercase();
+        let mut items: Vec<CompletionItem> = commands::matching(&word[1..])
             .into_iter()
             .map(|spec| CompletionItem {
                 label: spec.usage(),
@@ -180,6 +185,26 @@ pub(crate) fn compute(input: &InputState, files: &[String]) -> Option<Completion
                 runnable: spec.argument.is_empty(),
             })
             .collect();
+        // Host-supplied commands follow the built-ins, which win a name clash.
+        items.extend(
+            custom
+                .iter()
+                .filter(|(name, _)| {
+                    name.to_lowercase().starts_with(&prefix) && !commands::is_builtin(name)
+                })
+                .take(MAX_ITEMS)
+                .map(|(name, description)| CompletionItem {
+                    label: format!("/{name}"),
+                    detail: description.clone(),
+                    // A custom command may take arguments: leave room to type them.
+                    replacement: format!("/{name} "),
+                    runnable: false,
+                }),
+        );
+        // A name typed in full is what the user means, even when it is also the prefix
+        // of an earlier command (`/mode` and `/model`).
+        let typed = format!("/{prefix}");
+        items.sort_by_key(|item| !item.replacement.trim_end().eq_ignore_ascii_case(&typed));
         return (!items.is_empty()).then_some(Completion {
             kind: CompletionKind::Command,
             range: 0..word_end,
@@ -232,6 +257,45 @@ mod tests {
     }
 
     #[test]
+    fn a_command_typed_in_full_is_offered_first() {
+        let labels = |text: &str| -> Vec<String> {
+            compute(&input(text), &[], &[])
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|item| item.label)
+                .collect()
+        };
+        assert_eq!(labels("/mode")[0], "/mode [plan|ask|accept-edits|auto]");
+        assert_eq!(labels("/mod")[0], "/model [name]", "a prefix keeps registry order");
+        assert_eq!(labels("/MODE")[0], "/mode [plan|ask|accept-edits|auto]");
+        assert_eq!(labels("/co"), ["/compact [focus]", "/cost", "/copy [code]"]);
+        let custom = vec![("rev".to_owned(), String::new()), ("review".to_owned(), String::new())];
+        let completion = compute(&input("/review"), &[], &custom).unwrap();
+        assert_eq!(completion.items[0].label, "/review");
+    }
+
+    #[test]
+    fn custom_commands_complete_after_the_built_ins() {
+        let custom = vec![
+            ("review".to_owned(), "Review the current diff".to_owned()),
+            ("Release-notes".to_owned(), "Draft release notes".to_owned()),
+            ("help".to_owned(), "shadowed by the built-in".to_owned()),
+        ];
+        let completion = compute(&input("/re"), &[], &custom).unwrap();
+        let labels: Vec<&str> = completion.items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["/sessions", "/undo", "/review", "/Release-notes"]);
+        let review = &completion.items[2];
+        assert_eq!(review.detail, "Review the current diff");
+        assert_eq!(review.replacement, "/review ");
+        assert!(!review.runnable, "it may need arguments");
+        let help = compute(&input("/he"), &[], &custom).unwrap();
+        assert_eq!(help.items.len(), 1, "a built-in name is not offered twice");
+        assert!(compute(&input("/rev"), &[], &[]).is_none());
+        assert!(compute(&input("/rev"), &[], &custom).is_some());
+    }
+
+    #[test]
     fn fuzzy_matching_is_a_case_insensitive_subsequence() {
         assert!(fuzzy_score("smr", "src/main.rs").is_some());
         assert!(fuzzy_score("SMR", "src/main.rs").is_some());
@@ -254,20 +318,20 @@ mod tests {
 
     #[test]
     fn slash_completion_applies_to_the_first_word_only() {
-        let completion = compute(&input("/c"), &[]).unwrap();
+        let completion = compute(&input("/c"), &[], &[]).unwrap();
         assert_eq!(completion.kind, CompletionKind::Command);
         assert_eq!(completion.range, 0..2);
         let labels: Vec<&str> = completion.items.iter().map(|item| item.label.as_str()).collect();
-        assert_eq!(labels, ["/clear", "/compact [focus]", "/cost", "/copy"]);
+        assert_eq!(labels, ["/clear", "/compact [focus]", "/cost", "/copy [code]"]);
         assert!(completion.items[0].runnable);
         assert_eq!(completion.items[1].replacement, "/compact ");
         assert!(!completion.items[1].runnable);
 
-        assert!(compute(&input("/"), &[]).is_some());
-        assert!(compute(&input("/zz"), &[]).is_none());
-        assert!(compute(&input("/model x"), &[]).is_none());
-        assert!(compute(&input("say /c"), &[]).is_none());
-        assert!(compute(&input("/usr/b"), &[]).is_none());
+        assert!(compute(&input("/"), &[], &[]).is_some());
+        assert!(compute(&input("/zz"), &[], &[]).is_none());
+        assert!(compute(&input("/model x"), &[], &[]).is_none());
+        assert!(compute(&input("say /c"), &[], &[]).is_none());
+        assert!(compute(&input("/usr/b"), &[], &[]).is_none());
     }
 
     #[test]
@@ -277,23 +341,29 @@ mod tests {
         for _ in 0.." and fix".len() {
             editor.left();
         }
-        let completion = compute(&editor, &files).unwrap();
+        let completion = compute(&editor, &files, &[]).unwrap();
         assert_eq!(completion.kind, CompletionKind::File);
         assert_eq!(&editor.value()[completion.range.clone()], "@mark");
         assert_eq!(completion.items[0].replacement, "@src/markdown.rs ");
 
-        assert_eq!(compute(&input("@"), &files).unwrap().items.len(), files.len());
-        assert!(compute(&input("email@example"), &files).is_none());
-        assert!(compute(&input("@nomatchatall"), &files).is_none());
-        assert!(compute(&input("界 @src"), &files).is_some(), "multi-byte text before the word");
-        assert!(compute(&input("@src "), &files).is_none(), "a finished word closes the popup");
+        assert_eq!(compute(&input("@"), &files, &[]).unwrap().items.len(), files.len());
+        assert!(compute(&input("email@example"), &files, &[]).is_none());
+        assert!(compute(&input("@nomatchatall"), &files, &[]).is_none());
+        assert!(
+            compute(&input("界 @src"), &files, &[]).is_some(),
+            "multi-byte text before the word"
+        );
+        assert!(
+            compute(&input("@src "), &files, &[]).is_none(),
+            "a finished word closes the popup"
+        );
     }
 
     #[test]
     fn selection_wraps_in_both_directions() {
-        let mut completion = compute(&input("/c"), &[]).unwrap();
+        let mut completion = compute(&input("/c"), &[], &[]).unwrap();
         completion.select_previous();
-        assert_eq!(completion.selected_item().unwrap().label, "/copy");
+        assert_eq!(completion.selected_item().unwrap().label, "/copy [code]");
         completion.select_next();
         assert_eq!(completion.selected, 0);
     }

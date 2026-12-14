@@ -14,7 +14,7 @@ use chrono_free::relative_age;
 use crossterm::event::EventStream;
 use futures::StreamExt;
 use harness_core::{Event, ModelPricing, Session, SessionId};
-use harness_runtime::{Agent, RunReport, RuntimeError};
+use harness_runtime::{Agent, PermissionMode, RunReport, RuntimeError};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::{
     io::AsyncReadExt,
@@ -23,9 +23,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AppState, ApprovalResponder, Command, CommandHandler, CommandOutcome, NoticeLevel, Overlay,
-    PromptHistory, RunState, SessionChoice, SessionPicker, ThemeName, TranscriptView,
-    UnavailableCommands, UnconfiguredApprovals, clipboard, commands, completion, gitinfo, history,
+    AppState, ApprovalResponder, Command, CommandHandler, CommandOutcome, CopyTarget,
+    CustomCommands, ExportFormat, NoticeLevel, Overlay, PromptHistory, RunState, SessionChoice,
+    SessionPicker, Submission, ThemeName, TranscriptView, UnavailableCommands,
+    UnconfiguredApprovals, clipboard, commands, completion, gitinfo, history,
     keys::{self, Action},
     terminal::{self, TerminalGuard},
     ui,
@@ -33,6 +34,14 @@ use crate::{
 
 /// Redraws are coalesced to at most this rate (60 frames per second).
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+/// Session grants listed by `/status` and `/permissions` before the rest are counted.
+const MAX_LISTED_GRANTS: usize = 50;
+/// Custom commands taken from the host.
+const MAX_CUSTOM_COMMANDS: usize = 500;
+/// File names `/export` tries before giving up on finding an unused one.
+const MAX_EXPORT_NAMES: usize = 1_000;
+/// Appended to the title of a forked session so the picker can tell the two apart.
+const FORK_SUFFIX: &str = " (fork)";
 /// Bytes of `git diff` output shown by `/diff`.
 const MAX_DIFF_BYTES: u64 = 256 * 1024;
 /// How long `/diff` waits for git.
@@ -59,6 +68,9 @@ pub struct TuiOptions {
     pub command_handler: Arc<dyn CommandHandler>,
     /// Receives the user's tool approval decisions.
     pub approval_responder: Arc<dyn ApprovalResponder>,
+    /// Slash commands supplied by the host (for example `.harness/commands`), offered
+    /// in the completion popup and expanded into prompts.
+    pub custom_commands: Option<Arc<dyn CustomCommands>>,
 }
 
 impl Default for TuiOptions {
@@ -72,6 +84,7 @@ impl Default for TuiOptions {
             history_limit: history::DEFAULT_HISTORY_LIMIT,
             command_handler: Arc::new(UnavailableCommands),
             approval_responder: Arc::new(UnconfiguredApprovals),
+            custom_commands: None,
         }
     }
 }
@@ -86,6 +99,7 @@ impl fmt::Debug for TuiOptions {
             .field("context_window", &self.context_window)
             .field("mouse", &self.mouse)
             .field("history_limit", &self.history_limit)
+            .field("custom_commands", &self.custom_commands.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -130,6 +144,12 @@ impl TuiOptions {
     #[must_use]
     pub fn with_approval_responder(mut self, responder: Arc<dyn ApprovalResponder>) -> Self {
         self.approval_responder = responder;
+        self
+    }
+
+    #[must_use]
+    pub fn with_custom_commands(mut self, commands: Arc<dyn CustomCommands>) -> Self {
+        self.custom_commands = Some(commands);
         self
     }
 }
@@ -223,7 +243,8 @@ impl Shell {
         state.set_theme(ThemeName::from_env(options.theme));
         state.set_pricing(options.pricing);
         state.set_context_window(options.context_window);
-        let shell = Self {
+        state.set_permission_mode(agent.permissions().mode());
+        let mut shell = Self {
             agent,
             options,
             state,
@@ -234,8 +255,65 @@ impl Shell {
             history_writer: None,
             terminal_output: Vec::new(),
         };
+        shell.measure_context();
+        shell.refresh_custom_commands();
         shell.refresh_workspace();
         shell
+    }
+
+    /// Re-reads the host's custom commands for the completion popup and the help.
+    fn refresh_custom_commands(&mut self) {
+        if let Some(custom) = &self.options.custom_commands {
+            let mut commands = custom.list();
+            commands.retain(|(name, _)| !name.is_empty() && !name.contains(char::is_whitespace));
+            commands.truncate(MAX_CUSTOM_COMMANDS);
+            self.state.set_custom_commands(commands);
+        }
+    }
+
+    /// Expands a host-supplied slash command and sends the result as a prompt.
+    fn run_custom(&mut self, line: String) {
+        let expanded =
+            self.options.custom_commands.as_ref().and_then(|custom| custom.expand(&line));
+        let name = commands::slash_word(&line).unwrap_or_default().to_owned();
+        let failure = match expanded {
+            Some(Ok(prompt)) if prompt.trim().is_empty() => {
+                format!("/{name} expanded to an empty prompt; nothing was sent")
+            }
+            Some(Ok(prompt)) if prompt.len() > crate::MAX_INPUT_BYTES => format!(
+                "/{name} expanded to {} bytes, more than a prompt may hold ({})",
+                prompt.len(),
+                crate::MAX_INPUT_BYTES
+            ),
+            Some(Ok(prompt)) => match self.state.submit_prompt(prompt) {
+                Submission::Run(prompt) => return self.start_run(prompt),
+                Submission::Nothing => String::new(),
+                _ => return,
+            },
+            Some(Err(error)) => format!("/{name}: {error}"),
+            None => {
+                // The command vanished since it was listed (its file was removed).
+                self.refresh_custom_commands();
+                format!("/{name} is no longer available")
+            }
+        };
+        if !failure.is_empty() {
+            self.state.push_notice(NoticeLevel::Error, failure);
+        }
+        // Hand the line back so it can be fixed or sent again.
+        if self.state.input().is_empty() {
+            self.state.input_mut().set(&line);
+        }
+    }
+
+    /// Measures what would be sent to the model now: the session's model view (the
+    /// transcript after compaction), not the whole transcript and not a run's
+    /// cumulative usage. Only possible while the shell holds the session.
+    fn measure_context(&mut self) {
+        if let Some(session) = &self.session {
+            let view = harness_runtime::context_view(&session.messages);
+            self.state.set_context_view_tokens(harness_context::estimate_messages(&view));
+        }
     }
 
     /// Starts the task that appends prompts to the history file, one at a time and in
@@ -338,6 +416,7 @@ impl Shell {
                 self.state.sync_session(&session);
                 self.session = Some(*session);
                 self.active = None;
+                self.measure_context();
                 match result {
                     Ok(_) | Err(RuntimeError::Cancelled) => {}
                     // Provider and protocol failures are already shown from durable
@@ -386,6 +465,8 @@ impl Shell {
                             .push_notice(NoticeLevel::Error, format!("{command} failed: {error}"));
                     }
                 }
+                // A command may have rewritten the conversation (/compact, /undo).
+                self.measure_context();
                 if let Some(prompt) = self.state.next_queued() {
                     self.start_run(prompt);
                 }
@@ -440,6 +521,11 @@ impl Shell {
             Action::OpenSession(id) => self.open_session(id).await,
             Action::Suspend => return Flow::Suspend,
             Action::Redraw => return Flow::Repaint,
+            Action::Custom(line) => self.run_custom(line),
+            Action::CycleMode => {
+                let mode = self.agent.permissions().mode().next();
+                self.set_mode(mode);
+            }
         }
         Flow::Continue
     }
@@ -464,7 +550,76 @@ impl Shell {
                 let model = self.state.model().to_owned();
                 self.state.push_notice(NoticeLevel::Info, format!("model: {model}"));
             }
-            Command::Copy => self.copy_last_response(),
+            Command::Mode(None) => {
+                let mode = self.agent.permissions().mode();
+                self.state.set_permission_mode(mode);
+                self.state.push_notice(
+                    NoticeLevel::Info,
+                    format!("permission mode: {mode} — {}", mode_summary(mode)),
+                );
+            }
+            Command::Mode(Some(mode)) => {
+                self.set_mode(mode);
+                self.state.push_notice(
+                    NoticeLevel::Info,
+                    format!("permission mode: {mode} — {}", mode_summary(mode)),
+                );
+            }
+            Command::Tasks => {
+                if self.state.todos().is_empty() {
+                    self.state.push_notice(
+                        NoticeLevel::Info,
+                        "there is no task list yet — the model writes one with todo_write",
+                    );
+                } else {
+                    self.state.toggle_todos();
+                }
+            }
+            Command::Export(format) => self.export(format).await,
+            Command::Fork => self.fork().await,
+            Command::Status => {
+                let report = self.status_report();
+                self.state.push_notice(NoticeLevel::Info, report);
+            }
+            Command::Permissions { clear: false } => {
+                let grants = self.agent.permissions().grants();
+                let text = if grants.is_empty() {
+                    "no approvals are remembered for this session".to_owned()
+                } else {
+                    let mut text = format!(
+                        "Session grants ({}) — tool calls matching these run without asking:",
+                        grants.len()
+                    );
+                    for grant in grants.iter().take(MAX_LISTED_GRANTS) {
+                        text.push_str(&format!("\n  {grant}"));
+                    }
+                    if grants.len() > MAX_LISTED_GRANTS {
+                        text.push_str(&format!(
+                            "\n  … and {} more",
+                            grants.len() - MAX_LISTED_GRANTS
+                        ));
+                    }
+                    text.push_str("\n/permissions clear forgets them");
+                    text
+                };
+                self.state.push_notice(NoticeLevel::Info, text);
+            }
+            Command::Permissions { clear: true } => {
+                let permissions = self.agent.permissions();
+                let count = permissions.grants().len();
+                permissions.clear_grants();
+                self.state.push_notice(
+                    NoticeLevel::Info,
+                    match count {
+                        0 => "there were no session grants to clear".to_owned(),
+                        1 => "cleared 1 session grant; that tool call will ask again".to_owned(),
+                        count => format!(
+                            "cleared {count} session grants; those tool calls will ask again"
+                        ),
+                    },
+                );
+            }
+            Command::Copy(target) => self.copy(target),
             Command::Diff => self.spawn_diff(),
             Command::Sessions => self.open_picker().await,
             Command::New => self.new_session().await,
@@ -475,23 +630,208 @@ impl Shell {
         Flow::Continue
     }
 
-    fn copy_last_response(&mut self) {
-        let Some(text) = self.state.last_assistant_text().map(str::to_owned) else {
-            self.state.push_notice(NoticeLevel::Warning, "there is no response to copy yet");
+    /// Switches the permission mode. It takes effect immediately, including for a run
+    /// that is already in progress.
+    fn set_mode(&mut self, mode: PermissionMode) {
+        self.agent.permissions().set_mode(mode);
+        self.state.set_permission_mode(mode);
+    }
+
+    /// The `/status` report: what is running, where, under which permissions, and what
+    /// it has cost so far.
+    fn status_report(&self) -> String {
+        let state = &self.state;
+        let permissions = self.agent.permissions();
+        let mode = permissions.mode();
+        let usage = state.usage();
+        let mut workspace = state.workspace().display().to_string();
+        if let Some(branch) = state.git_branch() {
+            workspace.push_str(&format!(" ({branch})"));
+        }
+        let cost = match (state.pricing(), state.cost().total_micros()) {
+            (Some(_), Some(total)) => ui::format_cost(total),
+            (Some(_), None) => {
+                format!("at least {}", ui::format_cost(state.cost().known_cost().total_micros()))
+            }
+            (None, _) => "no pricing configured for this model".to_owned(),
+        };
+        let context = match state.context_percent() {
+            Some(percent) => {
+                format!("about {} tokens (~{percent}% of the window)", state.context_tokens())
+            }
+            None => format!("about {} tokens", state.context_tokens()),
+        };
+        let grants = permissions.grants();
+        let grants = if grants.is_empty() {
+            "none".to_owned()
+        } else {
+            let mut listed: Vec<String> =
+                grants.iter().take(MAX_LISTED_GRANTS).map(ToString::to_string).collect();
+            if grants.len() > MAX_LISTED_GRANTS {
+                listed.push(format!("… and {} more", grants.len() - MAX_LISTED_GRANTS));
+            }
+            listed.join(", ")
+        };
+        let run = match state.run_state() {
+            RunState::Idle => "idle",
+            RunState::Running => "running",
+            RunState::Cancelling => "cancelling",
+        };
+        format!(
+            "Status\n  model      {}\n  mode       {mode} — {}\n  session    {} · {} · {run}\n  workspace  {workspace}\n  tokens     input {} · output {} · cache read {} · cache write {}\n  cost       {cost}\n  context    {context}\n  grants     {grants}",
+            state.model(),
+            mode_summary(mode),
+            state.session_id(),
+            if state.title().is_empty() { "untitled" } else { state.title() },
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+        )
+    }
+
+    /// Writes the session transcript to a new file in the workspace.
+    async fn export(&mut self, format: ExportFormat) {
+        let Some(session) = self.session.as_ref() else {
+            self.state.push_notice(NoticeLevel::Warning, "/export must wait for the run to finish");
+            return;
+        };
+        let events = match self.agent.store().events(session.id).await {
+            Ok(events) => events,
+            Err(error) => {
+                self.state.push_notice(
+                    NoticeLevel::Error,
+                    format!("/export failed: could not read the session's events: {error}"),
+                );
+                return;
+            }
+        };
+        let options = harness_runtime::ExportOptions::default();
+        let redactor = harness_runtime::NoRedaction;
+        let rendered = match format {
+            ExportFormat::Markdown => {
+                harness_runtime::export_markdown(session, &events, options, &redactor)
+            }
+            ExportFormat::Json => {
+                harness_runtime::export_json(session, &events, options, &redactor)
+            }
+        };
+        let export = match rendered {
+            Ok(export) => export,
+            Err(error) => {
+                self.state.push_notice(NoticeLevel::Error, format!("/export failed: {error}"));
+                return;
+            }
+        };
+        let workspace = self.state.workspace().to_path_buf();
+        let stem = format!("harness-session-{}", session.id.short());
+        let written = tokio::task::spawn_blocking(move || {
+            write_export(&workspace, &stem, format.extension(), &export)
+        })
+        .await;
+        match written {
+            Ok(Ok(written)) => {
+                let mut message = format!(
+                    "exported the session as {format} to {} ({} bytes)",
+                    written.path.display(),
+                    written.bytes
+                );
+                if let Some(directory) = written.artifacts {
+                    message.push_str(&format!(
+                        "; {} oversized item{} it refers to {} in {}",
+                        written.artifact_count,
+                        if written.artifact_count == 1 { "" } else { "s" },
+                        if written.artifact_count == 1 { "is" } else { "are" },
+                        directory.display()
+                    ));
+                }
+                self.state.push_notice(NoticeLevel::Info, message);
+            }
+            Ok(Err(error)) => {
+                self.state.push_notice(NoticeLevel::Error, format!("/export failed: {error}"));
+            }
+            Err(error) => {
+                self.state.push_notice(NoticeLevel::Error, format!("/export failed: {error}"));
+            }
+        }
+    }
+
+    /// Copies the session (snapshot and history) and continues in the copy.
+    async fn fork(&mut self) {
+        if self.active.is_some() || self.session.is_none() {
+            self.state.push_notice(NoticeLevel::Warning, "finish or cancel the run before forking");
+            return;
+        }
+        let source = self.state.session_id();
+        let store = Arc::clone(self.agent.store());
+        let forked = async {
+            let mut forked = harness_runtime::fork_session(&*store, source).await?.session;
+            if !forked.title.ends_with(FORK_SUFFIX) {
+                forked.title.push_str(FORK_SUFFIX);
+                store.save(&forked).await?;
+            }
+            let events = store.events(forked.id).await?;
+            Ok::<_, harness_runtime::StoreError>((forked, events))
+        };
+        match forked.await {
+            Ok((session, events)) => {
+                let id = session.id;
+                self.adopt(session, events);
+                self.state.push_notice(
+                    NoticeLevel::Info,
+                    format!(
+                        "forked session {} — you are now in the copy, {}; the original is unchanged",
+                        source.short(),
+                        id.short()
+                    ),
+                );
+            }
+            Err(error) => {
+                self.state.push_notice(NoticeLevel::Error, format!("/fork failed: {error}"));
+            }
+        }
+    }
+
+    /// Copies the last response, or its last code block, through the terminal.
+    fn copy(&mut self, target: CopyTarget) {
+        let (what, text) = match target {
+            CopyTarget::Response => {
+                ("response", self.state.last_assistant_text().map(str::to_owned))
+            }
+            CopyTarget::Code => ("code block", self.state.last_code_block()),
+        };
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            self.state.push_notice(
+                NoticeLevel::Warning,
+                match target {
+                    CopyTarget::Response => "there is no response to copy yet",
+                    CopyTarget::Code => "no response contains a code block to copy",
+                },
+            );
             return;
         };
         match clipboard::osc52(&text) {
             Some(sequence) => {
                 self.terminal_output.push(sequence);
+                let detail = match target {
+                    CopyTarget::Response => String::new(),
+                    CopyTarget::Code => {
+                        let lines = text.lines().count();
+                        format!(" ({lines} line{} of code)", if lines == 1 { "" } else { "s" })
+                    }
+                };
                 self.state.push_notice(
                     NoticeLevel::Info,
-                    format!("copied {} characters to the clipboard", text.chars().count()),
+                    format!(
+                        "copied {} characters to the clipboard{detail}",
+                        text.chars().count()
+                    ),
                 );
             }
             None => self.state.push_notice(
                 NoticeLevel::Warning,
                 format!(
-                    "the response is too large to copy through the terminal ({} bytes; the limit is {})",
+                    "the {what} is too large to copy through the terminal ({} bytes; the limit is {})",
                     text.len(),
                     clipboard::MAX_CLIPBOARD_BYTES
                 ),
@@ -539,18 +879,26 @@ impl Shell {
             Ok(mut sessions) => {
                 sessions.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at));
                 let now = chrono_free::now_seconds();
+                let current = self.state.session_id();
                 let choices = sessions
                     .into_iter()
+                    // Sub-agent sessions belong to the run that spawned them.
+                    .filter(|summary| summary.parent_id.is_none())
                     .map(|summary| SessionChoice {
                         id: summary.id,
                         detail: format!(
-                            "{} · {} msg{} · {}",
+                            "{}{} · {} msg{} · {}",
+                            if summary.id == current { "current · " } else { "" },
                             relative_age(now.saturating_sub(summary.updated_at.timestamp())),
                             summary.message_count,
                             if summary.message_count == 1 { "" } else { "s" },
                             summary.id.short()
                         ),
-                        title: summary.title,
+                        title: if summary.title.trim().is_empty() {
+                            "(untitled)".to_owned()
+                        } else {
+                            summary.title
+                        },
                     })
                     .collect();
                 self.state.set_overlay(Overlay::Sessions(SessionPicker::new(choices)));
@@ -612,7 +960,99 @@ impl Shell {
     fn adopt(&mut self, session: Session, events: Vec<Event>) {
         self.state.switch_session(&session, events);
         self.session = Some(session);
+        self.measure_context();
+        self.refresh_custom_commands();
         self.refresh_workspace();
+    }
+}
+
+/// Where `/export` put the transcript.
+#[derive(Debug)]
+struct WrittenExport {
+    path: PathBuf,
+    bytes: usize,
+    /// Directory holding oversized strings the transcript refers to, if there are any.
+    artifacts: Option<PathBuf>,
+    artifact_count: usize,
+}
+
+/// Writes an export to a new file `<stem>[-n].<extension>` in `workspace`, never
+/// overwriting an existing file, readable only by the owner (a transcript can contain
+/// anything the session saw). Oversized strings go to a sibling `.artifacts` directory
+/// under the file names the transcript refers to them by.
+fn write_export(
+    workspace: &Path,
+    stem: &str,
+    extension: &str,
+    export: &harness_runtime::TranscriptExport,
+) -> io::Result<WrittenExport> {
+    use std::io::Write;
+    let create = |path: &Path| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    };
+    for attempt in 1..=MAX_EXPORT_NAMES {
+        let name = if attempt == 1 { stem.to_owned() } else { format!("{stem}-{attempt}") };
+        let path = workspace.join(format!("{name}.{extension}"));
+        let mut file = match create(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("could not create {}: {error}", path.display()),
+                ));
+            }
+        };
+        file.write_all(export.content.as_bytes())?;
+        file.flush()?;
+        let mut written =
+            WrittenExport { path, bytes: export.content.len(), artifacts: None, artifact_count: 0 };
+        if !export.artifacts.is_empty() {
+            let directory = workspace.join(format!("{name}.artifacts"));
+            std::fs::create_dir_all(&directory)?;
+            for artifact in &export.artifacts {
+                let file_name = Path::new(&artifact.reference.file_name);
+                // The names come from the exporter; still refuse anything that is not a
+                // plain file name, so nothing can be written outside the directory.
+                let plain = file_name.components().count() == 1
+                    && file_name.file_name().is_some_and(|name| name == file_name.as_os_str());
+                if !plain {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("unsafe artifact name {:?}", artifact.reference.file_name),
+                    ));
+                }
+                let mut file = create(&directory.join(file_name))?;
+                file.write_all(artifact.contents.as_bytes())?;
+                written.artifact_count += 1;
+            }
+            written.artifacts = Some(directory);
+        }
+        return Ok(written);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "{MAX_EXPORT_NAMES} exports named {stem}.{extension} already exist in {}",
+            workspace.display()
+        ),
+    ))
+}
+
+/// What a permission mode lets the agent do without asking.
+const fn mode_summary(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Plan => "read-only: edits, commands and network calls are refused",
+        PermissionMode::Ask => "reads run freely; everything else asks first",
+        PermissionMode::AcceptEdits => "reads and file edits run freely; commands and network ask",
+        PermissionMode::Auto => "everything runs without asking (deny rules still apply)",
     }
 }
 
@@ -704,7 +1144,7 @@ pub async fn run(agent: Agent, session: Session, options: TuiOptions) -> Result<
     let guard = TerminalGuard::enter(mouse)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
         .context("initialize terminal backend")?;
-    terminal.clear().context("clear terminal")?;
+    terminal::repaint(&mut terminal).context("clear terminal")?;
     let outcome =
         event_loop(&mut shell, &mut terminal, &guard, &mut runtime_events, &mut background_rx)
             .await;
@@ -772,6 +1212,10 @@ async fn event_loop(
                     })
                     .context("draw terminal interface")?;
                 frames.drawn(Instant::now());
+                if shell.view.is_settling() {
+                    // Off-screen entries are still being re-wrapped: keep drawing.
+                    frames.request();
+                }
                 continue;
             }
             () = &mut termination => Flow::Quit,
@@ -823,13 +1267,13 @@ async fn event_loop(
         frames.request();
         match flow {
             Flow::Continue => {}
-            Flow::Repaint => terminal.clear().context("clear terminal")?,
+            Flow::Repaint => terminal::repaint(terminal).context("clear terminal")?,
             Flow::Quit => return Ok(()),
             Flow::Suspend => {
                 guard.pause();
                 let suspended = terminal::suspend_process().await;
                 guard.resume()?;
-                terminal.clear().context("clear terminal")?;
+                terminal::repaint(terminal).context("clear terminal")?;
                 if !suspended {
                     shell
                         .state
@@ -891,6 +1335,10 @@ mod tests {
                             message,
                             Background::RunFinished { .. } | Background::CommandFinished { .. } | Background::Diff(_)
                         );
+                        // As in the event loop: a finished run's events come first.
+                        while let Ok(event) = self.events.try_recv() {
+                            self.shell.on_runtime_event(event);
+                        }
                         self.shell.on_background(message).await;
                         if finished && self.shell.active.is_none() {
                             while let Ok(event) = self.events.try_recv() {
@@ -912,6 +1360,7 @@ mod tests {
             let action = match self.shell.state.submit() {
                 crate::Submission::Run(prompt) => Action::Run(prompt),
                 crate::Submission::Command(command) => Action::Command(command),
+                crate::Submission::Custom(line) => Action::Custom(line),
                 crate::Submission::Nothing | crate::Submission::Queued => Action::None,
             };
             self.shell.on_action(action).await
@@ -1013,6 +1462,10 @@ mod tests {
         assert_eq!(harness.shell.terminal_output, [clipboard::osc52("The answer.").unwrap()]);
         assert!(harness.notices().iter().any(|notice| notice.contains("copied 11 characters")));
 
+        harness.submit("/copy code").await;
+        assert!(harness.notices().pop().unwrap().contains("no response contains a code block"));
+        harness.submit("/tasks").await;
+        assert!(harness.notices().pop().unwrap().contains("no task list yet"));
         harness.submit("/help").await;
         assert_eq!(*harness.shell.state.overlay(), Overlay::Help);
         assert_eq!(harness.submit("/clear").await, Flow::Repaint);
@@ -1020,6 +1473,71 @@ mod tests {
         assert_eq!(harness.submit("/quit").await, Flow::Quit);
         assert_eq!(harness.shell.on_action(Action::Suspend).await, Flow::Suspend);
         assert_eq!(harness.shell.on_action(Action::Redraw).await, Flow::Repaint);
+    }
+
+    #[tokio::test]
+    async fn the_permission_mode_follows_the_runtime_and_changes_it() {
+        let mut harness = harness(ScriptedProvider::text("x"), TuiOptions::default()).await;
+        let permissions = harness.shell.agent.permissions().clone();
+        assert_eq!(permissions.mode(), PermissionMode::Auto, "a bare agent allows everything");
+        assert_eq!(harness.shell.state.permission_mode(), PermissionMode::Auto);
+
+        // Shift+Tab walks the cycle and the runtime sees every step.
+        for expected in [
+            PermissionMode::Plan,
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+        ] {
+            assert_eq!(harness.shell.on_action(Action::CycleMode).await, Flow::Continue);
+            assert_eq!(permissions.mode(), expected);
+            assert_eq!(harness.shell.state.permission_mode(), expected);
+        }
+
+        harness.submit("/mode plan").await;
+        assert_eq!(permissions.mode(), PermissionMode::Plan);
+        assert!(harness.notices().pop().unwrap().starts_with("permission mode: plan — read-only"));
+
+        // A change made elsewhere (the host, a hook) is picked up when asked.
+        permissions.set_mode(PermissionMode::AcceptEdits);
+        harness.submit("/mode").await;
+        assert_eq!(harness.shell.state.permission_mode(), PermissionMode::AcceptEdits);
+        assert!(harness.notices().pop().unwrap().starts_with("permission mode: accept-edits"));
+
+        // The mode can be changed while a run is active.
+        harness.submit("go").await;
+        harness.submit("/mode ask").await;
+        assert_eq!(permissions.mode(), PermissionMode::Ask);
+        harness.settle().await;
+    }
+
+    #[tokio::test]
+    async fn copy_code_takes_the_last_code_block_of_the_newest_response_that_has_one() {
+        let first = "Run this:\n\n```sh\ncargo build\n```\n\nthen:\n\n1. Test\n   ```bash\n   cargo test \\\n     --workspace\n   ```\n";
+        let provider = ScriptedProvider::text(first);
+        provider.push(harness_provider::text_response(
+            "No code in this one.",
+            harness_core::Usage::default(),
+        ));
+        let mut harness = harness(provider, TuiOptions::default()).await;
+        harness.submit("how do I build?").await;
+        harness.settle().await;
+        harness.submit("thanks").await;
+        harness.settle().await;
+
+        harness.submit("/copy code").await;
+        let code = "cargo test \\\n  --workspace";
+        assert_eq!(harness.shell.terminal_output, [clipboard::osc52(code).unwrap()]);
+        assert_eq!(
+            harness.notices().pop().unwrap(),
+            "copied 26 characters to the clipboard (2 lines of code)"
+        );
+        harness.submit("/copy").await;
+        assert_eq!(
+            harness.shell.terminal_output[1],
+            clipboard::osc52("No code in this one.").unwrap(),
+            "a bare /copy still takes the whole last response"
+        );
     }
 
     #[tokio::test]
@@ -1085,6 +1603,59 @@ mod tests {
         assert_eq!(handler.seen.lock().unwrap().len(), 3);
     }
 
+    /// Stands in for the runtime's compaction: appends a summary marker that keeps
+    /// only the last message verbatim, the way a real compaction persists itself.
+    struct CompactingHandler;
+
+    #[async_trait]
+    impl CommandHandler for CompactingHandler {
+        async fn execute(&self, _command: &Command, session: &mut Session) -> CommandOutcome {
+            let kept = session.messages.last().map(|message| message.id);
+            let mut marker = harness_context::summary_message("The user asked a question.", 1, "t");
+            marker.metadata[harness_runtime::COMPACTION_METADATA_KEY] =
+                serde_json::json!({ "kept_from": kept });
+            session.messages.push(marker);
+            CommandOutcome::Completed { message: None, reload: false }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_context_estimate_is_measured_from_the_model_view() {
+        let options = TuiOptions::default()
+            .with_context_window(Some(100_000))
+            .with_command_handler(Arc::new(CompactingHandler));
+        let answer = "A long answer. ".repeat(2_000);
+        let mut harness = harness(ScriptedProvider::text(answer), options).await;
+        assert!(
+            harness.shell.state.context_is_measured(),
+            "measured as soon as there is a session"
+        );
+        assert_eq!(harness.shell.state.context_tokens(), 0);
+
+        harness.submit(&"A long question. ".repeat(2_000)).await;
+        harness.settle().await;
+        let session = harness.shell.session.as_ref().unwrap();
+        let whole = harness_context::estimate_messages(&session.messages);
+        assert_eq!(harness.shell.state.context_tokens(), whole, "uncompacted: view == transcript");
+        assert!(whole > 10_000);
+
+        // After a compaction the transcript still holds everything, but the model is
+        // sent the summary and the kept tail: the percentage must follow the view.
+        harness.submit("/compact").await;
+        harness.settle().await;
+        let session = harness.shell.session.as_ref().unwrap();
+        let view = harness_runtime::context_view(&session.messages);
+        assert_eq!(view.len(), 2, "summary + the kept answer");
+        let sent = harness_context::estimate_messages(&view);
+        assert_eq!(harness.shell.state.context_tokens(), sent);
+        assert!(sent < whole * 2 / 3, "{sent} vs {whole}");
+        assert!(harness_context::estimate_messages(&session.messages) > whole);
+        assert_eq!(
+            harness.shell.state.context_percent(),
+            Some(u8::try_from(sent * 100 / 100_000).unwrap())
+        );
+    }
+
     #[tokio::test]
     async fn sessions_can_be_created_listed_and_switched() {
         let mut harness =
@@ -1116,6 +1687,283 @@ mod tests {
         harness.shell.on_action(Action::OpenSession(SessionId::new())).await;
         assert!(harness.notices().pop().unwrap().contains("could not open session"));
         assert_eq!(harness.shell.state.session_id(), first);
+    }
+
+    #[tokio::test]
+    async fn the_picker_hides_sub_agent_sessions_and_marks_the_current_one() {
+        let mut harness = harness(ScriptedProvider::text("x"), TuiOptions::default()).await;
+        let current = harness.shell.state.session_id();
+        let store = Arc::clone(harness.shell.agent.store());
+        let mut child = Session::new(harness.workspace.clone(), "mock");
+        child.title = "↳ explore: find the bug".into();
+        child.parent_id = Some(current);
+        store.save(&child).await.unwrap();
+        let mut other = Session::new(harness.workspace.clone(), "mock");
+        other.title = "Earlier work".into();
+        store.save(&other).await.unwrap();
+
+        harness.submit("/resume").await;
+        let Overlay::Sessions(picker) = harness.shell.state.overlay() else { panic!("no picker") };
+        let visible = picker.visible();
+        assert_eq!(visible.len(), 2, "{visible:?}");
+        assert!(visible.iter().all(|choice| choice.id != child.id));
+        let mine = visible.iter().find(|choice| choice.id == current).unwrap();
+        assert!(mine.detail.starts_with("current · just now · 0 msgs"), "{}", mine.detail);
+        assert_eq!(mine.title, "New session");
+        assert!(visible.iter().any(|choice| choice.title == "Earlier work"));
+    }
+
+    #[tokio::test]
+    async fn export_writes_a_new_private_file_in_the_workspace_each_time() {
+        let mut harness =
+            harness(ScriptedProvider::text("The exported answer."), TuiOptions::default()).await;
+        harness.submit("please export me").await;
+        harness.settle().await;
+        let short = harness.shell.state.session_id().short();
+
+        harness.submit("/export").await;
+        let markdown = harness.workspace.join(format!("harness-session-{short}.md"));
+        let notice = harness.notices().pop().unwrap();
+        assert!(notice.starts_with("exported the session as markdown to "), "{notice}");
+        assert!(notice.contains(&markdown.display().to_string()), "{notice}");
+        let content = std::fs::read_to_string(&markdown).unwrap();
+        assert!(content.contains("please export me") && content.contains("The exported answer."));
+        assert!(notice.contains(&format!("({} bytes)", content.len())));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&markdown).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "a transcript is private to its owner");
+        }
+
+        // A second export never overwrites the first.
+        std::fs::write(&markdown, "edited by hand").unwrap();
+        harness.submit("/export markdown").await;
+        assert_eq!(std::fs::read_to_string(&markdown).unwrap(), "edited by hand");
+        let second = harness.workspace.join(format!("harness-session-{short}-2.md"));
+        assert!(std::fs::read_to_string(second).unwrap().contains("The exported answer."));
+
+        harness.submit("/export json").await;
+        let json = harness.workspace.join(format!("harness-session-{short}.json"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(json).unwrap()).unwrap();
+        assert_eq!(parsed["schema_version"], harness_runtime::TRANSCRIPT_SCHEMA_VERSION);
+        assert!(harness.notices().pop().unwrap().starts_with("exported the session as json"));
+
+        // It needs the session, so it waits for a run to finish.
+        harness.shell.state.begin_run();
+        harness.submit("/export").await;
+        assert!(harness.notices().pop().unwrap().contains("while a run is active"));
+        harness.shell.state.complete_run();
+    }
+
+    #[test]
+    fn exports_keep_oversized_content_beside_the_transcript_and_refuse_bad_names() {
+        let workspace = unique_temp_dir("export");
+        let artifact = |name: &str| harness_runtime::ExportArtifact {
+            reference: harness_runtime::ArtifactReference { file_name: name.into(), byte_len: 5 },
+            contents: "large".into(),
+        };
+        let export = harness_runtime::TranscriptExport {
+            content: "# transcript\n".into(),
+            artifacts: vec![artifact("artifact-0001.txt"), artifact("artifact-0002.txt")],
+        };
+        let written = write_export(&workspace, "session", "md", &export).unwrap();
+        assert_eq!(written.path, workspace.join("session.md"));
+        assert_eq!((written.bytes, written.artifact_count), (13, 2));
+        let directory = written.artifacts.unwrap();
+        assert_eq!(directory, workspace.join("session.artifacts"));
+        assert_eq!(std::fs::read_to_string(directory.join("artifact-0002.txt")).unwrap(), "large");
+
+        for name in ["../escape.txt", "/tmp/escape.txt", "a/b.txt", ".."] {
+            let export = harness_runtime::TranscriptExport {
+                content: String::new(),
+                artifacts: vec![artifact(name)],
+            };
+            let error = write_export(&workspace, "unsafe", "md", &export).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
+        }
+        assert!(!workspace.parent().unwrap().join("escape.txt").exists());
+
+        let missing = workspace.join("does-not-exist");
+        let export = harness_runtime::TranscriptExport { content: "x".into(), artifacts: vec![] };
+        let error = write_export(&missing, "session", "md", &export).unwrap_err();
+        assert!(error.to_string().contains("could not create"), "{error}");
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fork_copies_the_session_and_continues_in_the_copy() {
+        let provider = ScriptedProvider::text("Answer one.");
+        provider.push(harness_provider::text_response(
+            "Answer in the fork.",
+            harness_core::Usage::default(),
+        ));
+        let mut harness = harness(provider, TuiOptions::default()).await;
+        harness.submit("question one").await;
+        harness.settle().await;
+        let original = harness.shell.state.session_id();
+
+        harness.submit("/fork").await;
+        let fork = harness.shell.state.session_id();
+        assert_ne!(fork, original);
+        assert_eq!(harness.shell.session.as_ref().map(|session| session.id), Some(fork));
+        assert_eq!(harness.shell.state.title(), "question one (fork)");
+        assert_eq!(harness.messages(), ["question one", "Answer one."], "history came along");
+        let notice = harness.notices().pop().unwrap();
+        assert!(notice.contains(&original.short()) && notice.contains(&fork.short()), "{notice}");
+
+        // Work continues in the fork; the original is untouched.
+        harness.submit("question two").await;
+        harness.settle().await;
+        assert_eq!(harness.messages().len(), 4);
+        let store = Arc::clone(harness.shell.agent.store());
+        assert_eq!(store.load(original).await.unwrap().messages.len(), 2);
+        assert_eq!(store.load(fork).await.unwrap().messages.len(), 4);
+        assert_eq!(store.load(original).await.unwrap().title, "question one");
+
+        harness.shell.state.begin_run();
+        harness.submit("/fork").await;
+        assert!(harness.notices().pop().unwrap().contains("while a run is active"));
+        harness.shell.state.complete_run();
+    }
+
+    #[tokio::test]
+    async fn status_and_permissions_report_and_clear_session_grants() {
+        let options = TuiOptions::default()
+            .with_pricing(Some(ModelPricing::new(3_000_000, 15_000_000, 0, 0)))
+            .with_context_window(Some(100_000));
+        let mut harness = harness(ScriptedProvider::text("x"), options).await;
+        let permissions = harness.shell.agent.permissions().clone();
+        permissions.set_mode(PermissionMode::Ask);
+
+        harness.submit("/permissions").await;
+        assert_eq!(
+            harness.notices().pop().unwrap(),
+            "no approvals are remembered for this session"
+        );
+        harness.submit("/permissions clear").await;
+        assert!(harness.notices().pop().unwrap().contains("no session grants to clear"));
+
+        permissions
+            .grant(harness_runtime::PermissionRule::parse("run_command(cargo test*)").unwrap());
+        permissions.grant(harness_runtime::PermissionRule::parse("edit_file(src/**)").unwrap());
+        harness.submit("/permissions").await;
+        let listed = harness.notices().pop().unwrap();
+        assert!(listed.starts_with("Session grants (2)"), "{listed}");
+        assert!(listed.contains("\n  run_command(cargo test*)\n  edit_file(src/**)"), "{listed}");
+        assert!(listed.ends_with("/permissions clear forgets them"));
+
+        harness.submit("/status").await;
+        let status = harness.notices().pop().unwrap();
+        let session_id = harness.shell.state.session_id().to_string();
+        for expected in [
+            "model      mock",
+            "mode       ask — reads run freely",
+            session_id.as_str(),
+            "· New session · idle",
+            &harness.workspace.display().to_string(),
+            "tokens     input 0 · output 0 · cache read 0 · cache write 0",
+            "cost       $0.0000",
+            "context    about 0 tokens (~0% of the window)",
+            "grants     run_command(cargo test*), edit_file(src/**)",
+        ] {
+            assert!(status.contains(expected), "missing {expected:?} in:\n{status}");
+        }
+
+        harness.submit("/permissions clear").await;
+        assert!(harness.notices().pop().unwrap().starts_with("cleared 2 session grants"));
+        assert!(permissions.grants().is_empty());
+        harness.submit("/status").await;
+        assert!(harness.notices().pop().unwrap().ends_with("grants     none"));
+    }
+
+    /// Prompt templates as a host would supply them from `.harness/commands`.
+    struct Templates {
+        available: Mutex<Vec<(String, String)>>,
+    }
+
+    impl CustomCommands for Templates {
+        fn list(&self) -> Vec<(String, String)> {
+            self.available.lock().unwrap().clone()
+        }
+
+        fn expand(&self, line: &str) -> Option<Result<String, String>> {
+            let (name, argument) = line
+                .trim_start_matches('/')
+                .split_once(' ')
+                .unwrap_or((line.trim_start_matches('/'), ""));
+            if !self.available.lock().unwrap().iter().any(|(known, _)| known == name) {
+                return None;
+            }
+            Some(match name {
+                "review" if argument.is_empty() => Err("usage: /review <path>".into()),
+                "review" => Ok(format!("Review {argument} for bugs.")),
+                "blank" => Ok("  ".into()),
+                "huge" => Ok("x".repeat(crate::MAX_INPUT_BYTES + 1)),
+                other => Ok(format!("Run the {other} template.")),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_commands_expand_into_prompts_and_explain_failures() {
+        let templates = Arc::new(Templates {
+            available: Mutex::new(
+                [
+                    ("review", "Review a file"),
+                    ("blank", ""),
+                    ("huge", ""),
+                    ("gone", ""),
+                    ("has space", ""),
+                    ("", ""),
+                ]
+                .map(|(name, description)| (name.to_owned(), description.to_owned()))
+                .to_vec(),
+            ),
+        });
+        let options = TuiOptions::default().with_custom_commands(templates.clone());
+        assert!(format!("{options:?}").contains("custom_commands: true"));
+        let provider = ScriptedProvider::text("Reviewed.");
+        provider.push(harness_provider::text_response("Done.", harness_core::Usage::default()));
+        let mut harness = harness(provider, options).await;
+        let names: Vec<&str> =
+            harness.shell.state.custom_commands().iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["review", "blank", "huge", "gone"], "unusable names are dropped");
+
+        // The popup offers it, and the expansion is what the model is sent.
+        harness.shell.state.input_mut().set("/rev");
+        harness.shell.state.refresh_completion();
+        let popup = harness.shell.state.completion().unwrap();
+        assert_eq!(popup.items[0].label, "/review");
+        harness.submit("/review src/lib.rs").await;
+        assert_eq!(harness.shell.state.run_state(), RunState::Running);
+        // A second one queues behind the run, already expanded.
+        harness.submit("/gone").await;
+        assert_eq!(harness.shell.state.queued().collect::<Vec<_>>(), ["Run the gone template."]);
+        harness.settle().await;
+        assert_eq!(
+            harness.messages(),
+            ["Review src/lib.rs for bugs.", "Reviewed.", "Run the gone template.", "Done."]
+        );
+
+        // Failures say why and hand the line back to be fixed.
+        harness.submit("/review").await;
+        assert_eq!(harness.notices().pop().unwrap(), "/review: usage: /review <path>");
+        assert_eq!(harness.shell.state.input().value(), "/review");
+        assert_eq!(harness.shell.state.run_state(), RunState::Idle);
+        harness.submit("/blank").await;
+        assert!(harness.notices().pop().unwrap().contains("expanded to an empty prompt"));
+        harness.submit("/huge").await;
+        assert!(harness.notices().pop().unwrap().contains("more than a prompt may hold"));
+
+        // A command whose file disappeared is reported and dropped from the list.
+        templates.available.lock().unwrap().retain(|(name, _)| name != "gone");
+        harness.submit("/gone").await;
+        assert_eq!(harness.notices().pop().unwrap(), "/gone is no longer available");
+        assert!(!harness.shell.state.custom_commands().iter().any(|(name, _)| name == "gone"));
+        harness.submit("/gone").await;
+        assert!(harness.notices().pop().unwrap().starts_with("unknown command /gone"));
     }
 
     #[tokio::test]

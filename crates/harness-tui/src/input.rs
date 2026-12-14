@@ -57,7 +57,8 @@ impl InputState {
     }
 
     /// Inserts text at the cursor, normalising line endings, expanding tabs, and dropping
-    /// other control characters. Returns `false` if the text had to be truncated to keep
+    /// other control characters and invisible format characters (bidi overrides,
+    /// zero-width spaces). Returns `false` if the text had to be truncated to keep
     /// the buffer within [`MAX_INPUT_BYTES`].
     pub fn insert_str(&mut self, text: &str) -> bool {
         self.preferred_column = None;
@@ -73,7 +74,8 @@ impl InputState {
                 }
                 '\n' => clean.push('\n'),
                 '\t' => clean.push_str("    "),
-                other if other.is_control() => {}
+                // Invisible characters would make the prompt differ from what is shown.
+                other if other.is_control() || crate::text::is_deceptive_format(other) => {}
                 other => clean.push(other),
             }
         }

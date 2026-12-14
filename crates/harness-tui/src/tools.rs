@@ -14,6 +14,8 @@ pub(crate) fn icon(name: &str) -> &'static str {
         "run_command" => "$",
         "search_content" | "repository_map" => "⌕",
         "list_files" | "directory_tree" => "▤",
+        "todo_write" | "todo_read" => "☑",
+        "task" => "◈",
         name if name.starts_with("git_") => "±",
         _ => "⚙",
     }
@@ -70,6 +72,21 @@ pub(crate) fn summarize(name: &str, arguments: &Value) -> String {
             }
             line
         }),
+        "todo_write" => arguments.get("todos").and_then(Value::as_array).map(|todos| {
+            let done = todos
+                .iter()
+                .filter(|todo| todo.get("status").and_then(Value::as_str) == Some("completed"))
+                .count();
+            let merge = arguments.get("merge").and_then(Value::as_bool) == Some(true);
+            format!(
+                "{}{} task{} · {done} done",
+                if merge { "update " } else { "" },
+                todos.len(),
+                if todos.len() == 1 { "" } else { "s" }
+            )
+        }),
+        "todo_read" => Some(String::new()),
+        "task" => text("description").map(str::to_owned),
         "search_content" | "repository_map" => text("query").map(|query| match text("path") {
             Some(path) if !path.is_empty() && path != "." => format!("{query:?} in {path}"),
             _ => format!("{query:?}"),
@@ -134,15 +151,21 @@ fn generic(arguments: &Value) -> String {
 
 fn single_line(text: &str) -> String {
     let mut line = String::new();
-    // Line breaks and tabs become spaces; other control characters (escape sequences in
-    // untrusted arguments) are dropped.
-    let mut characters = text
-        .chars()
-        .filter(|character| matches!(character, '\n' | '\t') || !character.is_control());
-    for character in characters.by_ref().take(MAX_SUMMARY_CHARS) {
-        line.push(if character == '\n' || character == '\t' { ' ' } else { character });
+    // Escape sequences and other control characters in untrusted arguments are
+    // removed; line breaks and tabs become single spaces.
+    // Only the head can be shown; do not process megabytes of arguments for it.
+    let mut head_end = text.len().min(MAX_SUMMARY_CHARS * 16);
+    while !text.is_char_boundary(head_end) {
+        head_end -= 1;
     }
-    if characters.next().is_some() {
+    let cut = head_end < text.len();
+    let text = text[..head_end].replace('\t', "\n");
+    let clean = crate::text::sanitize(&text);
+    let mut characters = clean.chars();
+    for character in characters.by_ref().take(MAX_SUMMARY_CHARS) {
+        line.push(if character == '\n' { ' ' } else { character });
+    }
+    if characters.next().is_some() || cut {
         line.push('…');
     }
     line
@@ -221,6 +244,21 @@ mod tests {
     }
 
     #[test]
+    fn task_list_writes_summarize_their_progress() {
+        let todos = json!([
+            {"id": "a", "content": "one", "status": "completed"},
+            {"id": "b", "content": "two", "status": "in_progress"},
+        ]);
+        assert_eq!(summarize("todo_write", &json!({"todos": todos})), "2 tasks · 1 done");
+        assert_eq!(
+            summarize("todo_write", &json!({"merge": true, "todos": [todos[1].clone()]})),
+            "update 1 task · 0 done"
+        );
+        assert_eq!(summarize("todo_read", &json!({})), "");
+        assert_eq!(icon("todo_write"), "☑");
+    }
+
+    #[test]
     fn unknown_tools_fall_back_to_identifying_arguments() {
         assert_eq!(
             summarize("mcp__x__fetch", &json!({"url": "https://x.test", "n": 2})),
@@ -239,7 +277,11 @@ mod tests {
     fn summaries_drop_control_characters() {
         let summary =
             summarize("run_command", &json!({"command": "echo", "args": ["\u{1b}[2Jx\r\ny"]}));
-        assert_eq!(summary, "echo '[2Jx y'");
+        assert_eq!(summary, "echo 'x y'");
+        assert_eq!(
+            summarize("read_file", &json!({"path": "a\tb\u{202e}c\u{1b}]0;t\u{7}.rs"})),
+            "a bc.rs"
+        );
     }
 
     #[test]
