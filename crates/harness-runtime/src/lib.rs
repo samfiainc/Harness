@@ -51,8 +51,9 @@ pub use migration::{
     detect_schema_version, migrate_events_file, migrate_session_file,
 };
 pub use permission::{
-    ApprovalHandler, ApprovalRequest, ApprovalResponse, PermissionError, PermissionMode,
-    PermissionOutcome, PermissionRule, Permissions, RuleAction, call_subject,
+    ApprovalHandler, ApprovalRequest, ApprovalResponse, CommandClassifier, CommandSafety,
+    PermissionError, PermissionMode, PermissionOutcome, PermissionRule, Permissions, RuleAction,
+    call_subject, standard_command_classifier,
 };
 pub use policy::{
     ArgvMatcher, CommandEffect, EffectMatcher, EffectRequest, NetworkEffect, NetworkMatcher,
