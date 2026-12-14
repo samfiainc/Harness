@@ -14,6 +14,7 @@ mod glob;
 mod json;
 mod manifest;
 mod process;
+mod process_agent;
 mod report;
 mod results;
 mod run;
@@ -41,6 +42,7 @@ pub use manifest::{
     Script, ScriptStep, VerifierSpec,
 };
 pub use process::{CapturedText, DEFAULT_OUTPUT_LIMIT_BYTES};
+pub use process_agent::ProcessAgent;
 pub use report::{render_comparison, render_report};
 pub use results::{
     ATTEMPT_RESULT_FILE, ATTEMPT_RESULT_SCHEMA_VERSION, AgentRecord, AttemptResult,
