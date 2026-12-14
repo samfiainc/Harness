@@ -1,8 +1,9 @@
 use std::{collections::VecDeque, sync::Mutex};
 
 use async_trait::async_trait;
-use futures::stream;
+use futures::{StreamExt, stream};
 use harness_core::Usage;
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -17,19 +18,21 @@ type ScriptedResponse = Result<Vec<Result<StreamEvent, ProviderError>>, Provider
 #[derive(Debug, Default)]
 pub struct ScriptedProvider {
     responses: Mutex<VecDeque<ScriptedResponse>>,
+    /// Provider state for the response at the same queue position.
+    states: Mutex<VecDeque<Option<Value>>>,
     requests: Mutex<Vec<CompletionRequest>>,
 }
 
 impl ScriptedProvider {
     #[must_use]
     pub fn new(responses: impl IntoIterator<Item = Vec<StreamEvent>>) -> Self {
+        let responses = responses
+            .into_iter()
+            .map(|events| Ok(events.into_iter().map(Ok).collect()))
+            .collect::<VecDeque<ScriptedResponse>>();
         Self {
-            responses: Mutex::new(
-                responses
-                    .into_iter()
-                    .map(|events| Ok(events.into_iter().map(Ok).collect()))
-                    .collect(),
-            ),
+            states: Mutex::new(responses.iter().map(|_| None).collect()),
+            responses: Mutex::new(responses),
             requests: Mutex::new(Vec::new()),
         }
     }
@@ -49,11 +52,25 @@ impl ScriptedProvider {
     /// Queues a stream whose items may include errors, to script a failure
     /// that happens after `complete` has returned.
     pub fn push_stream(&self, items: Vec<Result<StreamEvent, ProviderError>>) {
-        self.responses.lock().expect("scripted provider lock poisoned").push_back(Ok(items));
+        self.enqueue(Ok(items), None);
+    }
+
+    /// Queues a response that also leaves `state` in the request's
+    /// [`ProviderStateSink`](crate::ProviderStateSink), as an adapter does
+    /// for a turn with reasoning: just before the stream yields `Done`.
+    pub fn push_with_provider_state(&self, events: Vec<StreamEvent>, state: Value) {
+        self.enqueue(Ok(events.into_iter().map(Ok).collect()), Some(state));
     }
 
     pub fn push_error(&self, error: ProviderError) {
-        self.responses.lock().expect("scripted provider lock poisoned").push_back(Err(error));
+        self.enqueue(Err(error), None);
+    }
+
+    fn enqueue(&self, response: ScriptedResponse, state: Option<Value>) {
+        // Both queues change under the first lock so they stay aligned.
+        let mut responses = self.responses.lock().expect("scripted provider lock poisoned");
+        self.states.lock().expect("scripted provider lock poisoned").push_back(state);
+        responses.push_back(response);
     }
 
     #[must_use]
@@ -82,19 +99,28 @@ impl ModelProvider for ScriptedProvider {
         if cancellation.is_cancelled() {
             return Err(ProviderError::cancelled());
         }
+        let sink = request.provider_state.clone();
         self.requests.lock().expect("scripted provider lock poisoned").push(request);
-        let response = self
-            .responses
-            .lock()
-            .expect("scripted provider lock poisoned")
-            .pop_front()
-            .unwrap_or_else(|| {
-                Err(ProviderError::new(
-                    ProviderErrorKind::Protocol,
-                    "scripted provider has no response remaining",
-                ))
-            })?;
-        Ok(Box::pin(stream::iter(response)))
+        let (response, state) = {
+            let mut responses = self.responses.lock().expect("scripted provider lock poisoned");
+            let state =
+                self.states.lock().expect("scripted provider lock poisoned").pop_front().flatten();
+            (responses.pop_front(), state)
+        };
+        let response = response.unwrap_or_else(|| {
+            Err(ProviderError::new(
+                ProviderErrorKind::Protocol,
+                "scripted provider has no response remaining",
+            ))
+        })?;
+        let mut pending = state.zip(sink);
+        Ok(Box::pin(stream::iter(response).inspect(move |item| {
+            if matches!(item, Ok(StreamEvent::Done(_)))
+                && let Some((state, sink)) = pending.take()
+            {
+                sink.set(state);
+            }
+        })))
     }
 }
 
@@ -110,9 +136,55 @@ pub fn text_response(text: impl Into<String>, usage: Usage) -> Vec<StreamEvent> 
 
 #[cfg(test)]
 mod tests {
-    use futures::StreamExt;
-
     use super::*;
+
+    #[tokio::test]
+    async fn scripted_provider_state_reaches_the_sink_with_done() {
+        use serde_json::json;
+
+        use crate::ProviderStateSink;
+
+        let provider = ScriptedProvider::text("first");
+        provider.push_with_provider_state(
+            vec![StreamEvent::TextDelta("second".into()), StreamEvent::Done(StopReason::EndTurn)],
+            json!({"scripted": 1}),
+        );
+        provider.push_with_provider_state(
+            vec![StreamEvent::TextDelta("cut off".into())],
+            json!({"scripted": 2}),
+        );
+        let sink = ProviderStateSink::new();
+        let request = || CompletionRequest::new("test", vec![]).with_provider_state(sink.clone());
+        let token = CancellationToken::new;
+
+        // A response scripted without state leaves the sink empty.
+        provider.complete(request(), token()).await.unwrap().collect::<Vec<_>>().await;
+        assert_eq!(sink.take(), None);
+
+        let mut stream = provider.complete(request(), token()).await.unwrap();
+        stream.next().await.unwrap().unwrap();
+        // Not before `Done`.
+        assert_eq!(sink.take(), None);
+        stream.next().await.unwrap().unwrap();
+        assert_eq!(sink.take(), Some(json!({"scripted": 1})));
+
+        // A stream that never reaches `Done` delivers no state.
+        provider.complete(request(), token()).await.unwrap().collect::<Vec<_>>().await;
+        assert_eq!(sink.take(), None);
+
+        // Without a sink the state is simply not delivered.
+        provider.push_with_provider_state(
+            vec![StreamEvent::Done(StopReason::EndTurn)],
+            json!({"scripted": 3}),
+        );
+        let request = CompletionRequest::new("test", vec![]);
+        provider
+            .complete(request, CancellationToken::new())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+    }
 
     #[tokio::test]
     async fn records_requests_and_replays_scripted_events() {
