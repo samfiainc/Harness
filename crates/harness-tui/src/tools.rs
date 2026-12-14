@@ -134,7 +134,11 @@ fn generic(arguments: &Value) -> String {
 
 fn single_line(text: &str) -> String {
     let mut line = String::new();
-    let mut characters = text.chars().filter(|character| *character != '\r');
+    // Line breaks and tabs become spaces; other control characters (escape sequences in
+    // untrusted arguments) are dropped.
+    let mut characters = text
+        .chars()
+        .filter(|character| matches!(character, '\n' | '\t') || !character.is_control());
     for character in characters.by_ref().take(MAX_SUMMARY_CHARS) {
         line.push(if character == '\n' || character == '\t' { ' ' } else { character });
     }
@@ -229,6 +233,13 @@ mod tests {
         assert_eq!(summarize("custom", &Value::Null), "");
         assert_eq!(summarize("custom", &json!([1, 2])), "[1,2]");
         assert_eq!(summarize("read_file", &json!({"offset": 1})), "offset=1");
+    }
+
+    #[test]
+    fn summaries_drop_control_characters() {
+        let summary =
+            summarize("run_command", &json!({"command": "echo", "args": ["\u{1b}[2Jx\r\ny"]}));
+        assert_eq!(summary, "echo '[2Jx y'");
     }
 
     #[test]

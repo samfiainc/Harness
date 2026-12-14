@@ -352,7 +352,8 @@ fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'stat
 
     let icon = tools::icon(&tool.name);
     let name_budget = context.width.saturating_sub(2 + reserved).max(1);
-    let name = text::truncate(&tool.name, name_budget);
+    let tool_name = text::sanitize(&tool.name).replace('\n', " ");
+    let name = text::truncate(&tool_name, name_budget);
     let summary_budget = name_budget.saturating_sub(text::display_width(&name) + 1);
     let summary = text::truncate(&tools::summarize(&tool.name, &tool.arguments), summary_budget);
     let mut header =
@@ -373,7 +374,7 @@ fn render_tool(tool: &ToolStatus, context: &RenderContext<'_>) -> Vec<Line<'stat
         header = vec![
             Span::styled(format!("{icon} "), status_style),
             Span::styled(
-                text::truncate(&tool.name, context.width.saturating_sub(2)),
+                text::truncate(&tool_name, context.width.saturating_sub(2)),
                 theme.tool_name,
             ),
         ];
