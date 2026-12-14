@@ -8,6 +8,7 @@ mod fs;
 mod list_files;
 mod read_file;
 mod registry;
+mod run_command;
 mod tool;
 mod workspace;
 mod write_file;
@@ -17,6 +18,7 @@ pub use error::ToolError;
 pub use list_files::ListFiles;
 pub use read_file::ReadFile;
 pub use registry::ToolRegistry;
+pub use run_command::RunCommand;
 pub use tool::{SharedTool, Tool, ToolContext, ToolOutput};
 pub use workspace::Workspace;
 pub use write_file::WriteFile;
@@ -28,5 +30,6 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(ReadFile).expect("read_file registration");
     registry.register(WriteFile).expect("write_file registration");
     registry.register(EditFile).expect("edit_file registration");
+    registry.register(RunCommand).expect("run_command registration");
     registry
 }
