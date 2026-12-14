@@ -14,6 +14,7 @@ mod file_index;
 mod file_ops;
 mod fs;
 mod git;
+mod html_text;
 mod instructions;
 mod list_files;
 mod process_policy;
@@ -52,6 +53,7 @@ pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
 pub use file_ops::{DeleteFile, MoveFile};
 pub use git::{GitDiff, GitStatus};
+pub use html_text::{HtmlText, html_to_text, html_to_text_with};
 pub use instructions::{
     InstructionFile, MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_FILES,
     MAX_INSTRUCTION_TOTAL_BYTES, RepositoryInstructions, discover_instructions,
