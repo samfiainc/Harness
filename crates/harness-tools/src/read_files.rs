@@ -355,3 +355,163 @@ fn truncate_output(input: &str, max_bytes: usize) -> (String, bool) {
     }
     (format!("{}{OUTPUT_TRUNCATION_MARKER}", &input[..end]), true)
 }
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+    use tokio::fs;
+
+    use super::*;
+    use crate::{Workspace, standard_registry};
+
+    #[tokio::test]
+    async fn reads_line_windows_in_request_order() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("a.txt"), "alpha\nbeta\ngamma").await.unwrap();
+        fs::write(temp.path().join("b.txt"), "one\ntwo\nthree\nfour").await.unwrap();
+        let context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        let output = ReadFiles
+            .execute(
+                json!({
+                    "files": [
+                        {"path": "b.txt", "offset": 2, "limit": 2},
+                        {"path": "a.txt", "offset": 2, "limit": 1}
+                    ]
+                }),
+                &context,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            output.output,
+            "==> b.txt <==\n     2\ttwo\n     3\tthree\n\n==> a.txt <==\n     2\tbeta"
+        );
+        assert_eq!(output.structured["files"][0]["path"], "b.txt");
+        assert_eq!(output.structured["files"][0]["returned_lines"], 2);
+        assert_eq!(output.structured["files"][1]["path"], "a.txt");
+        assert_eq!(output.structured["files_read"], 2);
+        assert!(output.truncated);
+    }
+
+    #[tokio::test]
+    async fn reports_per_file_errors_and_continues() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("first.txt"), "first").await.unwrap();
+        fs::write(temp.path().join("invalid.txt"), b"valid\n\xffinvalid").await.unwrap();
+        fs::write(temp.path().join("last.txt"), "last").await.unwrap();
+        let context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        let output = ReadFiles
+            .execute(
+                json!({"files": [
+                    {"path": "first.txt"},
+                    {"path": "missing.txt"},
+                    {"path": "invalid.txt"},
+                    {"path": "../outside.txt"},
+                    {"path": "last.txt"}
+                ]}),
+                &context,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(output.structured["files_read"], 2);
+        assert_eq!(output.structured["files_failed"], 3);
+        assert_eq!(output.structured["files"][0]["status"], "read");
+        assert_eq!(output.structured["files"][4]["status"], "read");
+        assert!(output.output.contains("==> missing.txt <==\n[error: I/O failed:"));
+        assert!(output.output.contains("file is not valid UTF-8 at byte 6"));
+        assert!(output.output.contains("path escapes workspace: ../outside.txt"));
+        assert!(output.output.ends_with("==> last.txt <==\n     1\tlast"));
+    }
+
+    #[tokio::test]
+    async fn enforces_total_bytes_and_skips_unread_files() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("a.txt"), "abcdef\n").await.unwrap();
+        fs::write(temp.path().join("b.txt"), "second").await.unwrap();
+        let mut context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        context.max_output_bytes = 6;
+        let output = ReadFiles
+            .execute(
+                json!({"files": [{"path": "a.txt"}, {"path": "b.txt"}], "max_bytes": 100}),
+                &context,
+            )
+            .await
+            .unwrap();
+
+        assert!(output.output.len() <= 6);
+        assert_eq!(output.structured["byte_limit"], 6);
+        assert_eq!(output.structured["bytes_read"], 6);
+        assert_eq!(output.structured["files_skipped"], 1);
+        assert_eq!(output.structured["files"][1]["status"], "skipped");
+        assert!(output.truncated);
+    }
+
+    #[tokio::test]
+    async fn a_read_cap_does_not_split_utf8_or_report_a_false_encoding_error() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("unicode.txt"), "a界b").await.unwrap();
+        let context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        let output = ReadFiles
+            .execute(json!({"files": [{"path": "unicode.txt"}], "max_bytes": 2}), &context)
+            .await
+            .unwrap();
+
+        assert!(output.output.len() <= 2);
+        assert_eq!(output.structured["files_failed"], 0);
+        assert_eq!(output.structured["files"][0]["status"], "read");
+        assert_eq!(output.structured["files"][0]["bytes_read"], 2);
+        assert_eq!(output.structured["files"][0]["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_excessive_and_zero_valued_arguments() {
+        let temp = tempdir().unwrap();
+        let context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        let too_many = (0..=MAX_FILES)
+            .map(|index| json!({"path": format!("{index}.txt")}))
+            .collect::<Vec<_>>();
+        let cases = [
+            json!({"files": []}),
+            json!({"files": too_many}),
+            json!({"files": [{"path": "a.txt", "offset": 0}]}),
+            json!({"files": [{"path": "a.txt", "limit": 0}]}),
+            json!({"files": [{"path": "a.txt"}], "max_bytes": 0}),
+        ];
+
+        for arguments in cases {
+            let error = ReadFiles.execute(arguments, &context).await.unwrap_err();
+            assert!(error.to_string().contains("invalid arguments for read_files"));
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_execution_observes_cancellation() {
+        let temp = tempdir().unwrap();
+        let context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        context.cancellation.cancel();
+        let error =
+            ReadFiles.execute(json!({"files": [{"path": "a.txt"}]}), &context).await.unwrap_err();
+        assert!(matches!(error, ToolError::Cancelled));
+    }
+
+    #[test]
+    fn truncation_respects_utf8_and_tiny_output_budgets() {
+        for max_bytes in 0..="a界b".len() {
+            let (output, _) = truncate_output("a界b", max_bytes);
+            assert!(output.len() <= max_bytes);
+        }
+        let (output, truncated) = truncate_output(
+            "0123456789abcdefghijklmnopqrstuvwxyz",
+            OUTPUT_TRUNCATION_MARKER.len() + 3,
+        );
+        assert_eq!(output, format!("012{OUTPUT_TRUNCATION_MARKER}"));
+        assert!(truncated);
+    }
+
+    #[test]
+    fn is_registered_as_a_standard_tool() {
+        assert!(standard_registry().contains("read_files"));
+    }
+}
