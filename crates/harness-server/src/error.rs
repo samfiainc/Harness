@@ -177,6 +177,12 @@ impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::NotFound(id) => Self::session_not_found(id),
+            // Another process is running this session. Say so without
+            // naming the holder, which is that machine's business.
+            StoreError::Locked { session, .. } => Self::conflict(
+                "session_locked",
+                format!("session {session} is in use by another process"),
+            ),
             other => Self::internal(other),
         }
     }
