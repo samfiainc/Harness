@@ -7,6 +7,8 @@ mod app;
 mod approval;
 #[allow(dead_code)] // wired into the application state next
 mod commands;
+#[allow(dead_code)] // wired into the application state next
+mod completion;
 #[allow(dead_code)] // consumed by the transcript renderer
 mod diff;
 #[allow(dead_code)] // consumed by the transcript renderer
@@ -32,6 +34,9 @@ pub use approval::{
 pub use commands::{
     COMMANDS, Command, CommandError, CommandHandler, CommandOutcome, CommandSpec,
     UnavailableCommands,
+};
+pub use completion::{
+    Completion, CompletionItem, CompletionKind, MAX_INDEXED_FILES, index_workspace,
 };
 pub use history::{
     DEFAULT_HISTORY_LIMIT, HISTORY_FILE_NAME, MAX_HISTORY_ENTRY_BYTES, PromptHistory,
