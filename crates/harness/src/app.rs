@@ -16,19 +16,20 @@ use harness_runtime::{
     RuleAction, RunOptions, RunReport, RuntimeError, SessionStore, Steering, builtin_subagents,
     standard_command_classifier,
 };
-use harness_tools::{Workspace, standard_registry};
+use harness_tools::{SessionToolState, ShellConfig, Workspace, registry_with_state};
 use tokio::{signal, sync::broadcast::error::RecvError};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     approval::TerminalApprovals,
-    cli::AgentArgs,
+    cli::{AgentArgs, SandboxLevel},
     config,
     extensions::{self, ShellHooks},
     input::Input,
     integrations::{self, LspDiagnostics},
     provider::{self, ModelSelection},
     render::{EventSink, Style},
+    sandbox,
 };
 
 /// Context window assumed for models the catalog does not list. If the real
@@ -139,7 +140,20 @@ impl App {
                 eprintln!("{} {diagnostic}", style.yellow("extensions:"));
             }
         }
-        let mut registry = standard_registry();
+        // One shell configuration (and sandbox) and one set of session state
+        // for every process-running tool.
+        let mut shell = ShellConfig::new();
+        let level = args.sandbox.unwrap_or(SandboxLevel::Off);
+        let home = sandbox::home_dir();
+        if let Some(policy) =
+            sandbox::policy(level, &workspace, home.as_deref(), &args.sandbox_writable)?
+        {
+            shell = shell.sandbox(policy).map_err(|error| {
+                anyhow!("--sandbox {level:?} cannot be enforced on this machine: {error}")
+            })?;
+        }
+        let tool_state = SessionToolState { shell, ..SessionToolState::default() };
+        let mut registry = registry_with_state(tool_state);
         extensions::register_skill_tool(&extensions, &mut registry);
 
         // MCP servers contribute tools; language servers contribute tools and

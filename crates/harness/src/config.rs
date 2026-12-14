@@ -32,7 +32,7 @@ use anyhow::{Context, Result};
 use harness_runtime::PermissionMode;
 use serde::Deserialize;
 
-use crate::cli::AgentArgs;
+use crate::cli::{AgentArgs, SandboxLevel};
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
@@ -50,6 +50,9 @@ pub struct FileSettings {
     pub max_output_tokens: Option<u32>,
     pub subagents: Option<bool>,
     pub mcp: Option<bool>,
+    pub sandbox: Option<SandboxLevel>,
+    #[serde(default)]
+    pub sandbox_writable: Vec<PathBuf>,
     pub lsp: Option<bool>,
     pub checkpoints: Option<bool>,
     pub append_system_prompt: Option<String>,
@@ -149,6 +152,18 @@ pub fn resolve(
         }
     }
 
+    // A repository may tighten the sandbox but never loosen or bypass it.
+    if !trusted {
+        if matches!(project.sandbox, Some(SandboxLevel::Off)) {
+            notes.push("ignoring `sandbox: off` from the project settings file".to_owned());
+            project.sandbox = None;
+        }
+        if !project.sandbox_writable.is_empty() {
+            notes.push("ignoring `sandbox_writable` from the project settings file".to_owned());
+            project.sandbox_writable.clear();
+        }
+    }
+
     for layer in [project, user] {
         // A provider named in one layer must not be combined with a model
         // from another: take them together or not at all.
@@ -161,6 +176,8 @@ pub fn resolve(
         args.max_output_tokens = args.max_output_tokens.or(layer.max_output_tokens);
         args.no_subagents |= layer.subagents == Some(false);
         args.no_mcp |= layer.mcp == Some(false);
+        args.sandbox = args.sandbox.or(layer.sandbox);
+        args.sandbox_writable.extend(layer.sandbox_writable);
         args.lsp |= layer.lsp == Some(true);
         args.no_checkpoint |= layer.checkpoints == Some(false);
         if args.append_system_prompt.is_none() {
@@ -253,6 +270,27 @@ mod tests {
         assert_eq!(resolved.args.allow, ["bash(cargo test*)", "bash(ls*)"]);
         assert_eq!(resolved.args.deny, ["bash(rm*)", "bash(sudo*)"]);
         assert!(resolved.notes.is_empty());
+    }
+
+    #[test]
+    fn a_project_may_tighten_the_sandbox_but_not_loosen_it() {
+        let user = parse(r#"{"sandbox": "workspace"}"#);
+        let off = parse(r#"{"sandbox": "off", "sandbox_writable": ["/"]}"#);
+        let resolved =
+            resolve(AgentArgs::default(), Some(user.clone()), Some(off), Path::new("/w"));
+        assert_eq!(resolved.args.sandbox, Some(SandboxLevel::Workspace));
+        assert!(resolved.args.sandbox_writable.is_empty());
+        assert_eq!(resolved.notes.len(), 2, "{:?}", resolved.notes);
+
+        let strict = parse(r#"{"sandbox": "strict"}"#);
+        let resolved = resolve(AgentArgs::default(), Some(user), Some(strict), Path::new("/w"));
+        assert_eq!(resolved.args.sandbox, Some(SandboxLevel::Strict));
+        assert!(resolved.notes.is_empty());
+
+        let flag = AgentArgs { sandbox: Some(SandboxLevel::Off), ..AgentArgs::default() };
+        let strict = parse(r#"{"sandbox": "strict"}"#);
+        let resolved = resolve(flag, None, Some(strict), Path::new("/w"));
+        assert_eq!(resolved.args.sandbox, Some(SandboxLevel::Off), "the user's flag decides");
     }
 
     #[test]

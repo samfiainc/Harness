@@ -857,6 +857,7 @@ dependencies = [
  "harness-mcp",
  "harness-provider",
  "harness-runtime",
+ "harness-sandbox",
  "harness-tools",
  "harness-tui",
  "serde",

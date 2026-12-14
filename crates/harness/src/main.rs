@@ -11,6 +11,7 @@ mod integrations;
 mod manage;
 mod provider;
 mod render;
+mod sandbox;
 mod tui;
 
 use std::{

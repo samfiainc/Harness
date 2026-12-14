@@ -82,6 +82,21 @@ pub enum Command {
     Mcp(McpCommand),
 }
 
+/// How tightly shell commands are confined.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxLevel {
+    /// No sandbox.
+    Off,
+    /// Writes only inside the workspace and a private temporary directory;
+    /// network allowed.
+    Workspace,
+    /// Like `workspace`, with no network access and a read-only `.git`.
+    Strict,
+    /// No writes at all outside a private temporary directory.
+    ReadOnly,
+}
+
 #[derive(Clone, Debug, Subcommand)]
 pub enum McpCommand {
     /// Start the configured servers and report their state and tools.
@@ -143,6 +158,14 @@ pub struct AgentArgs {
     /// Never prune or summarise the conversation; fail when it no longer fits.
     #[arg(long)]
     pub no_compaction: bool,
+    /// Confine shell commands with the operating system's sandbox: `workspace`
+    /// (writes only inside the workspace), `strict` (also no network and a
+    /// read-only .git), or `read-only`. Off by default.
+    #[arg(long, value_enum, value_name = "LEVEL")]
+    pub sandbox: Option<SandboxLevel>,
+    /// An extra directory sandboxed commands may write to. Repeatable.
+    #[arg(long = "sandbox-writable", value_name = "DIR")]
+    pub sandbox_writable: Vec<PathBuf>,
     /// Do not start the MCP servers configured in mcp.json files.
     #[arg(long)]
     pub no_mcp: bool,
