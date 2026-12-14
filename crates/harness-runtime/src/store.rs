@@ -50,6 +50,9 @@ pub struct SessionSummary {
     pub message_count: usize,
     /// Set for sessions spawned by a sub-agent delegation.
     pub parent_id: Option<SessionId>,
+    /// The directory the session works in, so callers can pick a workspace's
+    /// sessions without loading any of them.
+    pub workspace: PathBuf,
 }
 
 impl From<&Session> for SessionSummary {
@@ -61,6 +64,7 @@ impl From<&Session> for SessionSummary {
             updated_at: session.updated_at,
             message_count: session.messages.len(),
             parent_id: session.parent_id,
+            workspace: session.workspace.clone(),
         }
     }
 }
