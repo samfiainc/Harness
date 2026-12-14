@@ -346,13 +346,21 @@ impl Tool for BashBackground {
         validate_command_line("bash_background", &args.command)?;
         let cwd =
             validate_working_directory(&context.workspace, args.cwd.as_deref().unwrap_or(""))?;
-        let command = self.shell.command(&args.command, &cwd, context.workspace.root());
+        let prepared = self.shell.command(&args.command, &cwd, context.workspace.root())?;
         // Deliberately not tied to this call's cancellation: the process outlives the call
         // and ends with the registry.
         let id = self
             .registry
-            .spawn_command(command, args.command.clone(), CancellationToken::new())
+            .spawn_command(prepared.command, args.command.clone(), CancellationToken::new())
             .map_err(|error| registry_error("bash_background", error))?;
+        if let Some(guard) = prepared.guard {
+            // The sandbox's temporary directory must outlive the process.
+            let registry = self.registry.clone();
+            tokio::spawn(async move {
+                let _ = registry.wait(id).await;
+                drop(guard);
+            });
+        }
         let pid = self.registry.info(id).ok().and_then(|info| info.pid);
         let pid_note = pid.map_or_else(String::new, |pid| format!(" (pid {pid})"));
         Ok(ToolOutput::text(format!(

@@ -17,6 +17,9 @@ use std::{
 
 use async_trait::async_trait;
 use harness_core::ToolSpec;
+use harness_sandbox::{
+    SandboxBackend, SandboxCommand, SandboxError, SandboxPolicy, WrappedCommand,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -593,12 +596,38 @@ fn abort_all(readers: &[JoinHandle<()>]) {
 pub struct ShellConfig {
     login: bool,
     env: EnvPolicy,
+    sandbox: Option<Arc<Confinement>>,
 }
 
 impl Default for ShellConfig {
     fn default() -> Self {
-        Self { login: true, env: EnvPolicy::default() }
+        Self { login: true, env: EnvPolicy::default(), sandbox: None }
     }
+}
+
+/// An operating-system sandbox every command of a [`ShellConfig`] runs in.
+struct Confinement {
+    backend: Box<dyn SandboxBackend>,
+    policy: SandboxPolicy,
+}
+
+impl std::fmt::Debug for Confinement {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Confinement")
+            .field("backend", &self.backend.name())
+            .field("policy", &self.policy)
+            .finish()
+    }
+}
+
+/// A command ready to spawn, together with whatever must outlive the child
+/// (a sandbox's private temporary directory, for example).
+pub(crate) struct PreparedCommand {
+    pub command: Command,
+    /// Dropping this removes the sandbox's temporary files, so keep it until
+    /// the child has exited.
+    pub guard: Option<WrappedCommand>,
 }
 
 impl ShellConfig {
@@ -624,12 +653,78 @@ impl ShellConfig {
         self
     }
 
-    /// Build the command that runs `line` in `cwd`, with the scrubbed environment applied.
-    pub(crate) fn command(&self, line: &str, cwd: &Path, workspace_root: &Path) -> Command {
-        let mut command = self.shell_invocation(line);
-        command.current_dir(cwd);
-        self.env.apply(&mut command, workspace_root);
-        command
+    /// Run every command inside an operating-system sandbox enforcing
+    /// `policy`.
+    ///
+    /// Fails, rather than silently running unconfined, when the platform has
+    /// no usable sandbox for the policy.
+    pub fn sandbox(mut self, policy: SandboxPolicy) -> Result<Self, SandboxError> {
+        let backend = harness_sandbox::select(&policy)?;
+        // The environment is decided here (credentials scrubbed, prompts
+        // disabled) and handed to the sandbox verbatim.
+        let policy = SandboxPolicy { env: harness_sandbox::EnvPolicy::empty(), ..policy };
+        self.sandbox = Some(Arc::new(Confinement { backend, policy }));
+        Ok(self)
+    }
+
+    /// The name of the sandbox backend in use, if any.
+    #[must_use]
+    pub fn sandbox_backend(&self) -> Option<&'static str> {
+        self.sandbox.as_ref().map(|confinement| confinement.backend.name())
+    }
+
+    /// Build the command that runs `line` in `cwd`, with the scrubbed
+    /// environment applied and, when configured, wrapped in the sandbox.
+    pub(crate) fn command(
+        &self,
+        line: &str,
+        cwd: &Path,
+        workspace_root: &Path,
+    ) -> Result<PreparedCommand, ToolError> {
+        let Some(confinement) = &self.sandbox else {
+            let mut command = self.shell_invocation(line);
+            command.current_dir(cwd);
+            self.env.apply(&mut command, workspace_root);
+            return Ok(PreparedCommand { command, guard: None });
+        };
+        let (program, flag) = self.shell_program();
+        let mut sandboxed = SandboxCommand::new(program, cwd).arg(flag).arg(line);
+        for (name, value) in self.env.scrub(std::env::vars_os()) {
+            // Variables that are not valid Unicode cannot be represented in
+            // the sandbox's environment map and are dropped.
+            if let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) {
+                sandboxed.env.insert(name, value);
+            }
+        }
+        for (name, value) in NON_INTERACTIVE_ENV {
+            sandboxed.env.insert(name.to_owned(), value.to_owned());
+        }
+        sandboxed.env.insert("HARNESS".into(), "1".into());
+        sandboxed.env.insert("HARNESS_SANDBOX".into(), confinement.backend.name().into());
+        sandboxed
+            .env
+            .insert("HARNESS_WORKSPACE".into(), workspace_root.to_string_lossy().into_owned());
+        let wrapped =
+            confinement.backend.wrap(&sandboxed, &confinement.policy).map_err(|error| {
+                ToolError::Failed(format!("the sandbox could not be set up: {error}"))
+            })?;
+        Ok(PreparedCommand { command: wrapped.to_command(), guard: Some(wrapped) })
+    }
+
+    /// The shell and the flag that makes it run a command line.
+    fn shell_program(&self) -> (&'static str, &'static str) {
+        #[cfg(unix)]
+        {
+            if bash_available() {
+                ("bash", if self.login { "-lc" } else { "-c" })
+            } else {
+                ("sh", "-c")
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            ("cmd", "/C")
+        }
     }
 
     #[cfg(unix)]
@@ -737,7 +832,9 @@ impl Tool for Bash {
             validate_working_directory(&context.workspace, args.cwd.as_deref().unwrap_or(""))?;
         let (timeout, kill_grace) =
             plan_timeout(args.timeout_ms, context.timeout, DEFAULT_KILL_GRACE);
-        let command = self.shell.command(&args.command, &cwd, context.workspace.root());
+        let prepared = self.shell.command(&args.command, &cwd, context.workspace.root())?;
+        // Held until the process has finished: it owns the sandbox's files.
+        let (command, _sandbox_guard) = (prepared.command, prepared.guard);
         let head = context.max_output_bytes / 2;
         let limits = ProcessLimits {
             timeout,

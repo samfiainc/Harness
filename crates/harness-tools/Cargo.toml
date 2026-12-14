@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 harness-core = { path = "../harness-core" }
+harness-sandbox = { path = "../harness-sandbox" }
 async-trait.workspace = true
 blake3 = "1.8"
 chrono.workspace = true
