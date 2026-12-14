@@ -8,6 +8,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[lib]
+bench = false
+
 [dependencies]
 harness-core = { path = "../harness-core" }
 harness-provider = { path = "../harness-provider" }
@@ -21,3 +24,8 @@ tokio-util.workspace = true
 async-trait.workspace = true
 fastrand.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+criterion = "0.5"
+
+[[bench]]
+name = "context"
+harness = false
