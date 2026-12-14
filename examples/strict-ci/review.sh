@@ -56,9 +56,9 @@ status=0
     --max-steps "${REVIEW_MAX_STEPS:-40}" \
     > "$report" || status=$?
 
-# 0 = completed, 2 = stopped at a limit; both leave a report to parse.
+# 0 = completed, 3 = stopped at a limit; both leave a report to parse.
 # Anything else means Harness itself failed and printed why on standard error.
-if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
     echo "review.sh: harness exited with status $status" >&2
     exit 3
 fi
