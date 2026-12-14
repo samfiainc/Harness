@@ -12,8 +12,8 @@ use harness_lsp::{LspManager, lsp_tools};
 use harness_mcp::{McpManager, McpServerState};
 use harness_provider::ProviderRegistry;
 use harness_runtime::{
-    Agent, ContextSettings, FileSessionStore, PermissionMode, Permissions, RuleAction, RunOptions,
-    RunReport, RuntimeError, SessionStore, Steering, builtin_subagents,
+    Agent, ApprovalHandler, ContextSettings, FileSessionStore, PermissionMode, Permissions,
+    RuleAction, RunOptions, RunReport, RuntimeError, SessionStore, Steering, builtin_subagents,
 };
 use harness_tools::{Workspace, standard_registry};
 use tokio::{signal, sync::broadcast::error::RecvError};
@@ -47,6 +47,17 @@ const LSP_TOOLS: &[&str] = &[
 /// How many recent sessions `--continue` inspects for a workspace match.
 const CONTINUE_SEARCH_LIMIT: usize = 200;
 
+/// Who answers approval requests, and whether startup notes are printed.
+pub enum Frontend {
+    /// Line-oriented terminal: prompts on stderr when a person is present.
+    Plain,
+    /// Machine-readable output: nothing is printed and nothing can be
+    /// approved, so calls that need approval are refused.
+    Quiet,
+    /// A frontend that supplies its own approval handler.
+    Custom(Arc<dyn ApprovalHandler>),
+}
+
 /// Everything a command needs to run the agent.
 pub struct App {
     pub agent: Agent,
@@ -60,6 +71,8 @@ pub struct App {
     pub interactive: bool,
     /// Custom slash commands from the user and the project.
     pub commands: CommandCatalog,
+    /// The context window being managed, when compaction is enabled.
+    pub context_window: Option<u64>,
     mcp: Option<McpManager>,
     lsp: Option<Arc<LspManager>>,
 }
@@ -67,14 +80,13 @@ pub struct App {
 impl App {
     /// Construct the agent described by `args`.
     ///
-    /// `quiet` suppresses approval prompts (for `--json` automation), so calls
-    /// that need approval are refused instead.
     pub async fn build(
         workspace: &Path,
         data_dir: PathBuf,
         args: &AgentArgs,
-        quiet: bool,
+        frontend: Frontend,
     ) -> Result<Self> {
+        let quiet = matches!(frontend, Frontend::Quiet);
         let workspace = Workspace::new(workspace)
             .map_err(|error| anyhow!("invalid workspace {}: {error}", workspace.display()))?
             .root()
@@ -110,8 +122,12 @@ impl App {
         let max_output_tokens = u64::from(config.max_output_tokens);
 
         let input = Arc::new(Input::spawn());
-        let approvals =
-            if quiet { None } else { TerminalApprovals::if_interactive(style, input.clone()) };
+        let approvals: Option<Arc<dyn ApprovalHandler>> = match frontend {
+            Frontend::Quiet => None,
+            Frontend::Plain => TerminalApprovals::if_interactive(style, input.clone())
+                .map(|approvals| Arc::new(approvals) as Arc<dyn ApprovalHandler>),
+            Frontend::Custom(handler) => Some(handler),
+        };
         let interactive = approvals.is_some();
         let permissions = permissions(args)?;
 
@@ -214,16 +230,17 @@ impl App {
             agent = agent.with_prompt_section("MCP servers", mcp_instructions);
         }
         if let Some(approvals) = approvals {
-            agent = agent.with_approval_handler(Arc::new(approvals));
+            agent = agent.with_approval_handler(approvals);
         }
         if !args.no_checkpoint {
             agent = agent.with_checkpoint_root(data_dir.join("checkpoints"));
         }
-        if !args.no_compaction {
-            let window = args
-                .context_window
+        let context_window = (!args.no_compaction).then(|| {
+            args.context_window
                 .or(selection.context_window.map(u64::from))
-                .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+                .unwrap_or(DEFAULT_CONTEXT_WINDOW)
+        });
+        if let Some(window) = context_window {
             agent = agent.with_context(ContextSettings::for_window(window, max_output_tokens));
         }
         if !args.no_subagents {
@@ -246,6 +263,7 @@ impl App {
             input,
             interactive,
             commands: extensions.commands.clone(),
+            context_window,
             mcp,
             lsp,
         })

@@ -11,8 +11,12 @@ mod integrations;
 mod manage;
 mod provider;
 mod render;
+mod tui;
 
-use std::{io::Read, process::ExitCode};
+use std::{
+    io::{IsTerminal, Read},
+    process::ExitCode,
+};
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
@@ -22,8 +26,8 @@ use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
 use crate::{
-    app::{App, default_data_dir},
-    cli::{ChatArgs, Cli, Command, RunArgs},
+    app::{App, Frontend, default_data_dir},
+    cli::{Cli, Command, RunArgs, TuiArgs},
     render::{EventSink, JsonLines, Renderer},
 };
 
@@ -48,13 +52,29 @@ const EXIT_CANCELLED: u8 = 130;
 async fn execute(cli: Cli) -> Result<ExitCode> {
     let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
     let workspace = cli.workspace.as_path();
-    match cli.command.unwrap_or_else(|| Command::Chat(ChatArgs::default())) {
+    match cli.command.unwrap_or_else(|| Command::Tui(TuiArgs::default())) {
+        Command::Tui(args) => {
+            if cli.json {
+                return Err(anyhow!("--json needs a one-shot command: use `harness run`"));
+            }
+            if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+                return Err(anyhow!(
+                    "the terminal UI needs a terminal; use `harness run \"task\"` in scripts"
+                ));
+            }
+            let bridge = tui::ApprovalBridge::new();
+            let frontend = Frontend::Custom(bridge.clone());
+            let app = App::build(workspace, data_dir, &args.agent, frontend).await?;
+            let outcome = tui::run(&app, &args.agent, bridge, args.theme, !args.no_mouse).await;
+            app.shutdown().await;
+            outcome
+        }
         Command::Run(args) => return run(workspace, data_dir, args, cli.json).await,
         Command::Chat(args) => {
             if cli.json {
                 return Err(anyhow!("--json needs a one-shot command: use `harness run`"));
             }
-            let app = App::build(workspace, data_dir, &args.agent, false).await?;
+            let app = App::build(workspace, data_dir, &args.agent, Frontend::Plain).await?;
             if !app.interactive && args.prompt.is_none() {
                 return Err(anyhow!(
                     "interactive chat needs a terminal; use `harness run \"task\"` in scripts"
@@ -92,7 +112,8 @@ async fn run(
 ) -> Result<ExitCode> {
     let prompt = read_prompt(&args.prompt)?;
     let quiet = as_json || args.stream_json;
-    let app = App::build(workspace, data_dir, &args.agent, quiet).await?;
+    let frontend = if quiet { Frontend::Quiet } else { Frontend::Plain };
+    let app = App::build(workspace, data_dir, &args.agent, frontend).await?;
     let mut session = app.open_session(&args.agent).await?;
     let session_id = session.id;
     let mut sink: Option<Box<dyn EventSink>> = if args.stream_json {

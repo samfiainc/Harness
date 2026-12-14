@@ -16,6 +16,7 @@ harness-mcp = { path = "../harness-mcp" }
 harness-provider = { path = "../harness-provider" }
 harness-runtime = { path = "../harness-runtime" }
 harness-tools = { path = "../harness-tools" }
+harness-tui = { path = "../harness-tui" }
 anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true

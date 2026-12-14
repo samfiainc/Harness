@@ -11,8 +11,8 @@ use harness_runtime::PermissionMode;
     name = "harness",
     version,
     about = "A fast, safe, inspectable coding-agent harness",
-    after_help = "Run `harness` with no arguments for an interactive session, or \
-                  `harness run \"task\"` for a one-shot run."
+    after_help = "Run `harness` with no arguments for the terminal UI, `harness chat` for a \
+                  line-oriented session, or `harness run \"task\"` for a one-shot run."
 )]
 pub struct Cli {
     /// Workspace the agent works in.
@@ -35,7 +35,9 @@ pub struct Cli {
 pub enum Command {
     /// Run one task to completion and exit.
     Run(RunArgs),
-    /// Start an interactive session (the default command).
+    /// Start the full-screen terminal UI (the default command).
+    Tui(TuiArgs),
+    /// Start a line-oriented interactive session.
     Chat(ChatArgs),
     /// List saved sessions, most recently updated first.
     Sessions {
@@ -166,6 +168,19 @@ pub struct RunArgs {
     pub stream_json: bool,
     #[command(flatten)]
     pub agent: AgentArgs,
+}
+
+#[derive(Clone, Debug, Default, Args)]
+pub struct TuiArgs {
+    #[command(flatten)]
+    pub agent: AgentArgs,
+    /// Colour theme: dark, light, or no-color. Defaults to HARNESS_THEME, and
+    /// to no-color when NO_COLOR is set.
+    #[arg(long)]
+    pub theme: Option<harness_tui::ThemeName>,
+    /// Do not capture the mouse (keeps the terminal's own text selection).
+    #[arg(long)]
+    pub no_mouse: bool,
 }
 
 #[derive(Clone, Debug, Default, Args)]

@@ -164,7 +164,7 @@ fn continue_resumes_the_latest_session_for_the_workspace() {
 #[test]
 fn failures_exit_nonzero_with_actionable_messages() {
     let sandbox = Sandbox::new();
-    let cases: [(&[&str], &str); 7] = [
+    let cases: [(&[&str], &str); 9] = [
         (&["run", "hi"], "no model provider is configured"),
         (&["run", "hi", "--provider", "ollama"], "needs a model"),
         (&["run", "hi", "--provider", "openai"], "set OPENAI_API_KEY"),
@@ -172,6 +172,8 @@ fn failures_exit_nonzero_with_actionable_messages() {
         (&["run", "  ", "--provider", "mock"], "the prompt is empty"),
         (&["run", "hi", "--provider", "mock", "--allow", "bash("], "invalid permission rule"),
         (&["chat"], "no model provider is configured"),
+        (&["tui", "--provider", "mock"], "the terminal UI needs a terminal"),
+        (&[], "the terminal UI needs a terminal"),
     ];
     for (arguments, expected) in cases {
         let output = sandbox.harness(None, arguments);
