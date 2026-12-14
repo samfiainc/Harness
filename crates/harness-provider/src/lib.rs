@@ -1,4 +1,10 @@
 //! Streaming model-provider abstractions.
+//!
+//! [`ModelProvider`] is the boundary between Harness and a model vendor. The
+//! adapters translate each vendor's streaming API into [`StreamEvent`]s.
+//! [`ProviderRegistry`] builds a provider from a `provider/model` spec,
+//! [`RetryingProvider`] and [`FallbackProvider`] add retries and failover, and
+//! [`ModelCatalog`] describes model limits and prices. See the crate README.
 
 #![forbid(unsafe_code)]
 
