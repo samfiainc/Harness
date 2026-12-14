@@ -41,7 +41,7 @@ pub use background::{
     BackgroundProcessSnapshot, BackgroundProcessStatus,
 };
 pub use checkpoint::{Checkpoint, CheckpointSummary, RestoreReport};
-pub use diff::unified_diff;
+pub use diff::{DiffStats, compact_diff, diff_stats, unified_diff};
 pub use edit_file::EditFile;
 pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
