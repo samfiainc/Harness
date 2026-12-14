@@ -198,8 +198,8 @@ impl PermissionRule {
             return false;
         }
         let Some(pattern) = &self.subject else { return true };
-        subject_of(call).is_some_and(|(subject, is_path)| {
-            if is_path {
+        subject_of(call).is_some_and(|(subject, kind)| {
+            if kind == SubjectKind::Path {
                 // `./src/**` and `src/**` mean the same thing.
                 let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
                 wildcard_match(pattern, &normalize_path(&subject))
@@ -316,7 +316,12 @@ impl Permissions {
     fn command_safety(&self, call: &ToolCall, kind: ToolKind) -> CommandSafety {
         match (&self.classifier, kind) {
             (Some(classifier), ToolKind::Execute) => {
-                call_subject(call).map_or(CommandSafety::Unknown, |line| classifier(&line))
+                // Only a command line can be judged; the path or URL of a
+                // process tool that takes no command says nothing.
+                match subject_of(call) {
+                    Some((line, SubjectKind::Command)) => classifier(&line),
+                    _ => CommandSafety::Unknown,
+                }
             }
             _ => CommandSafety::Unknown,
         }
@@ -502,28 +507,47 @@ pub fn call_subject(call: &ToolCall) -> Option<String> {
 /// reduced to its canonical spelling first, so `./a/../.env` and `.env` are
 /// the same file to a rule, as they are to the tool.
 fn rule_subject(call: &ToolCall) -> Option<String> {
-    subject_of(call)
-        .map(|(subject, is_path)| if is_path { normalize_path(&subject) } else { subject })
+    subject_of(call).map(
+        |(subject, kind)| {
+            if kind == SubjectKind::Path { normalize_path(&subject) } else { subject }
+        },
+    )
 }
 
-/// The subject of `call` and whether it is a file path.
-fn subject_of(call: &ToolCall) -> Option<(String, bool)> {
+/// What kind of thing a call's subject is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SubjectKind {
+    /// A command line.
+    Command,
+    /// A file path.
+    Path,
+    /// A URL, search pattern, or query.
+    Other,
+}
+
+/// The subject of `call` and what it is.
+fn subject_of(call: &ToolCall) -> Option<(String, SubjectKind)> {
     let arguments = call.arguments.as_object()?;
     for key in ["command", "cmd", "script"] {
         match arguments.get(key) {
             Some(Value::String(command)) => {
-                return Some((with_args(command, arguments.get("args")), false));
+                return Some((with_args(command, arguments.get("args")), SubjectKind::Command));
             }
-            Some(Value::Array(argv)) => return Some((join_argv(argv), false)),
+            Some(Value::Array(argv)) => return Some((join_argv(argv), SubjectKind::Command)),
             _ => {}
         }
     }
     if let Some(Value::String(program)) = arguments.get("program") {
-        return Some((with_args(program, arguments.get("args")), false));
+        return Some((with_args(program, arguments.get("args")), SubjectKind::Command));
     }
     for key in ["path", "file_path", "url", "source", "pattern", "query"] {
         if let Some(Value::String(value)) = arguments.get(key) {
-            return Some((value.clone(), matches!(key, "path" | "file_path")));
+            let kind = if matches!(key, "path" | "file_path") {
+                SubjectKind::Path
+            } else {
+                SubjectKind::Other
+            };
+            return Some((value.clone(), kind));
         }
     }
     None
@@ -959,6 +983,31 @@ mod tests {
             Some("git commit -m 'it'\\''s done'")
         );
         assert_eq!(call_subject(&argv("echo", &[""])).as_deref(), Some("echo ''"));
+    }
+
+    #[test]
+    fn only_command_lines_are_classified() {
+        let permissions = Permissions::new(PermissionMode::Ask)
+            .with_command_classifier(standard_command_classifier());
+        // A process tool whose arguments carry no command line: its path,
+        // pattern, or URL is not a shell command and proves nothing.
+        for arguments in [
+            json!({ "path": "ls" }),
+            json!({ "pattern": "git status" }),
+            json!({ "url": "cat" }),
+            json!({ "message": "wip", "query": "ls -la" }),
+        ] {
+            let commit = call("git_commit", arguments);
+            assert!(
+                matches!(
+                    permissions.evaluate(&commit, ToolKind::Execute),
+                    PermissionOutcome::Ask { .. }
+                ),
+                "{:?}",
+                commit.arguments
+            );
+        }
+        assert_eq!(permissions.evaluate(&bash("ls"), ToolKind::Execute), PermissionOutcome::Allow);
     }
 
     #[test]
