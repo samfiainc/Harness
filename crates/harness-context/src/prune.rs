@@ -42,6 +42,10 @@ pub struct PruneConfig {
     /// Also prune reads that a later read or edit of the same file made
     /// redundant, even inside the protected token window.
     pub deduplicate: bool,
+    /// A pass that would free fewer tokens than this does nothing. Every pass
+    /// rewrites part of the transcript and so invalidates the provider's
+    /// prompt cache from that point on; small wins are not worth that.
+    pub min_savings_tokens: u64,
 }
 
 impl Default for PruneConfig {
@@ -52,6 +56,7 @@ impl Default for PruneConfig {
             min_result_tokens: 120,
             protected_tools: vec!["todo_*".into(), "skill".into()],
             deduplicate: true,
+            min_savings_tokens: 5_000,
         }
     }
 }
@@ -145,6 +150,9 @@ struct FileEvent<'a> {
 /// [`PruneConfig::protected_tools`], results below
 /// [`PruneConfig::min_result_tokens`], and anything that is not a tool result.
 ///
+/// A pass whose total savings would be below
+/// [`PruneConfig::min_savings_tokens`] changes nothing.
+///
 /// The function is deterministic and idempotent: identical input yields
 /// identical output, and a second unbounded pass changes nothing.
 pub fn prune_tool_results(
@@ -157,13 +165,22 @@ pub fn prune_tool_results(
     let mut report =
         PruneReport { tokens_before, tokens_after: tokens_before, ..Default::default() };
 
-    let plan = plan(messages, &sizes, config, target_tokens);
-    for (index, reason, stub) in plan {
+    // Build every replacement first: a pass that would free too little is
+    // abandoned as a whole rather than invalidating the prompt cache for it.
+    let mut replacements: Vec<(usize, Reason, Message, u64)> = Vec::new();
+    let mut savings = 0_u64;
+    for (index, reason, stub) in plan(messages, &sizes, config, target_tokens) {
         let stub_message = stubbed(&messages[index], stub, reason, sizes[index]);
         let stub_size = estimate_message(&stub_message);
-        if stub_size >= sizes[index] {
-            continue;
+        if stub_size < sizes[index] {
+            savings += sizes[index] - stub_size;
+            replacements.push((index, reason, stub_message, stub_size));
         }
+    }
+    if savings < config.min_savings_tokens {
+        return report;
+    }
+    for (index, reason, stub_message, stub_size) in replacements {
         messages[index] = stub_message;
         report.tokens_after = report.tokens_after - sizes[index] + stub_size;
         match reason {
@@ -465,6 +482,7 @@ mod tests {
             protect_recent_tokens: 0,
             protect_recent_turns: 1,
             min_result_tokens: 20,
+            min_savings_tokens: 0,
             ..PruneConfig::default()
         }
     }
@@ -761,6 +779,7 @@ mod tests {
         let config = PruneConfig {
             protect_recent_tokens: u64::MAX,
             protect_recent_turns: 2,
+            min_savings_tokens: 0,
             ..PruneConfig::default()
         };
         assert!(prune_tool_results(&mut protected, &config, None).is_noop());
@@ -828,6 +847,23 @@ mod tests {
     }
 
     #[test]
+    fn passes_below_the_minimum_savings_change_nothing() {
+        let build = || reads(3, 100);
+        let per_result = estimate_message(&build()[2]);
+        let mut skipped = build();
+        let untouched = skipped.clone();
+        let config = PruneConfig { min_savings_tokens: per_result * 3, ..config() };
+        let report = prune_tool_results(&mut skipped, &config, None);
+        assert!(report.is_noop());
+        assert_eq!(report.tokens_after, report.tokens_before);
+        assert_eq!(skipped, untouched);
+
+        let mut applied = build();
+        let config = PruneConfig { min_savings_tokens: per_result, ..config };
+        assert_eq!(prune_tool_results(&mut applied, &config, None).pruned, 3);
+    }
+
+    #[test]
     fn empty_transcript_is_a_noop() {
         let report = prune_tool_results(&mut [], &PruneConfig::default(), Some(0));
         assert_eq!(report, PruneReport::default());
@@ -851,6 +887,7 @@ mod tests {
                 protect_recent_turns: rng.usize(0..5),
                 min_result_tokens: rng.u64(1..300),
                 deduplicate: rng.bool(),
+                min_savings_tokens: if rng.bool() { 0 } else { rng.u64(0..20_000) },
                 ..PruneConfig::default()
             };
             let before = estimate_messages(&original);
@@ -883,6 +920,7 @@ mod tests {
             }
             assert_eq!(changed, report.pruned + report.deduplicated, "seed {seed}");
             assert_eq!(report.is_noop(), changed == 0);
+            assert!(changed == 0 || report.tokens_saved() >= config.min_savings_tokens);
 
             // Deterministic for identical input.
             let mut again = original.clone();
