@@ -15,15 +15,15 @@ use std::{io::Read, process::ExitCode};
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use harness_core::SessionId;
-use harness_runtime::{RunReport, Steering};
+use harness_core::{FinishReason, SessionId};
+use harness_runtime::{RunReport, RuntimeError, Steering};
 use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
 use crate::{
     app::{App, default_data_dir},
     cli::{ChatArgs, Cli, Command, RunArgs},
-    render::Renderer,
+    render::{EventSink, JsonLines, Renderer},
 };
 
 #[tokio::main]
@@ -31,7 +31,7 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     init_logging(cli.verbose);
     match execute(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error:#}");
             ExitCode::FAILURE
@@ -39,11 +39,16 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn execute(cli: Cli) -> Result<()> {
+/// Exit status for a run that stopped at a limit instead of finishing.
+const EXIT_INCOMPLETE: u8 = 2;
+/// Exit status for a cancelled run, matching the shell convention for SIGINT.
+const EXIT_CANCELLED: u8 = 130;
+
+async fn execute(cli: Cli) -> Result<ExitCode> {
     let data_dir = cli.data_dir.clone().unwrap_or_else(default_data_dir);
     let workspace = cli.workspace.as_path();
     match cli.command.unwrap_or_else(|| Command::Chat(ChatArgs::default())) {
-        Command::Run(args) => run(workspace, data_dir, args, cli.json).await,
+        Command::Run(args) => return run(workspace, data_dir, args, cli.json).await,
         Command::Chat(args) => {
             if cli.json {
                 return Err(anyhow!("--json needs a one-shot command: use `harness run`"));
@@ -65,6 +70,7 @@ async fn execute(cli: Cli) -> Result<()> {
         Command::Doctor => manage::doctor(workspace, &data_dir, cli.json).await,
         Command::Models => manage::models(cli.json),
     }
+    .map(|()| ExitCode::SUCCESS)
 }
 
 async fn run(
@@ -72,13 +78,20 @@ async fn run(
     data_dir: std::path::PathBuf,
     args: RunArgs,
     as_json: bool,
-) -> Result<()> {
+) -> Result<ExitCode> {
     let prompt = read_prompt(&args.prompt)?;
-    let app = App::build(workspace, data_dir, &args.agent, as_json).await?;
+    let quiet = as_json || args.stream_json;
+    let app = App::build(workspace, data_dir, &args.agent, quiet).await?;
     let mut session = app.open_session(&args.agent).await?;
     let session_id = session.id;
-    let mut renderer = (!as_json).then(|| Renderer::new(app.style, app.selection.pricing));
-    if !as_json {
+    let mut sink: Option<Box<dyn EventSink>> = if args.stream_json {
+        Some(Box::new(JsonLines))
+    } else if as_json {
+        None
+    } else {
+        Some(Box::new(Renderer::new(app.style, app.selection.pricing)))
+    };
+    if !quiet {
         eprintln!(
             "{}",
             app.style.dim(&format!(
@@ -96,14 +109,28 @@ async fn run(
             );
         }
     }
-    let report = app
-        .run_prompt(&mut session, prompt, Steering::new(), renderer.as_mut())
-        .await
-        .map_err(|error| anyhow!(error))?;
+    let outcome = app.run_prompt(&mut session, prompt, Steering::new(), sink.as_deref_mut()).await;
+    let report = match outcome {
+        Ok(report) => report,
+        Err(RuntimeError::Cancelled) => {
+            if !quiet {
+                eprintln!("{}", app.style.dim("cancelled"));
+            }
+            return Ok(ExitCode::from(EXIT_CANCELLED));
+        }
+        Err(error) => return Err(anyhow!(error)),
+    };
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report_json(session_id, &report))?);
+    } else if args.stream_json {
+        let mut result = report_json(session_id, &report);
+        result["type"] = json!("result");
+        println!("{result}");
     }
-    Ok(())
+    Ok(match report.reason {
+        FinishReason::Completed => ExitCode::SUCCESS,
+        _ => ExitCode::from(EXIT_INCOMPLETE),
+    })
 }
 
 /// The prompt argument, or all of standard input when it is `-`.

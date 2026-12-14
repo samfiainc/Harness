@@ -110,6 +110,10 @@ pub struct AgentArgs {
 pub struct RunArgs {
     /// Task for the agent. Use `-` to read it from standard input.
     pub prompt: String,
+    /// Print every event as one JSON object per line while the run is in
+    /// progress, ending with a `result` line. For programmatic consumers.
+    #[arg(long, conflicts_with = "json")]
+    pub stream_json: bool,
     #[command(flatten)]
     pub agent: AgentArgs,
 }

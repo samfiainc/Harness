@@ -176,6 +176,30 @@ pub fn format_usage_and_cost(usage: Usage, pricing: Option<ModelPricing>) -> Str
     }
 }
 
+/// Where run events go.
+pub trait EventSink: Send {
+    fn event(&mut self, event: &Event) -> std::io::Result<()>;
+
+    /// Called when status output is about to interrupt streamed text.
+    fn break_line(&mut self) {}
+}
+
+/// Writes each event as one line of JSON to stdout.
+///
+/// Stream deltas are included, so a consumer can render incrementally; the
+/// complete `message` event that follows each stream is authoritative.
+#[derive(Default)]
+pub struct JsonLines;
+
+impl EventSink for JsonLines {
+    fn event(&mut self, event: &Event) -> std::io::Result<()> {
+        let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer(&mut stdout, event)?;
+        stdout.write_all(b"\n")?;
+        stdout.flush()
+    }
+}
+
 /// Streams events to stdout (assistant text) and stderr (everything else).
 pub struct Renderer {
     style: Style,
@@ -189,16 +213,18 @@ impl Renderer {
     pub const fn new(style: Style, pricing: Option<ModelPricing>) -> Self {
         Self { style, mid_line: false, pricing }
     }
+}
 
+impl EventSink for Renderer {
     /// End a partially written assistant line so status output starts cleanly.
-    pub fn break_line(&mut self) {
+    fn break_line(&mut self) {
         if self.mid_line {
             println!();
             self.mid_line = false;
         }
     }
 
-    pub fn event(&mut self, event: &Event) -> std::io::Result<()> {
+    fn event(&mut self, event: &Event) -> std::io::Result<()> {
         let style = self.style;
         match &event.kind {
             EventKind::TextDelta { delta, .. } => {

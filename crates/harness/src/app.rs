@@ -24,7 +24,7 @@ use crate::{
     extensions::{self, ShellHooks},
     input::Input,
     provider::{self, ModelSelection},
-    render::{Renderer, Style},
+    render::{EventSink, Style},
 };
 
 /// How many recent sessions `--continue` inspects for a workspace match.
@@ -203,7 +203,7 @@ impl App {
         session: &mut Session,
         prompt: String,
         steering: Steering,
-        mut renderer: Option<&mut Renderer>,
+        mut renderer: Option<&mut (dyn EventSink + 'static)>,
     ) -> Result<RunReport, RuntimeError> {
         let mut events = self.agent.subscribe();
         let cancellation = CancellationToken::new();
@@ -222,7 +222,7 @@ impl App {
                     }
                     interrupted = true;
                     cancellation.cancel();
-                    if let Some(renderer) = renderer.as_deref_mut() {
+                    if let Some(renderer) = renderer.as_mut() {
                         renderer.break_line();
                         eprintln!(
                             "{}",
@@ -232,7 +232,7 @@ impl App {
                 }
                 event = events.recv() => match event {
                     Ok(event) => {
-                        if let Some(renderer) = renderer.as_deref_mut() {
+                        if let Some(renderer) = renderer.as_mut() {
                             let _ = renderer.event(&event);
                         }
                     }
@@ -246,7 +246,7 @@ impl App {
         };
         // Show whatever was emitted between the last poll and completion.
         while let Ok(event) = events.try_recv() {
-            if let Some(renderer) = renderer.as_deref_mut() {
+            if let Some(renderer) = renderer.as_mut() {
                 let _ = renderer.event(&event);
             }
         }
