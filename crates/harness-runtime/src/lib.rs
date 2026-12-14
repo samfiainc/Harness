@@ -14,6 +14,7 @@ mod memory_store;
 mod migration;
 mod permission;
 mod policy;
+mod prompt;
 mod recovery;
 mod replay;
 mod scheduler;
@@ -51,6 +52,7 @@ pub use policy::{
     ArgvMatcher, CommandEffect, EffectMatcher, EffectRequest, NetworkEffect, NetworkMatcher,
     PathAccess, PathEffect, PathMatcher, Policy, PolicyDecision, PolicyError, PolicyRule,
 };
+pub use prompt::{MAX_SECTION_BYTES, PromptContext, build_system_prompt};
 pub use recovery::{
     PendingApproval, RECOVERY_MARKER_VERSION, RecoveryAction, RecoveryError, RecoveryMarker,
     RecoveryMarkerStore, RecoveryPlan,
