@@ -72,6 +72,8 @@ pub struct PruneReport {
     pub pruned: usize,
     /// Results replaced because a later read or edit superseded them.
     pub deduplicated: usize,
+    /// Results shortened by [`crate::truncate_tool_results`].
+    pub truncated: usize,
     /// Estimated transcript tokens before the pass.
     pub tokens_before: u64,
     /// Estimated transcript tokens after the pass.

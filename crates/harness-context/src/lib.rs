@@ -10,6 +10,7 @@ mod files;
 mod prune;
 mod tokens;
 mod transcript;
+mod truncate;
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
@@ -26,3 +27,4 @@ pub use tokens::{
     estimate_value,
 };
 pub use transcript::{TranscriptError, tool_result_is_error, validate_transcript};
+pub use truncate::truncate_tool_results;
