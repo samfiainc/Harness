@@ -14,10 +14,39 @@ use crate::{
     StreamEvent,
 };
 
+/// How the adapter marks the request prefix for Anthropic prompt caching.
+///
+/// With caching enabled the adapter places `cache_control` breakpoints on the
+/// last tool definition, the last system block, and the last content block of
+/// the final message. An agent loop that appends to an unchanged prefix then
+/// reads the previous step's prefix from the cache instead of paying for it
+/// again. Prefixes shorter than the model's minimum are silently not cached.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PromptCaching {
+    /// Send no `cache_control` markers.
+    Disabled,
+    /// Cache entries live five minutes and are refreshed by every read.
+    #[default]
+    FiveMinutes,
+    /// Cache entries live one hour; writes cost more than the five-minute tier.
+    OneHour,
+}
+
+impl PromptCaching {
+    fn cache_control(self) -> Option<Value> {
+        match self {
+            Self::Disabled => None,
+            Self::FiveMinutes => Some(json!({"type": "ephemeral"})),
+            Self::OneHour => Some(json!({"type": "ephemeral", "ttl": "1h"})),
+        }
+    }
+}
+
 pub struct AnthropicProvider {
     client: Client,
     api_key: SecretString,
     base_url: String,
+    caching: PromptCaching,
 }
 
 impl AnthropicProvider {
@@ -27,7 +56,19 @@ impl AnthropicProvider {
             .user_agent(concat!("harness/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| ProviderError::new(ProviderErrorKind::Network, error.to_string()))?;
-        Ok(Self { client, api_key, base_url: base_url.into().trim_end_matches('/').to_owned() })
+        Ok(Self {
+            client,
+            api_key,
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            caching: PromptCaching::default(),
+        })
+    }
+
+    /// Selects the prompt-caching mode; the default is [`PromptCaching::FiveMinutes`].
+    #[must_use]
+    pub fn with_prompt_caching(mut self, caching: PromptCaching) -> Self {
+        self.caching = caching;
+        self
     }
 
     pub fn from_env() -> Result<Self, ProviderError> {
@@ -58,7 +99,7 @@ impl ModelProvider for AnthropicProvider {
         if cancellation.is_cancelled() {
             return Err(ProviderError::cancelled());
         }
-        let body = request_body(&request)?;
+        let body = request_body(&request, self.caching)?;
         let response = self
             .client
             .post(self.endpoint())
@@ -78,16 +119,52 @@ impl ModelProvider for AnthropicProvider {
     }
 }
 
-fn request_body(request: &CompletionRequest) -> Result<Value, ProviderError> {
+fn request_body(
+    request: &CompletionRequest,
+    caching: PromptCaching,
+) -> Result<Value, ProviderError> {
     let mut system = Vec::new();
-    let mut messages = Vec::new();
+    let mut messages: Vec<(&'static str, Vec<Value>)> = Vec::new();
     for message in &request.messages {
         if message.role == Role::System {
-            system.push(message.text());
-        } else {
-            messages.push(message_json(message)?);
+            let text = message.text();
+            if !text.trim().is_empty() {
+                system.push(json!({"type": "text", "text": text}));
+            }
+            continue;
+        }
+        let (role, blocks) = message_blocks(message)?;
+        if blocks.is_empty() {
+            continue;
+        }
+        // The Messages API wants every tool result of one assistant turn in a
+        // single user message, so consecutive same-role messages are merged.
+        match messages.last_mut() {
+            Some((last_role, last_blocks)) if *last_role == role => last_blocks.extend(blocks),
+            _ => messages.push((role, blocks)),
         }
     }
+    let mut tools = request.tools.iter().map(tool_json).collect::<Vec<_>>();
+
+    // Cache breakpoints, in render order (tools, then system, then messages):
+    // the tool list, the system prompt, and the growing conversation tail. That
+    // is three of the four breakpoints the API allows per request.
+    if let Some(cache_control) = caching.cache_control() {
+        if let Some(tool) = tools.last_mut() {
+            tool["cache_control"] = cache_control.clone();
+        }
+        if let Some(block) = system.last_mut() {
+            block["cache_control"] = cache_control.clone();
+        }
+        if let Some(block) = messages.last_mut().and_then(|(_, blocks)| blocks.last_mut()) {
+            block["cache_control"] = cache_control;
+        }
+    }
+
+    let messages = messages
+        .into_iter()
+        .map(|(role, content)| json!({"role": role, "content": content}))
+        .collect::<Vec<_>>();
     let mut body = json!({
         "model": request.model,
         "messages": messages,
@@ -95,37 +172,35 @@ fn request_body(request: &CompletionRequest) -> Result<Value, ProviderError> {
         "stream": true,
     });
     if !system.is_empty() {
-        body["system"] = json!(system.join("\n\n"));
+        body["system"] = Value::Array(system);
     }
     if let Some(temperature) = request.temperature {
         body["temperature"] = json!(temperature);
     }
-    if !request.tools.is_empty() {
-        body["tools"] = request.tools.iter().map(tool_json).collect();
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools);
     }
     Ok(body)
 }
 
-fn message_json(message: &Message) -> Result<Value, ProviderError> {
+/// Converts one non-system message into its wire role and content blocks.
+fn message_blocks(message: &Message) -> Result<(&'static str, Vec<Value>), ProviderError> {
     match message.role {
         Role::System => Err(ProviderError::new(
             ProviderErrorKind::InvalidRequest,
             "system messages must be handled separately",
         )),
-        Role::User => Ok(json!({
-            "role": "user",
-            "content": message.content.iter().map(content_json).collect::<Result<Vec<_>, _>>()?,
-        })),
+        Role::User => Ok(("user", message.content.iter().filter_map(content_json).collect())),
         Role::Assistant => {
             let mut content = Vec::new();
             let text = message.text();
-            if !text.is_empty() {
-                content.push(json!({"type":"text","text":text}));
+            if !text.trim().is_empty() {
+                content.push(json!({"type": "text", "text": text}));
             }
             content.extend(message.tool_calls.iter().map(|call| {
                 json!({"type":"tool_use","id":call.id,"name":call.name,"input":call.arguments})
             }));
-            Ok(json!({"role":"assistant","content":content}))
+            Ok(("assistant", content))
         }
         Role::Tool => {
             let call_id = message.tool_call_id.as_ref().ok_or_else(|| {
@@ -134,23 +209,32 @@ fn message_json(message: &Message) -> Result<Value, ProviderError> {
                     "tool message has no tool_call_id",
                 )
             })?;
-            Ok(json!({
-                "role": "user",
-                "content": [{
+            let has_image =
+                message.content.iter().any(|part| matches!(part, ContentPart::Image { .. }));
+            let content = if has_image {
+                Value::Array(message.content.iter().filter_map(content_json).collect())
+            } else {
+                json!(message.text())
+            };
+            Ok((
+                "user",
+                vec![json!({
                     "type": "tool_result",
                     "tool_use_id": call_id,
-                    "content": message.text(),
+                    "content": content,
                     "is_error": message.metadata.get("is_error").and_then(Value::as_bool).unwrap_or(false),
-                }]
-            }))
+                })],
+            ))
         }
     }
 }
 
-fn content_json(part: &ContentPart) -> Result<Value, ProviderError> {
+/// Serializes a content part, dropping empty text blocks the API rejects.
+fn content_json(part: &ContentPart) -> Option<Value> {
     match part {
-        ContentPart::Text { text } => Ok(json!({"type":"text","text":text})),
-        ContentPart::Image { media_type, data } => Ok(json!({
+        ContentPart::Text { text } if text.is_empty() => None,
+        ContentPart::Text { text } => Some(json!({"type":"text","text":text})),
+        ContentPart::Image { media_type, data } => Some(json!({
             "type": "image",
             "source": {"type":"base64","media_type":media_type,"data":data},
         })),
@@ -367,10 +451,208 @@ mod tests {
     fn serializes_native_tool_use_and_tool_results() {
         let assistant = Message::assistant("checking")
             .with_tool_calls(vec![ToolCall::new("read_file", json!({"path":"a.rs"}))]);
-        let value = message_json(&assistant).unwrap();
-        assert_eq!(value["content"][1]["type"], "tool_use");
+        let (role, blocks) = message_blocks(&assistant).unwrap();
+        assert_eq!(role, "assistant");
+        assert_eq!(blocks[1]["type"], "tool_use");
         let tool = Message::tool("call-1".into(), "read_file", "contents");
-        assert_eq!(message_json(&tool).unwrap()["content"][0]["type"], "tool_result");
+        let (role, blocks) = message_blocks(&tool).unwrap();
+        assert_eq!(role, "user");
+        assert_eq!(blocks[0]["type"], "tool_result");
+    }
+
+    fn tool(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: format!("{name} tool"),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    fn agent_loop_request() -> CompletionRequest {
+        let call = ToolCall {
+            id: "toolu_1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "a.rs"}),
+        };
+        let mut request = CompletionRequest::new(
+            "claude-test",
+            vec![
+                Message::system("You are a coding agent."),
+                Message::user("Fix the bug"),
+                Message::assistant("Reading").with_tool_calls(vec![call]),
+                Message::tool("toolu_1".into(), "read_file", "fn main() {}"),
+            ],
+        );
+        request.max_output_tokens = 1024;
+        request.tools = vec![tool("read_file"), tool("write_file")];
+        request
+    }
+
+    #[test]
+    fn places_cache_breakpoints_on_tools_system_and_conversation_tail() {
+        let body = request_body(&agent_loop_request(), PromptCaching::FiveMinutes).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "model": "claude-test",
+                "max_tokens": 1024,
+                "stream": true,
+                "system": [{
+                    "type": "text",
+                    "text": "You are a coding agent.",
+                    "cache_control": {"type": "ephemeral"},
+                }],
+                "tools": [
+                    {
+                        "name": "read_file",
+                        "description": "read_file tool",
+                        "input_schema": {"type": "object"},
+                    },
+                    {
+                        "name": "write_file",
+                        "description": "write_file tool",
+                        "input_schema": {"type": "object"},
+                        "cache_control": {"type": "ephemeral"},
+                    },
+                ],
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "Fix the bug"}]},
+                    {"role": "assistant", "content": [
+                        {"type": "text", "text": "Reading"},
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "read_file",
+                            "input": {"path": "a.rs"},
+                        },
+                    ]},
+                    {"role": "user", "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": "fn main() {}",
+                        "is_error": false,
+                        "cache_control": {"type": "ephemeral"},
+                    }]},
+                ],
+            })
+        );
+    }
+
+    fn count_breakpoints(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => {
+                usize::from(map.contains_key("cache_control"))
+                    + map.values().map(count_breakpoints).sum::<usize>()
+            }
+            Value::Array(items) => items.iter().map(count_breakpoints).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn never_exceeds_the_breakpoint_limit_and_moves_the_tail_marker() {
+        let mut request = agent_loop_request();
+        for step in 0..20 {
+            request.messages.push(Message::assistant(format!("step {step}")));
+            request.messages.push(Message::user("continue"));
+            let body = request_body(&request, PromptCaching::FiveMinutes).unwrap();
+            assert_eq!(count_breakpoints(&body), 3);
+            let messages = body["messages"].as_array().unwrap();
+            let last = messages.last().unwrap()["content"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["cache_control"], json!({"type": "ephemeral"}));
+            // Only the final message carries a marker; earlier ones stay byte-stable.
+            assert_eq!(count_breakpoints(&json!(messages[..messages.len() - 1])), 0);
+        }
+    }
+
+    #[test]
+    fn one_hour_caching_sets_the_ttl_and_disabled_sends_no_markers() {
+        let body = request_body(&agent_loop_request(), PromptCaching::OneHour).unwrap();
+        assert_eq!(body["system"][0]["cache_control"], json!({"type": "ephemeral", "ttl": "1h"}));
+        assert_eq!(count_breakpoints(&body), 3);
+
+        let body = request_body(&agent_loop_request(), PromptCaching::Disabled).unwrap();
+        assert_eq!(count_breakpoints(&body), 0);
+        assert_eq!(body["system"], json!([{"type": "text", "text": "You are a coding agent."}]));
+    }
+
+    #[test]
+    fn caching_without_system_or_tools_marks_only_the_last_message() {
+        let request = CompletionRequest::new("claude-test", vec![Message::user("hello")]);
+        let body = request_body(&request, PromptCaching::FiveMinutes).unwrap();
+        assert!(body.get("system").is_none());
+        assert!(body.get("tools").is_none());
+        assert_eq!(count_breakpoints(&body), 1);
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+
+        let empty = CompletionRequest::new("claude-test", vec![]);
+        assert_eq!(
+            count_breakpoints(&request_body(&empty, PromptCaching::FiveMinutes).unwrap()),
+            0
+        );
+    }
+
+    #[test]
+    fn parallel_tool_results_share_one_user_message() {
+        let calls = vec![
+            ToolCall { id: "toolu_1".into(), name: "read_file".into(), arguments: json!({}) },
+            ToolCall { id: "toolu_2".into(), name: "read_file".into(), arguments: json!({}) },
+        ];
+        let mut failed = Message::tool("toolu_2".into(), "read_file", "no such file");
+        failed.metadata = json!({"is_error": true});
+        let request = CompletionRequest::new(
+            "claude-test",
+            vec![
+                Message::user("go"),
+                Message::assistant("").with_tool_calls(calls),
+                Message::tool("toolu_1".into(), "read_file", "one"),
+                failed,
+            ],
+        );
+        let body = request_body(&request, PromptCaching::Disabled).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        // An assistant turn without text sends only its tool_use blocks.
+        assert_eq!(messages[1]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            messages[2],
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "one", "is_error": false},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": "no such file", "is_error": true},
+            ]})
+        );
+    }
+
+    #[test]
+    fn empty_text_blocks_and_empty_messages_are_not_sent() {
+        let mut user = Message::user("");
+        user.content
+            .push(ContentPart::Image { media_type: "image/png".into(), data: "AAAA".into() });
+        let request = CompletionRequest::new(
+            "claude-test",
+            vec![Message::system("  "), Message::assistant(""), user],
+        );
+        let body = request_body(&request, PromptCaching::Disabled).unwrap();
+        assert!(body.get("system").is_none());
+        assert_eq!(
+            body["messages"],
+            json!([{"role": "user", "content": [{
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+            }]}])
+        );
+    }
+
+    #[test]
+    fn tool_message_without_a_call_id_is_rejected() {
+        let mut message = Message::tool("toolu_1".into(), "read_file", "x");
+        message.tool_call_id = None;
+        let request = CompletionRequest::new("claude-test", vec![message]);
+        let error = request_body(&request, PromptCaching::Disabled).unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
     }
 
     #[tokio::test]

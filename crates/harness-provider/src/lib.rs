@@ -15,7 +15,7 @@ mod rate_limit;
 mod retry;
 mod types;
 
-pub use anthropic::AnthropicProvider;
+pub use anthropic::{AnthropicProvider, PromptCaching};
 pub use catalog::{
     CatalogModelId, ModelCapabilities, ModelCatalog, ModelCatalogError, ModelLimits, ModelOption,
     ModelSpec, ProviderId, WireModelId,
