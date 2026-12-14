@@ -378,6 +378,18 @@ fn perform(
             edited = true;
         }
         KeyAction::CompletionAccept => {
+            // A command already typed in full runs as it stands: completing it would
+            // only add a space and ask for a second Enter.
+            let typed_in_full = state.completion().is_some_and(|popup| {
+                popup.kind == crate::CompletionKind::Command
+                    && popup.selected_item().is_some_and(|item| {
+                        item.replacement.trim_end().eq_ignore_ascii_case(state.input().value())
+                    })
+            });
+            if typed_in_full {
+                state.dismiss_completion();
+                return submit(state);
+            }
             let runnable = state.accept_completion();
             return if runnable { submit(state) } else { Action::None };
         }
@@ -814,6 +826,40 @@ mod tests {
         assert_eq!(state.input().value(), "/he", "Escape closes the popup before clearing");
         assert_eq!(key(&mut state, KeyCode::Enter), Action::None);
         assert!(matches!(state.transcript().last(), Some(crate::TranscriptEntry::Notice { .. })));
+    }
+
+    #[test]
+    fn enter_runs_a_command_that_is_typed_in_full_even_if_it_takes_an_argument() {
+        let (_, mut state, _) = setup();
+        type_text(&mut state, "/export");
+        assert!(state.completion().is_some());
+        assert_eq!(
+            key(&mut state, KeyCode::Enter),
+            Action::Command(Command::Export(crate::ExportFormat::Markdown))
+        );
+        assert!(state.input().is_empty());
+
+        // `/mode` is not completed to `/model`.
+        type_text(&mut state, "/mode");
+        assert_eq!(key(&mut state, KeyCode::Enter), Action::Command(Command::Mode(None)));
+        type_text(&mut state, "/Model");
+        assert_eq!(key(&mut state, KeyCode::Enter), Action::Command(Command::Model(None)));
+
+        // A prefix is still completed first, and so is a different highlighted item.
+        type_text(&mut state, "/exp");
+        assert_eq!(key(&mut state, KeyCode::Enter), Action::None);
+        assert_eq!(state.input().value(), "/export ");
+        state.input_mut().clear();
+        type_text(&mut state, "/mode");
+        key(&mut state, KeyCode::Down);
+        assert_eq!(key(&mut state, KeyCode::Enter), Action::None);
+        assert_eq!(state.input().value(), "/model ");
+
+        // Custom commands typed in full go to the host to expand.
+        state.input_mut().clear();
+        state.set_custom_commands(vec![("review".into(), "Review".into())]);
+        type_text(&mut state, "/review");
+        assert_eq!(key(&mut state, KeyCode::Enter), Action::Custom("/review".into()));
     }
 
     #[test]

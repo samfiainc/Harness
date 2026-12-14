@@ -201,6 +201,10 @@ pub(crate) fn compute(
                     runnable: false,
                 }),
         );
+        // A name typed in full is what the user means, even when it is also the prefix
+        // of an earlier command (`/mode` and `/model`).
+        let typed = format!("/{prefix}");
+        items.sort_by_key(|item| !item.replacement.trim_end().eq_ignore_ascii_case(&typed));
         return (!items.is_empty()).then_some(Completion {
             kind: CompletionKind::Command,
             range: 0..word_end,
@@ -250,6 +254,25 @@ mod tests {
         let mut input = InputState::default();
         input.insert_str(text);
         input
+    }
+
+    #[test]
+    fn a_command_typed_in_full_is_offered_first() {
+        let labels = |text: &str| -> Vec<String> {
+            compute(&input(text), &[], &[])
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|item| item.label)
+                .collect()
+        };
+        assert_eq!(labels("/mode")[0], "/mode [plan|ask|accept-edits|auto]");
+        assert_eq!(labels("/mod")[0], "/model [name]", "a prefix keeps registry order");
+        assert_eq!(labels("/MODE")[0], "/mode [plan|ask|accept-edits|auto]");
+        assert_eq!(labels("/co"), ["/compact [focus]", "/cost", "/copy [code]"]);
+        let custom = vec![("rev".to_owned(), String::new()), ("review".to_owned(), String::new())];
+        let completion = compute(&input("/review"), &[], &custom).unwrap();
+        assert_eq!(completion.items[0].label, "/review");
     }
 
     #[test]

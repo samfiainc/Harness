@@ -1165,9 +1165,14 @@ impl AppState {
 
     /// Recomputes the completion popup; call after every edit or cursor movement.
     pub fn refresh_completion(&mut self) {
-        let selected = self.completion.as_ref().and_then(|popup| popup.selected_item().cloned());
+        // An item the user moved to stays highlighted while the list narrows; the
+        // default highlight follows the list, whose first item is the best match.
+        let selected = self
+            .completion
+            .as_ref()
+            .filter(|popup| popup.selected > 0)
+            .and_then(|popup| popup.selected_item().cloned());
         self.completion = completion::compute(&self.input, &self.files, &self.custom_commands);
-        // Keep the highlighted item stable while the list narrows.
         if let (Some(popup), Some(selected)) = (&mut self.completion, selected)
             && let Some(index) = popup.items.iter().position(|item| item.label == selected.label)
         {
