@@ -3,7 +3,10 @@
 
 mod support;
 
-use std::{fs, time::Duration};
+use std::{
+    fs,
+    time::{Duration, SystemTime},
+};
 
 use harness_core::SessionId;
 use harness_runtime::{FileSessionStore, FileStoreOptions, LockTiming, SessionStore, StoreError};
@@ -132,14 +135,7 @@ async fn a_lock_left_by_a_process_that_exited_is_taken_over() {
 #[tokio::test]
 async fn a_lock_from_another_host_expires_when_its_heartbeat_stops() {
     let temp = tempdir().unwrap();
-    let options = FileStoreOptions {
-        lock_timing: LockTiming {
-            heartbeat_interval: Duration::from_millis(10),
-            stale_after: Duration::from_millis(150),
-        },
-        ..FileStoreOptions::default()
-    };
-    let store = FileSessionStore::with_options(temp.path(), options).await.unwrap();
+    let store = FileSessionStore::new(temp.path()).await.unwrap();
     let session = saved_session(&store).await;
     let path = lock_path(temp.path(), session.id);
     let record = serde_json::json!({
@@ -150,6 +146,7 @@ async fn a_lock_from_another_host_expires_when_its_heartbeat_stops() {
     });
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
 
+    // Just written, so its holder counts as alive.
     match store.lock(session.id).await {
         Err(StoreError::Locked { holder, .. }) => {
             assert_eq!(holder.hostname, "a-host-that-is-not-this-one");
@@ -158,17 +155,23 @@ async fn a_lock_from_another_host_expires_when_its_heartbeat_stops() {
         other => panic!("expected the session to be locked, got {other:?}"),
     }
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // No heartbeat for longer than the default 30 seconds.
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(31))
+        .unwrap();
     let _guard = store.lock(session.id).await.unwrap();
 }
 
 #[tokio::test]
-async fn a_held_lock_outlives_the_stale_threshold_because_it_heartbeats() {
+async fn a_held_lock_keeps_refreshing_its_heartbeat() {
     let temp = tempdir().unwrap();
     let options = FileStoreOptions {
         lock_timing: LockTiming {
             heartbeat_interval: Duration::from_millis(10),
-            stale_after: Duration::from_millis(150),
+            ..LockTiming::default()
         },
         ..FileStoreOptions::default()
     };
@@ -176,11 +179,17 @@ async fn a_held_lock_outlives_the_stale_threshold_because_it_heartbeats() {
     let session = saved_session(&store).await;
     let guard = store.lock(session.id).await.unwrap();
     let path = lock_path(temp.path(), session.id);
-    let acquired = fs::metadata(&path).unwrap().modified().unwrap();
+    // Pretend the lock was taken long ago; only a heartbeat brings it forward.
+    let long_ago = SystemTime::now() - Duration::from_secs(3600);
+    fs::File::options().write(true).open(&path).unwrap().set_modified(long_ago).unwrap();
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut waited = Duration::ZERO;
+    while fs::metadata(&path).unwrap().modified().unwrap() <= long_ago + Duration::from_secs(1) {
+        assert!(waited < Duration::from_secs(10), "the heartbeat never ran");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        waited += Duration::from_millis(5);
+    }
 
-    assert!(fs::metadata(&path).unwrap().modified().unwrap() > acquired);
     assert!(!guard.is_lost());
     assert!(matches!(store.lock(session.id).await, Err(StoreError::Locked { .. })));
 }
