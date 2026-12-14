@@ -67,6 +67,14 @@ fn table() -> Vec<Route> {
         route(Method::POST, "/v1/sessions", Standard, api::sessions::create),
         route(Method::GET, "/v1/sessions/{session_id}", Standard, api::sessions::show),
         route(Method::DELETE, "/v1/sessions/{session_id}", Standard, api::sessions::delete),
+        route(
+            Method::GET,
+            "/v1/sessions/{session_id}/messages",
+            Standard,
+            api::transcript::messages,
+        ),
+        route(Method::POST, "/v1/sessions/{session_id}/fork", Standard, api::transcript::fork),
+        route(Method::GET, "/v1/sessions/{session_id}/export", Standard, api::transcript::export),
         route(Method::POST, "/v1/sessions/{session_id}/runs", Standard, api::runs::start),
         route(Method::GET, "/v1/sessions/{session_id}/runs/{run_id}", Standard, api::runs::show),
         route(

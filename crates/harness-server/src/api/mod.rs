@@ -2,6 +2,7 @@
 
 pub(crate) mod runs;
 pub(crate) mod sessions;
+pub(crate) mod transcript;
 
 use axum::{
     Json,
