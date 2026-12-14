@@ -203,7 +203,9 @@ fn seed_toolchain_cache(host_tmp: &Path, private_tmp: &Path) {
     }
 }
 
-#[cfg(test)]
+// These cases spell paths the POSIX way (`/w`, `/tmp`), which Windows does not consider
+// absolute. No backend confines anything there, so the module is Unix-only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::network::NetworkPolicy;

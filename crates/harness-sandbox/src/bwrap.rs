@@ -332,7 +332,9 @@ impl SandboxBackend for Bubblewrap {
     }
 }
 
-#[cfg(test)]
+// These cases spell paths the POSIX way (`/w`, `/tmp`), which Windows does not consider
+// absolute. No backend confines anything there, so the module is Unix-only.
+#[cfg(all(test, unix))]
 mod tests {
     use std::collections::BTreeMap;
 
