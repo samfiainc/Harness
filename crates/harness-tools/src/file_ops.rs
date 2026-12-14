@@ -1,4 +1,7 @@
-use std::{fs::Metadata, path::Path};
+use std::{
+    fs::Metadata,
+    path::{Path, PathBuf},
+};
 
 use async_trait::async_trait;
 use harness_core::ToolSpec;
@@ -7,7 +10,8 @@ use serde_json::{Value, json};
 use tokio::fs;
 
 use crate::{
-    Tool, ToolContext, ToolError, ToolOutput, Workspace, fs::truncate_utf8, tool::arguments,
+    Tool, ToolContext, ToolError, ToolOutput, Workspace, checkpoint::BeforeChange,
+    fs::truncate_utf8, tool::arguments,
 };
 
 const MAX_RESULT_PATH_BYTES: usize = 4096;
@@ -42,7 +46,10 @@ impl Tool for DeleteFile {
         let args: DeleteArgs = arguments(value, "delete_file")?;
         let path = context.workspace.resolve(&args.path)?;
         let metadata = removable_metadata(&path, "target").await?;
+        // Record the contents first, so undoing the run brings the file back.
+        let recorded = record_before(context, &[(&path, &metadata)]).await?;
         fs::remove_file(&path).await.map_err(|error| ToolError::io(&path, error))?;
+        commit_all(recorded).await?;
 
         let (display_path, truncated) =
             result_path(&context.workspace, &path, context.max_output_bytes);
@@ -101,11 +108,25 @@ impl Tool for MoveFile {
             ));
         }
 
+        // Both ends change: the source disappears and the destination is
+        // created or replaced. Record each so the move can be undone.
+        let mut touched = vec![(&source, &source_metadata)];
+        if let Some(metadata) = &destination_metadata {
+            touched.push((&destination, metadata));
+        }
+        let mut recorded = record_before(context, &touched).await?;
+        if destination_metadata.is_none()
+            && let Some(checkpoint) = &context.checkpoint
+        {
+            recorded.push(checkpoint.before_change(&context.workspace, &destination).await?);
+        }
+
         // A single rename replaces an existing file atomically on supported filesystems. In
         // particular, do not remove the destination first: that would create a data-loss window.
         fs::rename(&source, &destination)
             .await
             .map_err(|error| ToolError::io(&destination, error))?;
+        commit_all(recorded).await?;
 
         let path_budget = context.max_output_bytes / 2;
         let (source_path, source_truncated) = result_path(&context.workspace, &source, path_budget);
@@ -121,6 +142,31 @@ impl Tool for MoveFile {
             }))
             .truncated(truncated))
     }
+}
+
+/// Capture the pre-change state of regular files in the run's checkpoint.
+///
+/// Symbolic links are not recorded: a checkpoint stores file contents, and
+/// reading through a link would capture its target instead of the link.
+async fn record_before(
+    context: &ToolContext,
+    files: &[(&PathBuf, &Metadata)],
+) -> Result<Vec<BeforeChange>, ToolError> {
+    let Some(checkpoint) = &context.checkpoint else { return Ok(Vec::new()) };
+    let mut recorded = Vec::with_capacity(files.len());
+    for (path, metadata) in files {
+        if metadata.file_type().is_file() {
+            recorded.push(checkpoint.before_change(&context.workspace, path.as_path()).await?);
+        }
+    }
+    Ok(recorded)
+}
+
+async fn commit_all(recorded: Vec<BeforeChange>) -> Result<(), ToolError> {
+    for change in recorded {
+        change.commit().await?;
+    }
+    Ok(())
 }
 
 async fn removable_metadata(path: &Path, role: &str) -> Result<Metadata, ToolError> {
@@ -469,5 +515,48 @@ mod tests {
         let registry = crate::standard_registry();
         assert!(registry.contains("delete_file"));
         assert!(registry.contains("move_file"));
+    }
+
+    #[tokio::test]
+    async fn deletes_and_moves_are_undone_by_restoring_the_checkpoint() {
+        use crate::Checkpoint;
+        use harness_core::RunId;
+
+        let temp = tempdir().unwrap();
+        let checkpoints = tempdir().unwrap();
+        let workspace = Workspace::new(temp.path()).unwrap();
+        std::fs::write(temp.path().join("keep.txt"), "keep").unwrap();
+        std::fs::write(temp.path().join("a.txt"), "a").unwrap();
+        std::fs::write(temp.path().join("old.txt"), "old").unwrap();
+        std::fs::write(temp.path().join("replaced.txt"), "original").unwrap();
+        let id = RunId::new();
+        let checkpoint =
+            Checkpoint::create(checkpoints.path(), workspace.clone(), id).await.unwrap();
+        let mut context = context(&workspace);
+        context.checkpoint = Some(checkpoint);
+
+        DeleteFile.execute(json!({"path": "keep.txt"}), &context).await.unwrap();
+        MoveFile
+            .execute(json!({"source": "a.txt", "destination": "b.txt"}), &context)
+            .await
+            .unwrap();
+        MoveFile
+            .execute(
+                json!({"source": "old.txt", "destination": "replaced.txt", "overwrite": true}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert!(!temp.path().join("keep.txt").exists());
+        assert!(!temp.path().join("a.txt").exists());
+
+        let report = Checkpoint::restore(checkpoints.path(), &workspace, id, false).await.unwrap();
+        assert_eq!(report.restored.len(), 5, "{:?}", report.restored);
+        let read = |name: &str| std::fs::read_to_string(temp.path().join(name)).unwrap();
+        assert_eq!(read("keep.txt"), "keep");
+        assert_eq!(read("a.txt"), "a");
+        assert_eq!(read("old.txt"), "old");
+        assert_eq!(read("replaced.txt"), "original");
+        assert!(!temp.path().join("b.txt").exists(), "the moved copy is removed again");
     }
 }
