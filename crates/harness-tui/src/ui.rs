@@ -43,8 +43,11 @@ pub(crate) const KEY_HELP: &[(&str, &str)] = &[
     ("Ctrl+Z", "suspend to the shell"),
 ];
 
-/// Draws one frame. Returns where the text cursor was placed, or `None` if it is hidden.
-pub(crate) fn draw(
+/// Draws one frame of the whole interface into `frame`.
+///
+/// Returns where the text cursor was placed, or `None` if it is hidden. `view` carries
+/// the transcript's line cache between frames and must be reused across calls.
+pub fn draw(
     frame: &mut Frame,
     state: &mut AppState,
     view: &mut TranscriptView,

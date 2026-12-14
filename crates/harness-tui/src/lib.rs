@@ -56,6 +56,7 @@ pub use state::{
 };
 pub use theme::{Theme, ThemeName, UnknownTheme};
 pub use transcript::{RenderStats, TranscriptView};
+pub use ui::draw;
 
 #[cfg(test)]
 mod chrono_free_tests {
