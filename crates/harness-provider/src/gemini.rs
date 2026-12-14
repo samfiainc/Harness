@@ -18,7 +18,7 @@ use crate::{
     StreamEvent, http,
 };
 
-const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+pub(crate) const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const MAX_RETAINED_THOUGHT_SIGNATURES: usize = 1024;
 
 type ThoughtSignatures = Arc<Mutex<BTreeMap<String, String>>>;

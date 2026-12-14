@@ -12,7 +12,7 @@ use crate::{
     StreamEvent, http,
 };
 
-const DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
+pub(crate) const DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
 const MAX_NDJSON_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// A provider for an Ollama server's native streaming chat API.
