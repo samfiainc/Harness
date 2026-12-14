@@ -2,126 +2,141 @@
 
 ## Design goals
 
-Harness optimizes for coding throughput without hiding consequential actions. The durable, linear agent is the source of truth; concurrency, retrieval, and alternate interfaces are layers around it.
+Harness optimizes for coding throughput without hiding consequential actions. One durable, linear agent loop is the source of truth; concurrency, context management, extensions, and alternate interfaces are layers around it.
 
 1. One canonical representation for messages, tool calls, results, and usage.
 2. Append-only observable history with atomic snapshots for fast recovery.
 3. Cancellation and output bounds at every external boundary.
-4. No silent fuzzy edits or shell reinterpretation.
-5. Deterministic offline tests for the full runtime, not only individual utilities.
-6. Independent verification of work; an assistant's claim is not a test result.
-
-## Execution flow
-
-```text
-CLI / future TUI / automation
-            │
-            ▼
-          Agent ─────────────── broadcast Event stream
-            │
-      CompletionRequest
-            │
-            ▼
-      ModelProvider ──────────── StreamEvent deltas
-            │
-            ▼
-      assembled assistant message
-            │
-       tool calls?
-            │
-            ▼
-      ToolRegistry ───────────── ToolResult
-            │
-            └──────── next completion
-
-Every transition ──► append-only events.jsonl
-                  └─► atomic session.json snapshot
-```
-
-A run has at most 32 model completions by default. Empty successful completions and streams without `Done` are protocol errors. Tool failures are returned to the model as correlated tool messages rather than crashing the run. Provider failures and cancellation produce a terminal durable event.
+4. Fail closed: when nobody can approve, when a sandbox cannot be set up, when a parser is unsure, the answer is "no".
+5. Nothing a repository ships (settings, hooks, servers) widens what runs until the user trusts that repository.
+6. Deterministic offline tests for the whole system, including the real binary.
 
 ## Crates and dependency direction
 
 ```text
-harness-core ◄── harness-provider ◄── harness-runtime ◄── harness
-     ▲                ▲                    ▲
-     └────────────────┴──── harness-tools ─┘
+                      harness  (CLI, chat, TUI host, serve)
+        ┌───────────┬────┴──────┬───────────┬───────────┐
+   harness-tui  harness-server  │      harness-ext   harness-mcp / harness-lsp
+        └───────────┴──────► harness-runtime ◄──────────┘ (tools and hooks plug in)
+                              │        │
+                  harness-context    harness-tools ──► harness-sandbox
+                              │        │
+                         harness-provider
+                              │
+                         harness-core
 ```
 
-`harness-core` owns serializable domain types and has no async runtime. `harness-provider` translates vendor APIs into streaming events. `harness-tools` owns side effects. `harness-runtime` coordinates them and persists events. The CLI is a consumer, not a second implementation of the agent loop.
+- `harness-core` owns serializable domain types and has no async runtime, filesystem, or network code.
+- `harness-provider` translates vendor APIs into one stream of events, and owns the provider registry, model catalog, retry, rate-limit tracking, and failover.
+- `harness-tools` owns side effects on the workspace: the `Tool` trait, the registry, and every built-in tool.
+- `harness-sandbox` wraps a command line in an OS sandbox. It has no dependency on the rest of the workspace.
+- `harness-context` decides what fits in the model's context window.
+- `harness-runtime` is the agent loop and everything that gates it: permissions, approvals, hooks, sub-agents, session stores.
+- `harness-ext`, `harness-mcp`, `harness-lsp` are optional capabilities that plug into the runtime through tools and hooks.
+- `harness-tui` and `harness-server` are frontends over the runtime's `Agent`.
+- `harness` wires all of it together from flags and settings. It contains no second implementation of the loop.
 
-## Event model
-
-`Event` contains a unique event ID, session ID, monotonically increasing per-session sequence, timestamp, optional run ID, and a tagged `EventKind`.
-
-Important events include:
-
-- `SessionCreated`
-- `RunStarted`
-- `Message`
-- `TextDelta` and `ReasoningDelta`
-- `ToolCallStarted` and `ToolCallFinished`
-- `Error` and `Warning`
-- `RunFinished`
-
-The snapshot accelerates loading; the JSONL log provides audit and replay inputs. Events are appended before the updated snapshot is saved. Subscribers receive the event only after durable storage succeeds. A lagging display can fall behind, but it cannot change execution; users can inspect the durable log.
-
-Exactly one `RunFinished` is the normal terminal contract. Storage failures are exceptional: if persistence itself fails, Harness cannot truthfully claim that a terminal event was durably recorded.
-
-## Provider boundary
-
-`ModelProvider::complete` accepts an owned `CompletionRequest` and a `CancellationToken`, then returns a stream of:
-
-- text and reasoning deltas;
-- complete validated tool calls;
-- token usage;
-- one stop reason.
-
-Adapters assemble fragmented provider-specific tool arguments before emitting `ToolCall`. The runtime never executes partial JSON. The current OpenAI adapter waits for terminal usage chunks before emitting `Done`.
-
-## Tool boundary
-
-`Tool` exposes a JSON Schema specification and an async execution method. `ToolRegistry` supplies unknown-tool errors, timeout enforcement, cancellation, timing, and result normalization.
-
-Current tools use direct executable invocation rather than an implicit shell. Output streams are drained concurrently while only bounded prefixes are retained. Text edits require exact matches and use a same-directory temporary file, `sync_all`, and atomic rename on supported platforms.
-
-### Planned prepared-effect authorization
-
-Before approval and OS sandboxing are added, tool execution will split into side-effect-free preparation and authorized execution. Preparation will resolve canonical paths, argv, environment changes, network destinations, and read/write effects. Policy will authorize that exact descriptor. Rewritten arguments must be prepared again.
-
-## Session storage
-
-Each session is stored under the configured data directory:
+## The run loop
 
 ```text
-sessions/<session UUID>/session.json
-sessions/<session UUID>/events.jsonl
+prompt ──► hooks.on_prompt ──► transcript (append-only)
+                                    │
+             ┌──────────────────────┘
+             ▼
+      model view = prune / compact(transcript)      ◄── context window budget
+             │
+             ▼
+      ModelProvider.complete ── stream ──► text / reasoning deltas, tool calls, usage
+             │
+             ├─ no tool calls ─► queued steering? stop hook? ─► finish
+             │
+             ▼
+      for each tool call, in order:
+          hooks.before_tool ─► permissions ─► approval (if needed) ─► tool ─► hooks.after_tool
+      (consecutive read-only calls that need no approval run concurrently)
+             │
+             └──────────► next step
 ```
 
-Snapshots are pretty JSON for inspection and migration. Event logs are newline-delimited JSON for append and streaming analysis. The store trait also has an in-memory implementation used by integration tests.
+Guarantees the loop maintains:
 
-Future storage work includes per-session append serialization, schema versioning, hash-chained integrity, content-addressed large artifacts, recovery classification for interrupted tools, compaction views, and session fork/rewind.
+- **Exactly one result per tool call, in the model's order**, whatever happens: denial, hook block, unparseable arguments, cancellation mid-batch, or a crash (repaired on the next run). Providers reject transcripts that break this pairing, so a session is always resumable.
+- **One terminal event per run.** A run ends in exactly one `RunFinished`, including on cancellation, provider failure, a blocked prompt, and stall detection.
+- **A stable request prefix.** The system prompt is assembled once per run and the tool list does not change within a run, so provider prompt caches stay warm. Pruning and compaction rewrite the view rarely and deterministically.
+- **Bounded progress.** `max_steps` bounds model turns; a run that repeats the identical tool calls is warned at the third repetition and stopped at the sixth; stop hooks can extend a run at most three times.
 
-## File checkpoints and rollback
+### Steering
 
-When checkpointing is enabled, the run ID identifies a checkpoint under the Harness data directory. Immediately before the first `write_file` or `edit_file` mutation of a path, Harness records its original state. Existing bytes are stored in a BLAKE3-addressed blob; a missing-file record is enough to remove a newly created file during rollback. Repeated writes reuse the original preimage and update only the expected final state.
+Input typed while a run is in progress is queued and delivered at the next step boundary. A run does not finish while input is queued. The TUI queues prompts, and the server delivers `POST …/runs/{id}/steer` the same way.
 
-Every manifest update is atomic. If a process stops after writing a file but before recording its final state, rollback treats the changed file as a conflict rather than assuming it is safe to overwrite. Restore prevalidates every path, expected final hash, and original blob before applying changes. Later user edits require an explicit `--force`. The mechanism is intentionally independent of Git and also works in an uncommitted or non-Git workspace.
+## Event model and storage
 
-Checkpoints cover Harness file tools, not arbitrary writes made by child processes. Multi-file rollback can still be interrupted by an OS failure; it is not presented as a globally atomic filesystem transaction.
+`Event` carries a unique ID, the session ID, a per-session sequence number, a timestamp, an optional run ID, and a tagged `EventKind` (`SessionCreated`, `RunStarted`, `Message`, `TextDelta`, `ReasoningDelta`, `ToolCallStarted`, `ToolCallFinished`, `ApprovalRequested`, `ApprovalResolved`, `Warning`, `Error`, `RunFinished`, …).
 
-## Concurrency and cancellation
+```text
+<data dir>/sessions/<session id>/session.json    atomic snapshot (temp file, fsync, rename)
+<data dir>/sessions/<session id>/events.jsonl    append-only log
+```
 
-The initial loop intentionally serializes tool calls. This avoids conflicting mutations and preserves predictable event order. Read-only concurrency will be introduced only after tools declare their effects. Writing subagents will require isolated worktrees and explicit ownership.
+An event is appended before the snapshot is rewritten, and subscribers see it only after it is stored. Stream deltas are *transient*: they are logged without an fsync and do not rewrite the snapshot, because the complete `Message` that follows supersedes them. This keeps per-token cost off the hot path without weakening the durability of anything that matters.
 
-Cancellation is structured as CLI → run → provider/tool. Process execution uses `kill_on_drop` and explicit cancellation cleanup. Future attempt IDs will fence late events from superseded model or tool attempts.
+The log is hash-chained on demand: `harness verify` recomputes it, checks sequence, run lifecycle, and tool-call pairing, and compares the snapshot with the state the log implies. `harness fork` copies a session under fresh IDs; `harness export` renders it with secrets redacted.
+
+Sub-agent sessions are stored like any other, linked to their parent by `parent_id` in the snapshot.
+
+## Context management
+
+The stored transcript is complete and never rewritten. What is sent to the model is a *view* (`harness-runtime/src/context.rs`, `harness-context`):
+
+1. **Prune.** Past a threshold, old, large, and superseded tool results in the view are replaced by one-line stubs. No model call is needed.
+2. **Compact.** If the view is still too large, its head is summarised into a structured summary; recent turns are kept verbatim. The cut never separates a tool call from its result. An existing summary is updated rather than summarised again. If the summariser fails, a deterministic digest is used so a run is never bricked.
+3. **Recover.** If the provider still rejects the prompt as too large, the runtime compacts and retries once.
+
+A compaction is persisted by appending the summary to the transcript as a marker message that records where the verbatim tail begins. Rebuilding the view from a transcript therefore needs no other state, and a resumed session continues from its last compaction.
+
+## Permissions and approvals
+
+Tools are classified by effect (`ToolKind`: read, edit, execute, network, other). `Permissions::evaluate` is pure and deterministic:
+
+1. an explicit **deny** rule wins;
+2. **plan mode** is a hard read-only boundary that allow rules cannot widen (commands proven read-only still run);
+3. an **ask** rule, then an **allow** rule, then approvals remembered for the session;
+4. the **command classifier**: read-only commands are allowed, destructive ones ask;
+5. the **mode** default for the tool's kind.
+
+A decision to ask goes to an `ApprovalHandler`: the terminal prompt, the TUI dialog, or the server's approval gateway. With no handler the call is refused. Hooks run before this and can block, force a prompt, rewrite the arguments (permissions are then evaluated against the rewrite), or approve; a hook's approval never overrides a deny rule or plan mode.
+
+## Tools
+
+`Tool` exposes a JSON Schema and an async `execute`. `ToolRegistry` supplies unknown-tool errors, timeouts (which a tool may extend), cancellation, timing, and side-effect classification. See [TOOLS.md](TOOLS.md) for the reference.
+
+- File tools resolve every path through `Workspace`, which rejects absolute paths, traversal, and symlink escapes, and write atomically with the original line endings, BOM, and permissions preserved.
+- `edit_file` matches exactly first, then falls back through a ladder of *safe* normalisations that apply only when they yield a single candidate; a failed edit shows the closest region so the model can correct itself in one step.
+- Process tools scrub credential-like variables from the environment, close stdin, keep the head and tail of long output, and kill the whole process group on timeout or cancellation.
+- `web_fetch` refuses loopback, private, link-local, and metadata addresses, re-checked on every redirect.
+
+### Checkpoints
+
+Immediately before a run first changes a path, the original bytes are recorded under the run's checkpoint. Rollback validates every path and hash before applying anything and refuses to overwrite later edits without `--force`. Sub-agents record into their parent's checkpoint. Checkpoints cover the file tools, not arbitrary writes made by child processes.
+
+## Sandbox
+
+`harness-sandbox` turns a policy (mode, writable roots, denied paths, network, `.git` protection, temp-dir handling) into a wrapped command line: a generated Seatbelt profile run by `sandbox-exec` on macOS, a `bwrap` invocation on Linux. Backend selection fails closed. When the shell is sandboxed the direct-argv `run_command` tool is not offered, since it would bypass the shell's confinement. The harness's own file tools, git tools, and `web_fetch` are not sandboxed; they are confined by `Workspace` and their own checks.
+
+## Trust
+
+Files in a repository are written by whoever wrote the code. A project's settings may always restrict the agent. They may loosen permissions, turn off or loosen the sandbox, run hooks, define language servers, or start MCP servers only when the user has listed the project in `trusted_projects` in their own settings, or (for one MCP server) approved its fingerprint with `harness mcp trust`. Fingerprints change when the definition changes, so an edited server or hooks file needs approving again.
+
+## Cancellation
+
+Cancellation flows frontend → run → provider request, tool, approval prompt, hook, summariser. A cancelled run still records a result for every outstanding tool call and a terminal event before returning. A second interrupt in the CLI abandons the graceful shutdown.
 
 ## Verification strategy
 
-- Unit tests cover serialization, path traversal, symlink escapes, exact editing, output bounds, and SSE parsing.
-- Integration tests run complete agent loops against scripted providers and real temporary workspaces.
-- A local TCP SSE fixture verifies live HTTP protocol handling without external credentials.
-- CLI smoke tests exercise JSON runs and session resume.
-- CI requires formatting, warning-free Clippy, and all workspace tests.
+- Unit tests for every crate; property-style tests for transcript invariants and stream parsing.
+- Runtime integration tests against scripted providers and real temporary workspaces, including storage failure injection.
+- End-to-end tests of the real binary with a scripted model (`HARNESS_MOCK_SCRIPT`).
+- Real-process tests for hooks, MCP stdio servers, background processes, and the Seatbelt sandbox.
+- Mock HTTP servers for provider, MCP, and server API protocol handling.
 
-Live model quality is a separate evaluation problem. Deterministic provider replay tests Harness correctness, not model intelligence.
+Deterministic replay tests Harness's correctness, not model quality; that is what the `harness-eval*` crates are for.
