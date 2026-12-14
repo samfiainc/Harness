@@ -4,6 +4,9 @@
 
 mod app;
 mod state;
+#[allow(dead_code)] // consumed by the markdown and transcript renderers
+mod text;
+mod theme;
 mod ui;
 
 pub use app::run;
@@ -11,3 +14,4 @@ pub use state::{
     AppState, InputState, NoticeLevel, RunState, ScrollState, ToolState, ToolStatus,
     TranscriptEntry,
 };
+pub use theme::{Theme, ThemeName, UnknownTheme};
