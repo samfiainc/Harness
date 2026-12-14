@@ -352,6 +352,7 @@ fn shell(command: &str) -> Command {
 /// The drop path is what makes dropping [`HookRunner::run`]'s future safe:
 /// `kill_on_drop` alone would kill only the shell and orphan its children.
 struct ProcessGroup {
+    #[cfg_attr(not(unix), allow(dead_code, reason = "process groups are a Unix concept"))]
     id: Option<u32>,
 }
 
