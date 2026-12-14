@@ -102,6 +102,14 @@ Snapshots are pretty JSON for inspection and migration. Event logs are newline-d
 
 Future storage work includes per-session append serialization, schema versioning, hash-chained integrity, content-addressed large artifacts, recovery classification for interrupted tools, compaction views, and session fork/rewind.
 
+## File checkpoints and rollback
+
+When checkpointing is enabled, the run ID identifies a checkpoint under the Harness data directory. Immediately before the first `write_file` or `edit_file` mutation of a path, Harness records its original state. Existing bytes are stored in a BLAKE3-addressed blob; a missing-file record is enough to remove a newly created file during rollback. Repeated writes reuse the original preimage and update only the expected final state.
+
+Every manifest update is atomic. If a process stops after writing a file but before recording its final state, rollback treats the changed file as a conflict rather than assuming it is safe to overwrite. Restore prevalidates every path, expected final hash, and original blob before applying changes. Later user edits require an explicit `--force`. The mechanism is intentionally independent of Git and also works in an uncommitted or non-Git workspace.
+
+Checkpoints cover Harness file tools, not arbitrary writes made by child processes. Multi-file rollback can still be interrupted by an OS failure; it is not presented as a globally atomic filesystem transaction.
+
 ## Concurrency and cancellation
 
 The initial loop intentionally serializes tool calls. This avoids conflicting mutations and preserves predictable event order. Read-only concurrency will be introduced only after tools declare their effects. Writing subagents will require isolated worktrees and explicit ownership.

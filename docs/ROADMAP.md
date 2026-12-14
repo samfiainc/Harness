@@ -16,8 +16,9 @@ This roadmap distinguishes implemented foundations from planned work. Checkmarks
 
 ## Phase 1 — Professional coding workflow
 
-- [ ] Fast content search and symbol-aware repository map
-- [ ] Unified patch transactions, diffs, checkpoints, and conflict-safe rollback
+- [x] Fast content search and symbol-aware repository map
+- [x] Lazy per-run checkpoints and conflict-safe rollback
+- [ ] Unified patch transactions and diff review
 - [ ] Prepared tool effects, policy decisions, approvals, and audit records
 - [ ] macOS and Linux OS-level process sandboxing with fail-closed configuration
 - [ ] Interactive Ratatui interface with diffs, queued input, and approval controls

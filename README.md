@@ -33,6 +33,8 @@ harness run --provider openai "Find and fix a small bug; run the relevant tests"
 harness run [--session UUID] [--provider mock|openai] [--model ID] PROMPT
 harness sessions
 harness show SESSION_UUID
+harness checkpoints
+harness rollback RUN_UUID [--force]
 harness doctor
 ```
 
@@ -45,6 +47,8 @@ Global options:
 
 During a run, Ctrl-C requests a durable cancellation. The runtime persists a terminal cancellation event before returning.
 
+Each run creates a lazy file checkpoint by default. Original bytes are captured only before the first write to a file. `harness checkpoints` lists run IDs and `harness rollback RUN_UUID` restores them. Rollback refuses to overwrite edits made after the run unless `--force` is supplied. Use `harness run --no-checkpoint` to opt out explicitly.
+
 ## Current implementation
 
 - Typed sessions, messages, runs, events, tool calls, and usage.
@@ -55,6 +59,8 @@ During a run, Ctrl-C requests a durable cancellation. The runtime persists a ter
 - Workspace path confinement including symlink-escape checks.
 - Atomic `write_file` and exact, ambiguity-checked `edit_file`.
 - Line-window `read_file`, ignore-aware `list_files`, and bounded `run_command` output.
+- Parallel smart-case/regex content search and Tree-sitter repository maps.
+- Lazy per-run checkpoints with integrity-checked, conflict-safe rollback.
 - Atomic JSON session snapshots and append-only JSONL event logs.
 - Session listing, inspection, resume, JSON automation, and Ctrl-C handling.
 
