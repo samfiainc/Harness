@@ -543,6 +543,28 @@ impl TokenLedger {
         from_f64((to_f64(estimated) * self.ratio).ceil())
     }
 
+    /// Converts a calibrated token count back into raw-estimate units,
+    /// rounding down.
+    #[must_use]
+    pub fn uncalibrate(&self, calibrated: u64) -> u64 {
+        from_f64((to_f64(calibrated) / self.ratio).floor())
+    }
+
+    /// Raises the ratio, if necessary, so that `estimated` calibrates to at
+    /// least `reported`. Used when a provider rejects a request as too large
+    /// without saying how large it was: the true size is at least the limit.
+    /// The result is clamped like any other observation.
+    pub fn raise_to(&mut self, estimated: u64, reported: u64) {
+        if estimated == 0 {
+            return;
+        }
+        let floor = (to_f64(reported) / to_f64(estimated)).clamp(Self::MIN_RATIO, Self::MAX_RATIO);
+        if floor > self.ratio {
+            self.ratio = floor;
+            self.samples = self.samples.saturating_add(1);
+        }
+    }
+
     /// Forgets everything learned, e.g. after a model switch.
     pub fn reset(&mut self) {
         self.ratio = 1.0;
@@ -796,6 +818,24 @@ mod tests {
         ledger.observe(1_000_000, 1);
         assert!((ledger.ratio() - TokenLedger::MIN_RATIO).abs() < 1e-9);
         assert_eq!(ledger.calibrate(u64::MAX), u64::MAX / 2 + 1);
+    }
+
+    #[test]
+    fn ledger_converts_back_and_can_be_raised() {
+        let mut ledger = TokenLedger::new();
+        ledger.observe(1_000, 1_250);
+        assert_eq!(ledger.uncalibrate(1_250), 1_000);
+        assert_eq!(ledger.uncalibrate(0), 0);
+
+        ledger.raise_to(1_000, 1_100);
+        assert!((ledger.ratio() - 1.25).abs() < 1e-9, "never lowers the ratio");
+        ledger.raise_to(1_000, 2_000);
+        assert!((ledger.ratio() - 2.0).abs() < 1e-9);
+        assert_eq!(ledger.samples(), 2);
+        ledger.raise_to(1_000, 1_000_000);
+        assert!((ledger.ratio() - TokenLedger::MAX_RATIO).abs() < 1e-9);
+        ledger.raise_to(0, 5);
+        assert!((ledger.ratio() - TokenLedger::MAX_RATIO).abs() < 1e-9);
     }
 
     #[test]
