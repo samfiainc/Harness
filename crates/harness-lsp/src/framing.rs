@@ -38,7 +38,7 @@ pub async fn read_frame<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let mut header_bytes = 0;
+    let mut header_bytes: usize = 0;
     let mut content_length = None;
 
     loop {
@@ -50,7 +50,9 @@ where
             };
         };
 
-        header_bytes += line.len();
+        // Include the line ending in the budget. Counting CRLF for LF-only peers
+        // is conservative and keeps the total read strictly bounded.
+        header_bytes = header_bytes.saturating_add(line.len().saturating_add(2));
         if header_bytes > limits.max_header_bytes {
             return Err(FramingError::HeaderTooLarge { limit: limits.max_header_bytes });
         }

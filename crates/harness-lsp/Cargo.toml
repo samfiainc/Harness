@@ -9,5 +9,9 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+lsp-types = "0.94.1"
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
