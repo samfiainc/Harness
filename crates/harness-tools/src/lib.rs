@@ -4,6 +4,7 @@
 
 mod checkpoint;
 mod background;
+mod apply_patch;
 mod edit_file;
 mod error;
 mod file_index;
@@ -31,6 +32,7 @@ pub use background::{
     BackgroundProcessError, BackgroundProcessId, BackgroundProcessRegistry,
     BackgroundProcessSnapshot, BackgroundProcessStatus,
 };
+pub use apply_patch::ApplyPatch;
 pub use edit_file::EditFile;
 pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
@@ -59,6 +61,7 @@ pub use write_file::WriteFile;
 /// Construct a registry with non-process standard coding tools.
 pub fn standard_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
+    registry.register(ApplyPatch).expect("apply_patch registration");
     registry.register(ListFiles).expect("list_files registration");
     registry.register(DirectoryTree).expect("directory_tree registration");
     registry.register(ReadFile).expect("read_file registration");
