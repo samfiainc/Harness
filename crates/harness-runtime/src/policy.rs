@@ -337,7 +337,8 @@ fn is_legacy_ipv4_label(label: &str) -> bool {
         .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
-#[cfg(test)]
+// Path rules must be absolute, and these cases spell absolute paths the POSIX way.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
