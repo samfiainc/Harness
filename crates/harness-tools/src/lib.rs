@@ -5,6 +5,7 @@
 mod apply_patch;
 mod artifacts;
 mod background;
+mod background_tools;
 mod checkpoint;
 mod diff;
 mod edit_file;
@@ -41,6 +42,9 @@ pub use background::{
     BackgroundProcessRegistry, BackgroundProcessSnapshot, BackgroundProcessStatus,
     DEFAULT_MAX_RUNNING_PROCESSES,
 };
+pub use background_tools::{
+    BashBackground, BashKill, BashList, BashOutput, SessionToolState, session_tools,
+};
 pub use checkpoint::{Checkpoint, CheckpointSummary, RestoreReport};
 pub use diff::unified_diff;
 pub use edit_file::EditFile;
@@ -75,7 +79,11 @@ pub use tree::DirectoryTree;
 pub use workspace::Workspace;
 pub use write_file::WriteFile;
 
-/// Construct a registry with non-process standard coding tools.
+/// Construct a registry with the standard coding tools.
+///
+/// Tools that keep per-session state (background processes, the todo list) get a fresh
+/// [`SessionToolState`]. To share or inspect that state, build the registry yourself and
+/// register [`session_tools`] with your own state.
 pub fn standard_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     registry.register(ApplyPatch).expect("apply_patch registration");
@@ -93,5 +101,8 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(RepositoryMap).expect("repository_map registration");
     registry.register(GitStatus).expect("git_status registration");
     registry.register(GitDiff).expect("git_diff registration");
+    for tool in session_tools(SessionToolState::default()) {
+        registry.register_shared(tool).expect("session tool registration");
+    }
     registry
 }
