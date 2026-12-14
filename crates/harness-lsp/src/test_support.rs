@@ -386,6 +386,19 @@ impl FakeLauncher {
         self.launches().iter().filter(|launch| launch.id == id).count()
     }
 
+    /// Wait for `id` to be launched by a concurrently running task.
+    pub(crate) async fn launched(&self, id: &str) -> Peer {
+        let search = async {
+            while self.count(id) == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            self.peer(id)
+        };
+        tokio::time::timeout(PATIENCE, search)
+            .await
+            .unwrap_or_else(|_| panic!("{id} was never launched"))
+    }
+
     /// The most recently launched instance of `id`.
     pub(crate) fn peer(&self, id: &str) -> Peer {
         self.launches()

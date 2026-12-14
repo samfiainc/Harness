@@ -9,6 +9,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+harness-core = { path = "../harness-core" }
+harness-tools = { path = "../harness-tools" }
 async-trait.workspace = true
 lsp-types = "0.94.1"
 serde.workspace = true

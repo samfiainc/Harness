@@ -12,6 +12,7 @@ mod roots;
 mod servers;
 #[cfg(test)]
 mod test_support;
+mod tools;
 
 pub use client::{ClientOptions, DocumentSync, InitializeConfig, LspClient};
 pub use error::LspError;
@@ -30,4 +31,7 @@ pub use roots::{RootStrategy, find_root};
 pub use servers::{
     CONFIG_RELATIVE_PATH, CommandResolver, ExtensionsConfig, LaunchCommand, LspConfig,
     PathResolver, ResolvedServer, ServerDefinition, ServerOverride, ServerRegistry,
+};
+pub use tools::{
+    LspDefinition, LspDiagnostics, LspHover, LspReferences, LspRename, LspSymbols, lsp_tools,
 };
