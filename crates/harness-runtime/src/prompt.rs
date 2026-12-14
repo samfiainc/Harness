@@ -175,9 +175,13 @@ fn git_head(workspace: &Path) -> Option<String> {
             };
             let head = read_small(&git_dir.join("HEAD"))?;
             let head = head.trim();
-            return Some(match head.strip_prefix("ref: refs/heads/") {
-                Some(branch) => branch.to_owned(),
-                None => format!("detached at {}", head.chars().take(12).collect::<String>()),
+            return Some(if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
+                branch.to_owned()
+            } else if let Some(reference) = head.strip_prefix("ref:") {
+                // A symbolic ref to something other than a local branch.
+                reference.trim().to_owned()
+            } else {
+                format!("detached at {}", head.chars().take(12).collect::<String>())
             });
         }
         directory = current.parent();
@@ -300,6 +304,14 @@ mod tests {
         std::fs::create_dir_all(&checkout).unwrap();
         std::os::unix::fs::symlink(&real, checkout.join(".git")).unwrap();
         assert_eq!(git_head(&checkout).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn git_head_names_symbolic_refs_that_are_not_branches() {
+        let temp = tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join(".git")).unwrap();
+        std::fs::write(temp.path().join(".git/HEAD"), "ref: refs/remotes/origin/main\n").unwrap();
+        assert_eq!(git_head(temp.path()).as_deref(), Some("refs/remotes/origin/main"));
     }
 
     #[test]
