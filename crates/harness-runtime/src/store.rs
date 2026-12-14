@@ -26,6 +26,9 @@ pub enum StoreError {
     /// Another holder has the session locked; see [`SessionStore::lock`].
     #[error("session {session} is in use by {holder}")]
     Locked { session: SessionId, holder: LockHolder },
+    /// The store does not implement an optional operation.
+    #[error("this session store does not support {operation}")]
+    Unsupported { operation: &'static str },
     #[error("storage serialization failed: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("storage task failed: {0}")]
@@ -81,5 +84,17 @@ pub trait SessionStore: Send + Sync + 'static {
     async fn lock(&self, id: SessionId) -> Result<SessionGuard, StoreError> {
         let _ = id;
         Ok(SessionGuard::unlocked())
+    }
+
+    /// Permanently removes a session: its snapshot and its event log.
+    ///
+    /// Fails with [`StoreError::Locked`] while the session is locked, by this
+    /// caller or anyone else, and with [`StoreError::NotFound`] if it does not
+    /// exist. Sessions spawned by the deleted session (its sub-agents) are
+    /// separate sessions and are kept. Stores that cannot delete return
+    /// [`StoreError::Unsupported`].
+    async fn delete(&self, id: SessionId) -> Result<(), StoreError> {
+        let _ = id;
+        Err(StoreError::Unsupported { operation: "deleting sessions" })
     }
 }

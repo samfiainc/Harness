@@ -82,6 +82,19 @@ impl SessionStore for MemoryStore {
         Ok(sessions)
     }
 
+    async fn delete(&self, id: SessionId) -> Result<(), StoreError> {
+        // Held across the removal so the session cannot be locked meanwhile.
+        let locks = self.locks.lock().expect("memory lock table poisoned");
+        if let Some(holder) = locks.get(&id) {
+            return Err(StoreError::Locked { session: id, holder: holder.clone() });
+        }
+        if self.sessions.lock().expect("memory session lock poisoned").remove(&id).is_none() {
+            return Err(StoreError::NotFound(id));
+        }
+        self.events.lock().expect("memory event lock poisoned").remove(&id);
+        Ok(())
+    }
+
     /// Locks the session against other users of this store. Clones of the
     /// surrounding `Arc` share the lock; separate stores share nothing.
     async fn lock(&self, id: SessionId) -> Result<SessionGuard, StoreError> {
@@ -106,7 +119,7 @@ impl SessionStore for MemoryStore {
 
 #[cfg(test)]
 mod tests {
-    use harness_core::{EventKind, Session};
+    use harness_core::{Event, EventKind, Session};
 
     use super::*;
 
@@ -165,5 +178,42 @@ mod tests {
 
         drop(store);
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn deleting_removes_the_snapshot_and_the_events() {
+        let store = MemoryStore::new();
+        let session = Session::new("/workspace".into(), "mock");
+        let kept = Session::new("/workspace".into(), "mock");
+        store.save(&session).await.unwrap();
+        store.save(&kept).await.unwrap();
+        store.append(&Event::new(session.id, 1, EventKind::RunCancelled)).await.unwrap();
+
+        store.delete(session.id).await.unwrap();
+
+        assert!(matches!(store.load(session.id).await, Err(StoreError::NotFound(_))));
+        assert!(matches!(store.events(session.id).await, Err(StoreError::NotFound(_))));
+        assert!(matches!(store.delete(session.id).await, Err(StoreError::NotFound(_))));
+        assert_eq!(store.list().await.unwrap().len(), 1);
+        // A session saved again under the same ID starts a new history.
+        store.save(&session).await.unwrap();
+        store.append(&Event::new(session.id, 1, EventKind::RunCancelled)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_locked_session_cannot_be_deleted() {
+        let store = MemoryStore::new();
+        let session = Session::new("/workspace".into(), "mock");
+        store.save(&session).await.unwrap();
+        let guard = store.lock(session.id).await.unwrap();
+
+        assert!(matches!(
+            store.delete(session.id).await,
+            Err(StoreError::Locked { session: id, .. }) if id == session.id
+        ));
+        assert_eq!(store.load(session.id).await.unwrap(), session);
+
+        drop(guard);
+        store.delete(session.id).await.unwrap();
     }
 }
