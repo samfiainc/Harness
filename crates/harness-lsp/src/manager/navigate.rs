@@ -19,23 +19,32 @@ use crate::{
     RenamePreview, SymbolEntry, line_at, model::symbol_kind_name,
 };
 
-/// A bounded list plus how many items there were before it was cut.
+/// A bounded list plus how many items the server returned.
+///
+/// `total` can exceed `items.len()` for two reasons: the result limit cut the
+/// list (`limited`), or entries were dropped because they were duplicates or
+/// did not refer to files.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Listing<T> {
     pub items: Vec<T>,
     pub total: usize,
+    /// Whether [`ManagerOptions::max_results`] cut the list short.
+    ///
+    /// [`ManagerOptions::max_results`]: super::ManagerOptions::max_results
+    pub limited: bool,
 }
 
 impl<T> Listing<T> {
+    /// Whether there were more results than are in `items`.
     #[must_use]
     pub fn is_truncated(&self) -> bool {
-        self.total > self.items.len()
+        self.limited
     }
 
     fn bounded(mut items: Vec<T>, limit: usize) -> Self {
         let total = items.len();
         items.truncate(limit);
-        Self { items, total }
+        Self { limited: total > items.len(), items, total }
     }
 }
 
@@ -358,15 +367,16 @@ impl LspManager {
     async fn locations(&self, client: &LspClient, raw: Vec<Location>) -> Listing<FileLocation> {
         let mut texts = Texts::new(self);
         let total = raw.len();
+        let limit = self.inner.options.max_results;
         let mut locations = Vec::new();
-        for location in raw.iter().take(self.inner.options.max_results) {
+        for location in raw.iter().take(limit) {
             if let Some(location) = self.location(&mut texts, client, location).await {
                 locations.push(location);
             }
         }
         locations.sort_by(|a, b| (&a.path, a.start).cmp(&(&b.path, b.start)));
         locations.dedup();
-        Listing { total: total.max(locations.len()), items: locations }
+        Listing { total, limited: total > limit, items: locations }
     }
 
     /// Convert a server location; `None` for anything that is not a file.
