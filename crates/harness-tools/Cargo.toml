@@ -11,6 +11,8 @@ repository.workspace = true
 [dependencies]
 harness-core = { path = "../harness-core" }
 async-trait.workspace = true
+blake3 = "1.8"
+chrono.workspace = true
 ignore = "0.4"
 regex = "1.12"
 serde.workspace = true

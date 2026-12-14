@@ -28,6 +28,8 @@ pub enum ToolError {
     Denied(String),
     #[error("edit failed: {0}")]
     Edit(String),
+    #[error("checkpoint failed: {0}")]
+    Checkpoint(String),
 }
 
 impl ToolError {

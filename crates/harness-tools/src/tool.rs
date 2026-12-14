@@ -5,7 +5,7 @@ use harness_core::{ToolCall, ToolResult, ToolSpec};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::{ToolError, Workspace};
+use crate::{Checkpoint, ToolError, Workspace};
 
 #[derive(Clone, Debug)]
 pub struct ToolOutput {
@@ -39,6 +39,7 @@ pub struct ToolContext {
     pub cancellation: CancellationToken,
     pub timeout: Duration,
     pub max_output_bytes: usize,
+    pub checkpoint: Option<Checkpoint>,
 }
 
 impl ToolContext {
@@ -49,6 +50,7 @@ impl ToolContext {
             cancellation: CancellationToken::new(),
             timeout: Duration::from_secs(120),
             max_output_bytes: 128 * 1024,
+            checkpoint: None,
         }
     }
 }

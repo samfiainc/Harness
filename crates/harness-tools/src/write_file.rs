@@ -35,7 +35,14 @@ impl Tool for WriteFile {
     async fn execute(&self, value: Value, context: &ToolContext) -> Result<ToolOutput, ToolError> {
         let args: Args = arguments(value, "write_file")?;
         let path = context.workspace.resolve(&args.path)?;
+        let pending = match &context.checkpoint {
+            Some(checkpoint) => Some(checkpoint.before_change(&context.workspace, &path).await?),
+            None => None,
+        };
         atomic_write(&path, args.content.as_bytes()).await?;
+        if let Some(pending) = pending {
+            pending.commit().await?;
+        }
         Ok(ToolOutput::text(format!(
             "Wrote {} bytes to {}",
             args.content.len(),

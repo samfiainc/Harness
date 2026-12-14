@@ -65,7 +65,14 @@ impl Tool for EditFile {
         } else {
             original.replacen(&args.old_string, &args.new_string, 1)
         };
+        let pending = match &context.checkpoint {
+            Some(checkpoint) => Some(checkpoint.before_change(&context.workspace, &path).await?),
+            None => None,
+        };
         atomic_write(&path, updated.as_bytes()).await?;
+        if let Some(pending) = pending {
+            pending.commit().await?;
+        }
         Ok(ToolOutput::text(format!(
             "Applied {replacements} replacement(s) to {}",
             context.workspace.display_path(&path)
