@@ -41,7 +41,7 @@ Delegating with `task` needs no approval in any mode; each call the sub-agent th
 | `accept-edits` | run | run | ask (read-only commands run) |
 | `auto` | run | run | run (destructive commands still ask) |
 
-Set the mode with `--mode`, the `HARNESS_MODE` environment variable, or `mode` in [`settings.json`](configuration.md). Change it during a session with `/mode NAME` in `harness chat`.
+Set the mode with `--mode`, the `HARNESS_MODE` environment variable, or `mode` in [`settings.json`](configuration.md). Change it during a session with `/mode NAME` in `harness chat`; the terminal UI has no equivalent, so there the mode is fixed at start.
 
 `--mode` and `HARNESS_MODE` also accept a few aliases: `read-only` for `plan`, `default` for `ask`, `edits` for `accept-edits`, and `yolo`, `bypass`, or `full-access` for `auto`. `settings.json` accepts only the four canonical names.
 
