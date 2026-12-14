@@ -575,6 +575,7 @@ dependencies = [
  "harness-core",
  "harness-provider",
  "harness-tools",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",

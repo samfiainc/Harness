@@ -7,8 +7,11 @@
 use std::collections::BTreeMap;
 
 use harness_core::{
-    Event, EventId, EventKind, MessageId, Role, RunId, ToolCall, ToolCallId, ToolResult, Usage,
+    Event, EventId, EventKind, FinishReason, MessageId, Role, RunId, Session, SessionId,
+    SessionStatus, ToolCall, ToolCallId, ToolResult, Usage,
 };
+use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -89,6 +92,26 @@ impl VerificationIssue {
     }
 }
 
+/// A session field that can be reconstructed from events.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotField {
+    Title,
+    Workspace,
+    Model,
+    Status,
+    Messages,
+    Usage,
+    NextSequence,
+}
+
+/// A structured difference between event-derived state and a stored snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotDivergence {
+    pub field: SnapshotField,
+    pub replayed: Value,
+    pub snapshot: Value,
+}
+
 /// All findings from a read-only verification pass.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerificationReport {
@@ -96,19 +119,20 @@ pub struct VerificationReport {
     pub event_hashes: Vec<EventHash>,
     pub recomputed_usage: Usage,
     pub issues: Vec<VerificationIssue>,
+    pub snapshot_divergences: Vec<SnapshotDivergence>,
 }
 
 impl VerificationReport {
-    /// Returns `true` only when no integrity or lifecycle failures were found.
+    /// Returns `true` only when no integrity, lifecycle, or snapshot failures were found.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        self.issues.is_empty()
+        self.issues.is_empty() && self.snapshot_divergences.is_empty()
     }
 }
 
-/// Serialization failed while canonicalizing an event for hashing.
+/// Serialization failed while hashing events or encoding a snapshot divergence.
 #[derive(Debug, Error)]
-#[error("failed to canonicalize transcript data as JSON: {0}")]
+#[error("failed to canonicalize verification data as JSON: {0}")]
 pub struct VerificationError(#[from] serde_json::Error);
 
 /// Hash one event, including its identity, sequence, timestamp, and payload.
@@ -126,7 +150,7 @@ pub fn transcript_hash(events: &[Event]) -> Result<String, VerificationError> {
 
 /// Verify transcript integrity, run lifecycles, tool correlation, and usage.
 pub fn verify_transcript(events: &[Event]) -> Result<VerificationReport, VerificationError> {
-    verify_transcript_inner(events, None)
+    verify_inner(events, None, None)
 }
 
 /// Verify a transcript and compare its chained hash with a trusted expected value.
@@ -134,15 +158,39 @@ pub fn verify_transcript_with_hash(
     events: &[Event],
     expected_hash: &str,
 ) -> Result<VerificationReport, VerificationError> {
-    verify_transcript_inner(events, Some(expected_hash))
+    verify_inner(events, None, Some(expected_hash))
 }
 
-fn verify_transcript_inner(
+/// Verify a transcript and compare a stored session snapshot with event-derived state.
+///
+/// Timestamps are intentionally excluded because the current runtime does not derive
+/// them deterministically from event timestamps. Legacy logs without `SessionCreated`
+/// retain the snapshot's initial workspace and model.
+pub fn verify_session(
+    snapshot: &Session,
     events: &[Event],
+) -> Result<VerificationReport, VerificationError> {
+    verify_inner(events, Some(snapshot), None)
+}
+
+/// Verify a session and compare its transcript hash with a trusted expected value.
+pub fn verify_session_with_hash(
+    snapshot: &Session,
+    events: &[Event],
+    expected_hash: &str,
+) -> Result<VerificationReport, VerificationError> {
+    verify_inner(events, Some(snapshot), Some(expected_hash))
+}
+
+fn verify_inner(
+    events: &[Event],
+    snapshot: Option<&Session>,
     expected_hash: Option<&str>,
 ) -> Result<VerificationReport, VerificationError> {
     let (event_hashes, transcript_hash) = hash_events(events)?;
-    let mut issues = verify_envelopes(events, &event_hashes);
+    let expected_session =
+        snapshot.map_or_else(|| events.first().map(|event| event.session_id), |s| Some(s.id));
+    let mut issues = verify_envelopes(events, &event_hashes, expected_session);
     let recomputed_usage = verify_runs(events, &mut issues);
     if let Some(expected) = expected_hash {
         if expected != transcript_hash {
@@ -152,7 +200,17 @@ fn verify_transcript_inner(
             ));
         }
     }
-    Ok(VerificationReport { transcript_hash, event_hashes, recomputed_usage, issues })
+    let snapshot_divergences = match snapshot {
+        Some(snapshot) => compare_snapshot(snapshot, events)?,
+        None => Vec::new(),
+    };
+    Ok(VerificationReport {
+        transcript_hash,
+        event_hashes,
+        recomputed_usage,
+        issues,
+        snapshot_divergences,
+    })
 }
 
 fn event_digest(event: &Event) -> Result<[u8; 32], VerificationError> {
@@ -193,9 +251,12 @@ fn encode_hex(digest: &[u8; 32]) -> String {
     encoded
 }
 
-fn verify_envelopes(events: &[Event], hashes: &[EventHash]) -> Vec<VerificationIssue> {
+fn verify_envelopes(
+    events: &[Event],
+    hashes: &[EventHash],
+    expected_session: Option<SessionId>,
+) -> Vec<VerificationIssue> {
     let mut issues = Vec::new();
-    let mut session_id = events.first().map(|event| event.session_id);
     let mut seen_ids: BTreeMap<EventId, &str> = BTreeMap::new();
     let mut expected_sequence = 1_u64;
     for (event, hash) in events.iter().zip(hashes) {
@@ -207,7 +268,7 @@ fn verify_envelopes(events: &[Event], hashes: &[EventHash]) -> Vec<VerificationI
             ));
         }
         expected_sequence = expected_sequence.saturating_add(1);
-        if let Some(expected_session) = session_id {
+        if let Some(expected_session) = expected_session {
             if event.session_id != expected_session {
                 issues.push(VerificationIssue::at(
                     IssueCode::SessionMismatch,
@@ -218,8 +279,6 @@ fn verify_envelopes(events: &[Event], hashes: &[EventHash]) -> Vec<VerificationI
                     ),
                 ));
             }
-        } else {
-            session_id = Some(event.session_id);
         }
         if let Some(previous_hash) = seen_ids.insert(event.id, &hash.hash) {
             let code = if previous_hash == hash.hash {
@@ -235,6 +294,92 @@ fn verify_envelopes(events: &[Event], hashes: &[EventHash]) -> Vec<VerificationI
         }
     }
     issues
+}
+
+fn compare_snapshot(
+    snapshot: &Session,
+    events: &[Event],
+) -> Result<Vec<SnapshotDivergence>, VerificationError> {
+    let replayed = replay_session(snapshot, events);
+    let mut divergences = Vec::new();
+    compare_field(SnapshotField::Title, &replayed.title, &snapshot.title, &mut divergences)?;
+    compare_field(
+        SnapshotField::Workspace,
+        &replayed.workspace,
+        &snapshot.workspace,
+        &mut divergences,
+    )?;
+    compare_field(SnapshotField::Model, &replayed.model, &snapshot.model, &mut divergences)?;
+    compare_field(SnapshotField::Status, &replayed.status, &snapshot.status, &mut divergences)?;
+    compare_field(
+        SnapshotField::Messages,
+        &replayed.messages,
+        &snapshot.messages,
+        &mut divergences,
+    )?;
+    compare_field(SnapshotField::Usage, &replayed.usage, &snapshot.usage, &mut divergences)?;
+    compare_field(
+        SnapshotField::NextSequence,
+        &replayed.next_sequence,
+        &snapshot.next_sequence,
+        &mut divergences,
+    )?;
+    Ok(divergences)
+}
+
+fn compare_field<T>(
+    field: SnapshotField,
+    replayed: &T,
+    snapshot: &T,
+    divergences: &mut Vec<SnapshotDivergence>,
+) -> Result<(), VerificationError>
+where
+    T: PartialEq + Serialize,
+{
+    if replayed != snapshot {
+        divergences.push(SnapshotDivergence {
+            field,
+            replayed: serde_json::to_value(replayed)?,
+            snapshot: serde_json::to_value(snapshot)?,
+        });
+    }
+    Ok(())
+}
+
+fn replay_session(snapshot: &Session, events: &[Event]) -> Session {
+    let mut replayed = snapshot.clone();
+    replayed.title = "New session".into();
+    replayed.status = SessionStatus::Idle;
+    replayed.messages.clear();
+    replayed.usage = Usage::default();
+    replayed.next_sequence = 1;
+
+    for event in events {
+        match &event.kind {
+            EventKind::SessionCreated { title, workspace, model } => {
+                replayed.title = title.clone();
+                replayed.workspace = workspace.clone();
+                replayed.model = model.clone();
+            }
+            EventKind::RunStarted { model } => {
+                replayed.status = SessionStatus::Running;
+                replayed.model = model.clone();
+            }
+            EventKind::Message(message) => replayed.push(message.clone()),
+            EventKind::RunFinished { reason, usage } => {
+                replayed.status = if *reason == FinishReason::ProviderError {
+                    SessionStatus::Failed
+                } else {
+                    SessionStatus::Idle
+                };
+                replayed.usage.accumulate(*usage);
+            }
+            EventKind::RunCancelled => replayed.status = SessionStatus::Idle,
+            _ => {}
+        }
+        replayed.next_sequence = replayed.next_sequence.saturating_add(1);
+    }
+    replayed
 }
 
 #[derive(Default)]
@@ -586,8 +731,29 @@ mod tests {
         events.push(event);
     }
 
+    fn matching_snapshot(fixture: &Fixture) -> Session {
+        let mut snapshot = Session::new("/workspace".into(), "mock");
+        snapshot.id = fixture.session_id;
+        snapshot.title = "Read the answer".into();
+        snapshot.messages = fixture
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Message(message) => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        snapshot.usage = fixture.usage;
+        snapshot.next_sequence = u64::try_from(fixture.events.len()).unwrap() + 1;
+        snapshot
+    }
+
     fn has_code(report: &VerificationReport, code: IssueCode) -> bool {
         report.issues.iter().any(|issue| issue.code == code)
+    }
+
+    fn has_divergence(report: &VerificationReport, field: SnapshotField) -> bool {
+        report.snapshot_divergences.iter().any(|divergence| divergence.field == field)
     }
 
     #[test]
@@ -698,5 +864,68 @@ mod tests {
         delta.push_str("not ");
         let report = verify_transcript(&events).unwrap();
         assert!(has_code(&report, IssueCode::TranscriptMismatch));
+    }
+
+    #[test]
+    fn matching_snapshot_and_legacy_empty_session_verify() {
+        let fixture = fixture();
+        let snapshot = matching_snapshot(&fixture);
+        let expected_hash = transcript_hash(&fixture.events).unwrap();
+        let report = verify_session_with_hash(&snapshot, &fixture.events, &expected_hash).unwrap();
+        assert!(report.is_valid(), "{report:#?}");
+        assert_eq!(report.recomputed_usage, snapshot.usage);
+
+        let empty = Session::new("/workspace".into(), "mock");
+        assert!(verify_session(&empty, &[]).unwrap().is_valid());
+    }
+
+    #[test]
+    fn snapshot_divergences_identify_every_event_derived_field() {
+        let fixture = fixture();
+        let mut snapshot = matching_snapshot(&fixture);
+        snapshot.title = "Changed title".into();
+        snapshot.workspace = "/elsewhere".into();
+        snapshot.model = "other-model".into();
+        snapshot.status = SessionStatus::Running;
+        snapshot.messages.pop();
+        snapshot.usage.input_tokens += 1;
+        snapshot.next_sequence += 1;
+
+        let report = verify_session(&snapshot, &fixture.events).unwrap();
+        assert!(!report.is_valid());
+        for field in [
+            SnapshotField::Title,
+            SnapshotField::Workspace,
+            SnapshotField::Model,
+            SnapshotField::Status,
+            SnapshotField::Messages,
+            SnapshotField::Usage,
+            SnapshotField::NextSequence,
+        ] {
+            assert!(has_divergence(&report, field), "missing divergence for {field:?}");
+        }
+        let usage = report
+            .snapshot_divergences
+            .iter()
+            .find(|divergence| divergence.field == SnapshotField::Usage)
+            .unwrap();
+        assert_eq!(usage.replayed["input_tokens"], fixture.usage.input_tokens);
+        assert_eq!(usage.snapshot["input_tokens"], fixture.usage.input_tokens + 1);
+    }
+
+    #[test]
+    fn snapshot_verification_checks_session_identity_and_ignores_timestamps() {
+        let fixture = fixture();
+        let mut snapshot = matching_snapshot(&fixture);
+        snapshot.created_at += chrono::Duration::seconds(5);
+        snapshot.updated_at += chrono::Duration::seconds(10);
+        assert!(verify_session(&snapshot, &fixture.events).unwrap().is_valid());
+
+        snapshot.id = SessionId::new();
+        let report = verify_session(&snapshot, &fixture.events).unwrap();
+        assert!(
+            report.issues.iter().filter(|issue| issue.code == IssueCode::SessionMismatch).count()
+                == fixture.events.len()
+        );
     }
 }
