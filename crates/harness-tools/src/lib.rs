@@ -6,6 +6,7 @@ mod checkpoint;
 mod background;
 mod apply_patch;
 mod diff;
+mod artifacts;
 mod edit_file;
 mod error;
 mod file_index;
@@ -37,6 +38,7 @@ pub use background::{
 };
 pub use apply_patch::ApplyPatch;
 pub use diff::unified_diff;
+pub use artifacts::{ArtifactError, ArtifactRef, ArtifactStore, DEFAULT_MAX_ARTIFACT_BYTES};
 pub use edit_file::EditFile;
 pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
