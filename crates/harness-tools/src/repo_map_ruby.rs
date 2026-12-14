@@ -162,6 +162,11 @@ fn assigned_constants(left: Node<'_>, source: &[u8]) -> Vec<String> {
             names.push(name);
             continue;
         }
+        // A dynamic scope such as `factory()::NAME` does not establish a lexical constant path.
+        // Do not mistake its final constant node for an unqualified assignment target.
+        if node.kind() == "scope_resolution" {
+            continue;
+        }
         if depth >= MAX_TREE_DEPTH {
             continue;
         }
@@ -321,6 +326,7 @@ end
   retries = 5
   @timeout = 10
   FALLBACK ||= FIRST
+  factory()::DYNAMIC = 6
 end
 "#;
 
