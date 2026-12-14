@@ -1,0 +1,3 @@
+msrv = "1.85"
+avoid-breaking-exported-api = true
+allowed-duplicate-crates = ["base64", "itertools", "windows-sys"]

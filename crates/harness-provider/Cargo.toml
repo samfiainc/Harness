@@ -1,0 +1,14 @@
+[package]
+name = "harness-provider"
+description = "Streaming model-provider abstractions for Harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+async-trait.workspace = true
+futures.workspace = true

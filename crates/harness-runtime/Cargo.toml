@@ -1,0 +1,19 @@
+[package]
+name = "harness-runtime"
+description = "Event-sourced agent runtime for Harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+harness-provider = { path = "../harness-provider" }
+harness-tools = { path = "../harness-tools" }
+async-trait.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

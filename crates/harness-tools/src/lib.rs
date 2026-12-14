@@ -1,0 +1,1 @@
+//! Safe, transactional coding tools.

@@ -1,0 +1,7 @@
+edition = "2024"
+group_imports = "StdExternalCrate"
+imports_granularity = "Crate"
+max_width = 100
+newline_style = "Unix"
+use_field_init_shorthand = true
+use_small_heuristics = "Max"

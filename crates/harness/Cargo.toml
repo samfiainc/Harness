@@ -1,0 +1,19 @@
+[package]
+name = "harness"
+description = "A fast, safe, inspectable coding-agent harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+harness-provider = { path = "../harness-provider" }
+harness-runtime = { path = "../harness-runtime" }
+harness-tools = { path = "../harness-tools" }
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
