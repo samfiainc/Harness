@@ -132,7 +132,7 @@ impl HeadTail {
 }
 
 /// Drop a trailing multi-byte character that was cut off mid-sequence.
-fn complete_utf8_prefix(bytes: &[u8]) -> &[u8] {
+pub(crate) fn complete_utf8_prefix(bytes: &[u8]) -> &[u8] {
     match std::str::from_utf8(bytes) {
         Err(error) if error.error_len().is_none() => &bytes[..error.valid_up_to()],
         _ => bytes,
@@ -140,7 +140,7 @@ fn complete_utf8_prefix(bytes: &[u8]) -> &[u8] {
 }
 
 /// Drop leading continuation bytes left over from a character cut off mid-sequence.
-fn skip_utf8_continuation(bytes: &[u8]) -> &[u8] {
+pub(crate) fn skip_utf8_continuation(bytes: &[u8]) -> &[u8] {
     let skip = bytes.iter().take(3).take_while(|byte| (**byte & 0xC0) == 0x80).count();
     &bytes[skip..]
 }
@@ -312,15 +312,14 @@ impl Drop for ProcessGroup {
     fn drop(&mut self) {
         let (true, Some(id)) = (self.armed, self.id) else { return };
         let (program, args) = group_signal_command(id, GroupSignal::Kill);
-        // Reap the helper on a detached thread so dropping never blocks the runtime.
-        let _ = std::thread::Builder::new().name("harness-group-kill".into()).spawn(move || {
-            let _ = std::process::Command::new(program)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        });
+        // Synchronous on purpose: this also runs while the runtime or the whole process is
+        // shutting down, when a detached thread or task might never get to send the signal.
+        let _ = std::process::Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 

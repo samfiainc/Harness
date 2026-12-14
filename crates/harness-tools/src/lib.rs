@@ -37,8 +37,9 @@ mod write_file;
 pub use apply_patch::ApplyPatch;
 pub use artifacts::{ArtifactError, ArtifactRef, ArtifactStore, DEFAULT_MAX_ARTIFACT_BYTES};
 pub use background::{
-    BackgroundProcessError, BackgroundProcessId, BackgroundProcessRegistry,
-    BackgroundProcessSnapshot, BackgroundProcessStatus,
+    BackgroundOutputChunk, BackgroundProcessError, BackgroundProcessId, BackgroundProcessInfo,
+    BackgroundProcessRegistry, BackgroundProcessSnapshot, BackgroundProcessStatus,
+    DEFAULT_MAX_RUNNING_PROCESSES,
 };
 pub use checkpoint::{Checkpoint, CheckpointSummary, RestoreReport};
 pub use diff::unified_diff;
