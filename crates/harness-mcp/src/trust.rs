@@ -148,7 +148,10 @@ impl TrustStore {
             let mut file = options.open(&temporary)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
-            fs::rename(&temporary, &self.path)
+            // Close the handle first: whether an open file can be renamed depends on how
+            // it was opened, and on Windows on who else has it open.
+            drop(file);
+            harness_core::replace_file(&temporary, &self.path)
         })();
         if let Err(error) = written {
             let _ = fs::remove_file(&temporary);
