@@ -17,6 +17,7 @@ mod read_files;
 mod registry;
 mod repo_map;
 pub mod repo_map_go;
+pub mod repo_map_java;
 mod run_command;
 mod search;
 mod tool;
