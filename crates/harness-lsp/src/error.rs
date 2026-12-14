@@ -31,6 +31,10 @@ pub enum LspError {
     InvalidOptions(&'static str),
     #[error("{0}")]
     Config(String),
+    #[error("the language server does not support {method}")]
+    Unsupported { method: String },
+    #[error("document is not open: {0}")]
+    DocumentNotOpen(String),
     #[error("workspace root is not an absolute file path: {0}")]
     InvalidWorkspaceRoot(PathBuf),
 }

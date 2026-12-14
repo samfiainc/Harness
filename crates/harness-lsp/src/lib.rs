@@ -8,8 +8,10 @@ mod framing;
 mod position;
 mod roots;
 mod servers;
+#[cfg(test)]
+mod test_support;
 
-pub use client::{ClientOptions, LspClient};
+pub use client::{ClientOptions, DocumentSync, InitializeConfig, LspClient};
 pub use error::LspError;
 pub use framing::{FramingError, FramingLimits, read_frame, write_frame};
 pub use lsp_types;
