@@ -104,6 +104,21 @@ fn paste(state: &mut AppState, pasted: &str) {
 }
 
 fn handle_key(key: KeyEvent, state: &mut AppState, page_height: usize) -> Action {
+    // Esc Esc clears the prompt: any other key in between disarms the first Esc.
+    let escape_armed = state.escape_armed();
+    state.set_escape_armed(false);
+    let action = dispatch_key(key, state, page_height);
+    if escape_armed && state.escape_armed() {
+        // The second Esc in a row.
+        state.set_escape_armed(false);
+        state.input_mut().clear();
+        state.history_mut().reset_navigation();
+        state.refresh_completion();
+    }
+    action
+}
+
+fn dispatch_key(key: KeyEvent, state: &mut AppState, page_height: usize) -> Action {
     let prompt_empty = state.input().is_empty();
     let find = |context| keymap::lookup(context, &key, prompt_empty);
 
@@ -229,9 +244,10 @@ fn perform(action: KeyAction, key: KeyEvent, state: &mut AppState, page_height: 
             if state.run_state() == RunState::Running {
                 return Action::Cancel;
             }
-            state.input_mut().clear();
-            state.history_mut().reset_navigation();
-            edited = true;
+            // The first Esc on a draft only arms; `handle_key` clears on the second.
+            if !state.input().is_empty() {
+                state.set_escape_armed(true);
+            }
         }
         KeyAction::DeleteOrQuit => {
             if state.input().is_empty() {
@@ -565,6 +581,33 @@ mod tests {
         assert_eq!(ctrl(&mut state, 'd'), Action::None);
         assert_eq!(state.input().value(), "a");
         assert_eq!(key(&mut state, KeyCode::Esc), Action::None);
+        assert_eq!(state.input().value(), "a", "one Esc never discards a draft");
+        assert!(state.escape_armed());
+        assert_eq!(key(&mut state, KeyCode::Esc), Action::None);
+        assert!(state.input().is_empty(), "Esc Esc clears it");
+        assert!(!state.escape_armed());
+        assert_eq!(key(&mut state, KeyCode::Esc), Action::None, "nothing to clear, nothing armed");
+        assert!(!state.escape_armed());
+
+        // Any key between the two disarms the first.
+        type_text(&mut state, "keep");
+        key(&mut state, KeyCode::Esc);
+        key(&mut state, KeyCode::Left);
+        assert!(!state.escape_armed());
+        key(&mut state, KeyCode::Esc);
+        assert_eq!(state.input().value(), "keep");
+        key(&mut state, KeyCode::Char('!'));
+        key(&mut state, KeyCode::Esc);
+        key(&mut state, KeyCode::Esc);
+        assert!(state.input().is_empty());
+
+        // With a popup open the first Esc closes it and does not count.
+        type_text(&mut state, "/he");
+        key(&mut state, KeyCode::Esc);
+        assert!(state.completion().is_none() && !state.escape_armed());
+        key(&mut state, KeyCode::Esc);
+        assert_eq!(state.input().value(), "/he");
+        key(&mut state, KeyCode::Esc);
         assert!(state.input().is_empty());
         assert_eq!(ctrl(&mut state, 'z'), Action::Suspend);
         assert_eq!(ctrl(&mut state, 'l'), Action::Redraw);

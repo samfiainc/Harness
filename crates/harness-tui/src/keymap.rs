@@ -330,7 +330,12 @@ pub(crate) const BINDINGS: &[Binding] = &[
         KeyAction::Submit,
         "send the prompt (queued while a run is active)",
     ),
-    bind(Prompt, &[any(Esc)], KeyAction::Escape, "interrupt the run; otherwise clear the prompt"),
+    bind(
+        Prompt,
+        &[any(Esc)],
+        KeyAction::Escape,
+        "interrupt the run; otherwise press twice to clear the prompt",
+    ),
     bind(
         Prompt,
         &[ctrl('d')],

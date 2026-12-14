@@ -298,6 +298,7 @@ fn draw_input(
             RunState::Idle => String::new(),
         };
         let hint = match state.run_state() {
+            _ if state.escape_armed() => " esc again to clear ",
             RunState::Idle => " enter send · shift+enter newline · / commands · @ files ",
             RunState::Running | RunState::Cancelling => " enter queues a follow-up ",
         };
@@ -715,22 +716,21 @@ fn help_lines(
         .max()
         .unwrap_or(0)
         .min(inner_width / 2);
-    let row = |left: &str, right: &str| -> Line<'static> {
+    // A description that does not fit beside its keys continues on the next row.
+    let row = |left: &str, right: &str| -> Vec<Line<'static>> {
         let left = text::truncate(left, left_width);
         let pad = left_width - display_width(&left) + 2;
-        let right = text::truncate(right, inner_width.saturating_sub(left_width + 2));
-        Line::from(vec![
-            Span::styled(format!(" {left}"), theme.status_key),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(right, theme.text),
-        ])
+        let first =
+            [Span::styled(format!(" {left}"), theme.status_key), Span::raw(" ".repeat(pad))];
+        let rest = [Span::raw(" ".repeat(left_width + 3))];
+        wrap_spans(&[Span::styled(right.to_owned(), theme.text)], inner_width + 1, &first, &rest)
     };
     let mut lines = vec![Line::styled(" Commands", theme.heading)];
-    lines.extend(COMMANDS.iter().map(|spec| row(&spec.usage(), spec.summary)));
+    lines.extend(COMMANDS.iter().flat_map(|spec| row(&spec.usage(), spec.summary)));
     if !custom.is_empty() {
         lines.push(Line::default());
         lines.push(Line::styled(" Custom commands", theme.heading));
-        lines.extend(custom.iter().map(|(name, description)| {
+        lines.extend(custom.iter().flat_map(|(name, description)| {
             row(
                 &format!("/{}", text::sanitize(name)),
                 &text::sanitize(description).replace('\n', " "),
@@ -740,7 +740,7 @@ fn help_lines(
     for (title, rows) in sections {
         lines.push(Line::default());
         lines.push(Line::styled(format!(" Keys · {title}"), theme.heading));
-        lines.extend(rows.iter().map(|(keys, help)| row(keys, help)));
+        lines.extend(rows.iter().flat_map(|(keys, help)| row(keys, help)));
     }
     lines
 }
@@ -1151,6 +1151,7 @@ mod tests {
         }
         assert!(text.contains("Keys · Prompt") && text.contains("esc close"), "{text}");
         assert!(text.contains("1–41 of"), "a long help says where it is: {text}");
+        assert!(text.contains("interrupt the run; otherwise press twice to clear the"), "{text}");
 
         // Every row of the key table can be reached by scrolling.
         let mut seen = String::new();
@@ -1161,7 +1162,11 @@ mod tests {
         for (title, rows) in keymap::help_sections() {
             assert!(seen.contains(title), "{title}");
             for (keys, help) in rows {
-                assert!(seen.contains(&keys) && seen.contains(help), "{keys}: {help}");
+                assert!(seen.contains(&keys), "{keys}");
+                // Long descriptions wrap, so look for their words rather than the line.
+                for word in help.split_whitespace() {
+                    assert!(seen.contains(word), "{keys}: {help} (missing {word:?})");
+                }
             }
         }
         let last = screen(&mut state, 100, 24).join("\n");

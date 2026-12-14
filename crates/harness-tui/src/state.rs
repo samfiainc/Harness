@@ -426,6 +426,8 @@ pub struct AppState {
     approvals: VecDeque<ApprovalModal>,
     overlay: Overlay,
     help_scroll: usize,
+    /// Esc was pressed on a draft; a second Esc clears it.
+    escape_armed: bool,
     theme: Theme,
     show_thinking: bool,
     expand_tools: bool,
@@ -474,6 +476,7 @@ impl AppState {
             approvals: VecDeque::new(),
             overlay: Overlay::None,
             help_scroll: 0,
+            escape_armed: false,
             theme: Theme::default(),
             show_thinking: false,
             expand_tools: false,
@@ -1157,6 +1160,17 @@ impl AppState {
     pub fn set_overlay(&mut self, overlay: Overlay) {
         self.overlay = overlay;
         self.help_scroll = 0;
+    }
+
+    /// Whether the next Esc clears the prompt (the first one only armed it, so a
+    /// stray Esc never throws a draft away).
+    #[must_use]
+    pub const fn escape_armed(&self) -> bool {
+        self.escape_armed
+    }
+
+    pub(crate) fn set_escape_armed(&mut self, armed: bool) {
+        self.escape_armed = armed;
     }
 
     /// First row of the help overlay that is shown.
