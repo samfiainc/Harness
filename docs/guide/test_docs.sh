@@ -718,7 +718,8 @@ if have python3; then
 EOF
     hs run "add" --provider mock --mode auto
     check "mcp: a tool call runs" "● mcp__demo__add {\"a\":2,\"b\":3}"
-    check "mcp: a tool error reaches the model" '`a` and `b` must both be numbers'
+    check "mcp: a tool error reaches the model" 'mcp__demo__add failed: `a` and `b` must both be numbers'
+    check_absent "mcp: a tool error is not reported as I/O" "I/O failed"
     hs run "add" --provider mock
     check "mcp: tools ask in the default mode" "Permission denied: other tool $REFUSED_ASK"
     hs run "add" --provider mock --mode plan
@@ -735,6 +736,15 @@ EOF
     check "mcp: untrust" '`demo` is no longer trusted for this workspace'
     h mcp untrust demo
     check "mcp: untrust twice" '`demo` was not trusted for this workspace'
+    h mcp list
+    check "mcp: untrusted again" "demo [stdio] needs trust"
+    printf '{"provider": "mock", "trusted_projects": ["%s"]}' "$W" > "$D/settings.json"
+    h mcp list
+    check "mcp list honours trusted_projects" "demo [stdio] ready, 2 tool(s)"
+    hs run "add" --mode auto
+    check "mcp: a trusted project's server runs" "● mcp__demo__add {\"a\":2,\"b\":3}"
+    check_absent "mcp: no trust warning in a trusted project" "needs trust"
+    rm "$D/settings.json"
 else
     skip "MCP server examples (python3 not found)"
 fi

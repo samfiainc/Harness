@@ -166,7 +166,7 @@ The value is a fingerprint of the definition as written. **Editing the definitio
 
 The fingerprint covers the definition, not the program it names. Approving `python3 server.py` approves whatever `server.py` contains each time it runs.
 
-**The whole project**, by adding the workspace to [`trusted_projects`](configuration.md#project-trust) in your settings. All of its servers then start. `harness mcp list` does not take `trusted_projects` into account and still reports such servers as `needs trust`, although runs start them; see [known issues](KNOWN_ISSUES.md#harness-mcp-list-ignores-trusted_projects).
+**The whole project**, by adding the workspace to [`trusted_projects`](configuration.md#project-trust) in your settings. All of its servers then start, whatever their definitions say and however they change, and `harness mcp list` reports them as `ready` without a `harness mcp trust`.
 
 Withdraw an approval with `untrust`:
 
@@ -223,12 +223,12 @@ session 8e624e4d · mock/mock · mode auto
   └ done in 0 ms
 ● mcp__demo__add {"a":"two","b":3}
   └ failed in 0 ms
-    I/O failed for mcp__demo__add: `a` and `b` must both be numbers
+    mcp__demo__add failed: `a` and `b` must both be numbers
 2 + 3 = 5, and the sentence has 4 words.
   0 in · 0 out
 ```
 
-When a tool reports an error, the server's message reaches the model, here behind the prefix `I/O failed for …`. The prefix is misleading (nothing went wrong with input or output); the text after it is the server's own.
+When a tool reports an error (`isError: true` in its answer), the model is told `<tool> failed:` followed by the server's own message.
 
 ### Permissions
 

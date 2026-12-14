@@ -213,7 +213,7 @@ Not an error. The conversation outgrew the model's context window and the oldest
 
 ### ``mcp: NAME [stdio] needs trust (run `harness mcp trust NAME`)``
 
-A server defined by the project has not been approved, or its definition changed since you approved it. Run the command it names. `harness mcp list` says `needs trust` even for a project in `trusted_projects`, where the server does start. ([Known issue](KNOWN_ISSUES.md#harness-mcp-list-ignores-trusted_projects).)
+A server defined by the project has not been approved, or its definition changed since you approved it. Run the command it names, or add the workspace to `trusted_projects` to approve every server the project defines.
 
 ### `NAME [stdio] failed: MCP server failed to start: could not run "…": No such file or directory`
 

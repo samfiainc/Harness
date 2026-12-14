@@ -67,7 +67,7 @@ session 8e624e4d · mock/mock · mode auto
   └ done in 0 ms
 ● mcp__demo__add {"a":"two","b":3}
   └ failed in 0 ms
-    I/O failed for mcp__demo__add: `a` and `b` must both be numbers
+    mcp__demo__add failed: `a` and `b` must both be numbers
 2 + 3 = 5, and the sentence has 4 words.
   0 in · 0 out
 ```

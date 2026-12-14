@@ -36,8 +36,6 @@ Each reproduction below was run against the binary as written. The first two gro
 
 | Issue | Consequence |
 | --- | --- |
-| [`mcp list` ignores `trusted_projects`](#harness-mcp-list-ignores-trusted_projects) | Reports `needs trust` for servers that do start. |
-| [MCP tool errors read "I/O failed"](#an-mcp-tools-own-error-is-reported-as-io-failed) | Misleading prefix. |
 | [Exit status 2 has two meanings](#exit-status-2-is-shared-by-stopped-at-a-limit-and-command-line-errors) | Check for a report on standard output. |
 
 ## Reproducing
@@ -139,32 +137,6 @@ Reproduce: create `.harness/commands/review.md` containing `Review pull request 
 Cause: `crates/harness/src/tui.rs` does not pass the loaded `CommandCatalog` to the UI; only `chat.rs` calls `expand_input`.
 
 Also not applied anywhere in the binary, although parsed and documented in the crate README: the `allowed-tools` and `model` keys of skills and commands, and the `model` key of agent files.
-
-## `harness mcp list` ignores `trusted_projects`
-
-A project listed in `trusted_projects` has all of its MCP servers approved when a session starts. `harness mcp list` does not apply that rule, so it reports those servers as `needs trust` while `harness run` in the same directory starts and uses them.
-
-```sh
-cp /path/to/Harness/examples/mcp/server.py /path/to/Harness/examples/mcp/.mcp.json .
-printf '{"provider": "mock", "trusted_projects": ["%s"]}' "$PWD" > "$HARNESS_DATA_DIR/settings.json"
-harness mcp list       # demo [stdio] needs trust (run `harness mcp trust demo`)
-cat > "$DEMO/script.json" <<'EOF'
-[{"tool_calls":[{"name":"mcp__demo__add","arguments":{"a":2,"b":3}}]},{"text":"done"}]
-EOF
-HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness run go --mode auto < /dev/null    # the tool runs
-```
-
-Cause: `manage::mcp` in `crates/harness/src/manage.rs` calls `integrations::load_mcp(workspace, data_dir, false)` with the trust flag hard-coded instead of resolving the settings.
-
-## An MCP tool's own error is reported as "I/O failed"
-
-When an MCP server answers a call with `isError: true`, the model sees the server's message behind the prefix `I/O failed for <tool>:`, as if a transport problem had occurred. With the example server and `{"a": "two", "b": 3}`:
-
-```text
-I/O failed for mcp__demo__add: `a` and `b` must both be numbers
-```
-
-Reproduce with the walkthrough in [`examples/mcp`](../../examples/mcp/README.md).
 
 ## `delete_file` and `move_file` are not checkpointed
 
