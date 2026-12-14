@@ -4,7 +4,7 @@ use futures::StreamExt;
 use harness_core::{ToolCall, Usage};
 use harness_provider::{
     AnthropicProvider, CompletionRequest, ModelProvider, OpenAiProvider, ProviderError,
-    ProviderStream, StopReason, StreamEvent,
+    ProviderErrorKind, ProviderStream, StopReason, StreamEvent,
 };
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
@@ -403,5 +403,153 @@ async fn anthropic_assembly_is_invariant_under_fragmentation_and_interleaving() 
             .collect::<Result<Vec<_>, _>>()
             .unwrap_or_else(|error| panic!("Anthropic seed {seed} failed: {error}"));
         assert_success(events, expected_calls, seed);
+    }
+}
+
+fn argument_error_body(kind: ProviderKind, arguments: &str, close_call: bool) -> String {
+    match kind {
+        ProviderKind::OpenAi => {
+            let mut body = sse(json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call-1",
+                            "function": { "name": "read_file", "arguments": arguments }
+                        }]
+                    },
+                    "finish_reason": null
+                }]
+            }));
+            body.push_str(&sse(json!({
+                "choices": [{ "delta": {}, "finish_reason": "tool_calls" }]
+            })));
+            body.push_str("data: [DONE]\n\n");
+            body
+        }
+        ProviderKind::Anthropic => {
+            let mut body = sse(json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "tool_use", "id": "call-1", "name": "read_file" }
+            }));
+            body.push_str(&sse(json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "input_json_delta", "partial_json": arguments }
+            })));
+            if close_call {
+                body.push_str(&sse(json!({ "type": "content_block_stop", "index": 0 })));
+            }
+            body.push_str(&sse(json!({ "type": "message_stop" })));
+            body
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_and_truncated_tool_arguments_are_protocol_errors() {
+    for kind in [ProviderKind::OpenAi, ProviderKind::Anthropic] {
+        for (seed, arguments) in [(17, r#"{"path":]"#), (18, r#"{"path":"雪"#)] {
+            let events =
+                collect_fragmented(kind, argument_error_body(kind, arguments, true), seed).await;
+            assert_eq!(events.len(), 1, "unexpected events for seed {seed}: {events:?}");
+            let error = events.into_iter().next().unwrap().unwrap_err();
+            assert_eq!(error.kind, ProviderErrorKind::Protocol);
+            assert!(
+                error.message.contains("malformed tool arguments"),
+                "unexpected error for seed {seed}: {error}"
+            );
+        }
+    }
+
+    let events = collect_fragmented(
+        ProviderKind::Anthropic,
+        argument_error_body(ProviderKind::Anthropic, r#"{"path":"雪"#, false),
+        19,
+    )
+    .await;
+    assert_eq!(events.len(), 1, "unexpected events: {events:?}");
+    let error = events.into_iter().next().unwrap().unwrap_err();
+    assert_eq!(error.kind, ProviderErrorKind::Protocol);
+    assert!(error.message.contains("incomplete tool call"), "unexpected error: {error}");
+}
+
+fn spawn_cancellation_server(kind: ProviderKind) -> TestServer {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let listener = TcpListener::from_std(listener).unwrap();
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0_u8; 8192];
+        let read = socket.read(&mut request).await.unwrap();
+        assert!(String::from_utf8_lossy(&request[..read]).contains(kind.request_path()));
+
+        let first_block = match kind {
+            ProviderKind::OpenAi => sse(json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call-1",
+                            "function": { "name": "read_file", "arguments": "{" }
+                        }]
+                    },
+                    "finish_reason": null
+                }]
+            })),
+            ProviderKind::Anthropic => {
+                let mut body = sse(json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "call-1",
+                        "name": "read_file"
+                    }
+                }));
+                body.push_str(&sse(json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "input_json_delta", "partial_json": "{" }
+                })));
+                body
+            }
+        };
+        let text = match kind {
+            ProviderKind::OpenAi => sse(json!({
+                "choices": [{ "delta": { "content": "before" }, "finish_reason": null }]
+            })),
+            ProviderKind::Anthropic => sse(json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": { "type": "text_delta", "text": "before" }
+            })),
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{first_block}{text}"
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+
+        // Keep the response unfinished until the client drops it after cancellation.
+        let _ = socket.read(&mut [0_u8; 1]).await;
+    });
+    TestServer { address, task }
+}
+
+#[tokio::test]
+async fn cancellation_wins_over_finalizing_an_incomplete_tool_call() {
+    for kind in [ProviderKind::OpenAi, ProviderKind::Anthropic] {
+        let server = spawn_cancellation_server(kind);
+        let cancellation = CancellationToken::new();
+        let mut stream = kind.stream(server.address, cancellation.clone()).await.unwrap();
+
+        assert_eq!(stream.next().await.unwrap().unwrap(), StreamEvent::TextDelta("before".into()));
+        cancellation.cancel();
+        assert_eq!(stream.next().await.unwrap().unwrap_err(), ProviderError::cancelled());
+        assert!(stream.next().await.is_none());
+        drop(stream);
+        server.finish().await;
     }
 }
