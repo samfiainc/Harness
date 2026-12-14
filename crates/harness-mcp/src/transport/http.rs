@@ -176,7 +176,13 @@ async fn run(
             }
             FrameKind::Initialized => {
                 *lock(&shared.initialized_frame) = Some(frame.clone());
-                let delivered = shared.post_with_renewal(&frame).await.is_ok();
+                let delivered = match shared.post_with_renewal(&frame).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::debug!(%error, "MCP server rejected notifications/initialized");
+                        false
+                    }
+                };
                 if delivered && open_event_stream && event_stream.is_none() {
                     event_stream = Some(deliveries.spawn(listen(shared.clone())));
                 }
