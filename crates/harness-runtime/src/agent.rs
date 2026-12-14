@@ -1,11 +1,12 @@
 use std::{
     collections::HashMap,
+    panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
 
 use chrono::Utc;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use harness_context::{ContextError, is_context_overflow};
 use harness_core::{
     Event, EventKind, FinishReason, Message, MessageId, Role, RunId, RuntimeConfig, Session,
@@ -566,10 +567,11 @@ impl Agent {
                     self.emit(session, Some(run_id), EventKind::ToolCallStarted(call.clone()))
                         .await?;
                 }
-                let results = futures::future::join_all(batch.iter().map(|call| {
-                    self.tools.execute(call.clone(), environment.context(&self.config))
-                }))
-                .await;
+                let results =
+                    futures::future::join_all(batch.iter().map(|call| {
+                        self.run_tool(call.clone(), environment.context(&self.config))
+                    }))
+                    .await;
                 for (offset, (call, result)) in batch.iter().zip(results).enumerate() {
                     let note = note_for(index + offset);
                     self.record_result(session, run_id, call, result, note).await?;
@@ -585,10 +587,8 @@ impl Agent {
             let result = match self.authorize(session, run_id, call, environment).await? {
                 Authorization::Granted(effective) => {
                     let effective = effective.unwrap_or_else(|| call.clone());
-                    let mut result = self
-                        .tools
-                        .execute(effective.clone(), environment.context(&self.config))
-                        .await;
+                    let mut result =
+                        self.run_tool(effective.clone(), environment.context(&self.config)).await;
                     if let Some(hooks) = self.observing_hooks(&call.name) {
                         let extra = hooks
                             .after_tool(session.id, &effective, &result, environment.cancellation)
@@ -609,6 +609,32 @@ impl Agent {
         } else {
             BatchOutcome::Completed
         })
+    }
+
+    /// Execute one call. A tool that panics fails that call only: letting the
+    /// panic unwind through the run would leave the session marked as running
+    /// with tool calls that never received a result.
+    async fn run_tool(&self, call: ToolCall, context: ToolContext) -> ToolResult {
+        let (call_id, name) = (call.id.clone(), call.name.clone());
+        match AssertUnwindSafe(self.tools.execute(call, context)).catch_unwind().await {
+            Ok(result) => result,
+            Err(panic) => {
+                let detail = panic
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "no message".to_owned());
+                warn!(tool = %name, %detail, "tool panicked");
+                ToolResult::failure(
+                    call_id,
+                    format!(
+                        "The `{name}` tool panicked ({detail}). This is a bug in the tool, not \
+                         in the call; its effects are unknown, so verify the current state \
+                         before relying on it or repeating it."
+                    ),
+                )
+            }
+        }
     }
 
     fn runs_concurrently(&self, call: &ToolCall) -> bool {
