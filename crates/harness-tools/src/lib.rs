@@ -43,7 +43,7 @@ mod web_fetch;
 mod workspace;
 mod write_file;
 
-pub use apply_patch::ApplyPatch;
+pub use apply_patch::{ApplyPatch, patch_paths};
 pub use artifacts::{ArtifactError, ArtifactRef, ArtifactStore, DEFAULT_MAX_ARTIFACT_BYTES};
 pub use background::{
     BackgroundOutputChunk, BackgroundProcessError, BackgroundProcessId, BackgroundProcessInfo,
