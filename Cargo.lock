@@ -501,6 +501,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-mcp"
+version = "0.1.0"
+dependencies = [
+ "harness-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "harness-provider"
 version = "0.1.0"
 dependencies = [

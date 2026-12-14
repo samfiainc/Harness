@@ -2,6 +2,7 @@
 members = [
     "crates/harness",
     "crates/harness-core",
+    "crates/harness-mcp",
     "crates/harness-provider",
     "crates/harness-runtime",
     "crates/harness-tools",
