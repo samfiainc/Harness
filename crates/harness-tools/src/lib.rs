@@ -24,6 +24,7 @@ mod repo_map;
 pub mod repo_map_go;
 pub mod repo_map_java;
 mod repo_map_ruby;
+pub mod repo_map_cpp;
 mod run_command;
 mod search;
 mod tool;
