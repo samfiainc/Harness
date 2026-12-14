@@ -4,7 +4,7 @@ use ignore::WalkBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Tool, ToolContext, ToolError, ToolOutput, tool::arguments};
+use crate::{Tool, ToolContext, ToolError, ToolOutput, fs::truncate_utf8, tool::arguments};
 
 pub struct ListFiles;
 
@@ -61,9 +61,12 @@ impl Tool for ListFiles {
         })
         .await
         .map_err(|error| ToolError::Denied(format!("file listing task failed: {error}")))?;
-        let truncated = paths.len() > limit;
+        let limit_truncated = paths.len() > limit;
         let selected = paths.into_iter().take(limit).collect::<Vec<_>>();
-        Ok(ToolOutput::text(selected.join("\n"))
+        let (output, output_truncated) =
+            truncate_utf8(&selected.join("\n"), context.max_output_bytes);
+        let truncated = limit_truncated || output_truncated;
+        Ok(ToolOutput::text(output)
             .with_structured(json!({
                 "count": selected.len(),
                 "truncated": truncated,

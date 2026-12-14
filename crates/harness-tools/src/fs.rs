@@ -50,14 +50,23 @@ async fn write_and_replace(
 }
 
 pub(crate) fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
+    const MARKER: &str = "\n… [output truncated]";
+
     if input.len() <= max_bytes {
         return (input.to_owned(), false);
     }
-    let mut end = max_bytes.min(input.len());
+    let mut end = if max_bytes < MARKER.len() {
+        max_bytes.min(input.len())
+    } else {
+        (max_bytes - MARKER.len()).min(input.len())
+    };
     while !input.is_char_boundary(end) {
         end -= 1;
     }
-    (format!("{}\n… [output truncated]", &input[..end]), true)
+    if max_bytes < MARKER.len() {
+        return (input[..end].to_owned(), true);
+    }
+    (format!("{}{MARKER}", &input[..end]), true)
 }
 
 #[cfg(test)]
@@ -84,7 +93,12 @@ mod tests {
     #[test]
     fn truncation_never_splits_utf8() {
         let (truncated, did_truncate) = truncate_utf8("a界b", 2);
+        assert_eq!(truncated, "a");
+        assert!(did_truncate);
+
+        let (truncated, did_truncate) = truncate_utf8(&"a界b".repeat(10), 24);
         assert_eq!(truncated, "a\n… [output truncated]");
+        assert_eq!(truncated.len(), 24);
         assert!(did_truncate);
     }
 }
