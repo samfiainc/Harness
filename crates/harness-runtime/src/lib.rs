@@ -5,6 +5,7 @@
 mod agent;
 mod approval;
 mod error;
+mod export;
 mod file_store;
 mod journal;
 mod isolation;
@@ -22,6 +23,11 @@ pub use approval::{
     ApprovalId, ApprovalRecord, ApprovalRejection, ApprovalScope, ApprovalStore, EffectFingerprint,
 };
 pub use error::RuntimeError;
+pub use export::{
+    ArtifactReference, DEFAULT_MAX_INLINE_BYTES, ExportArtifact, ExportError, ExportOptions,
+    NoRedaction, SecretRedactor, TRANSCRIPT_SCHEMA_VERSION, TranscriptExport, export_json,
+    export_markdown,
+};
 pub use file_store::FileSessionStore;
 pub use journal::{JournalIssue, JournalRead, read_journal};
 pub use isolation::{
