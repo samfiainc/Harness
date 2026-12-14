@@ -376,3 +376,81 @@ fn a_run_that_stops_at_its_step_limit_exits_with_status_two() {
     let report: Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(report["finish_reason"], "max_steps");
 }
+
+#[test]
+fn sessions_verify_export_and_fork() {
+    let sandbox = Sandbox::new();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(sandbox.path(name), name).unwrap();
+    }
+    // Two parallel reads, a refused edit, an edit, and a delegation: every
+    // shape of tool traffic the loop produces must verify cleanly.
+    let script = json!([
+        {"text": "Reading both.", "tool_calls": [
+            {"name": "read_file", "arguments": {"path": "a.txt"}},
+            {"name": "read_file", "arguments": {"path": "b.txt"}}
+        ]},
+        write_turn("secrets.env", "x"),
+        write_turn("out.txt", "written"),
+        {"tool_calls": [{"name": "task", "arguments": {
+            "description": "peek", "prompt": "Read a.txt", "agent": "explore"
+        }}]},
+        {"text": "a.txt says a.txt", "usage": {"input_tokens": 5, "output_tokens": 2}},
+        {"text": "All done.", "usage": {"input_tokens": 9, "output_tokens": 3}}
+    ]);
+    let run = sandbox.harness(
+        Some(&script),
+        &[
+            "--json",
+            "run",
+            "do everything",
+            "--provider",
+            "mock",
+            "--mode",
+            "auto",
+            "--deny",
+            "write_file(*.env)",
+        ],
+    );
+    assert!(run.status.success(), "{}", stderr(&run));
+    let report: Value = serde_json::from_str(&stdout(&run)).unwrap();
+    let id = report["session_id"].as_str().unwrap().to_owned();
+
+    let verified = sandbox.harness(None, &["--json", "verify", &id]);
+    let verdict: Value = serde_json::from_str(&stdout(&verified)).unwrap();
+    assert_eq!(verdict["valid"], true, "{verdict:#}");
+    assert!(verified.status.success());
+
+    let markdown = stdout(&sandbox.harness(None, &["export", &id]));
+    assert!(markdown.contains("do everything"), "{markdown}");
+    assert!(markdown.contains("All done."), "{markdown}");
+    let exported = sandbox.path("transcript.json");
+    let written = sandbox.harness(
+        None,
+        &["export", &id, "--format", "json", "--events", "-o", exported.to_str().unwrap()],
+    );
+    assert!(written.status.success(), "{}", stderr(&written));
+    let transcript: Value =
+        serde_json::from_str(&std::fs::read_to_string(&exported).unwrap()).unwrap();
+    assert!(transcript["events"].as_array().is_some_and(|events| !events.is_empty()));
+
+    let forked = sandbox.harness(None, &["--json", "fork", &id]);
+    let forked: Value = serde_json::from_str(&stdout(&forked)).unwrap();
+    let fork_id = forked["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(fork_id, id);
+    let fork_verdict: Value =
+        serde_json::from_str(&stdout(&sandbox.harness(None, &["--json", "verify", &fork_id])))
+            .unwrap();
+    assert_eq!(fork_verdict["valid"], true, "{fork_verdict:#}");
+    assert_eq!(fork_verdict["transcript_hash"].as_str().map(str::len), Some(64));
+
+    // Tampering with the log is detected.
+    let log = sandbox.data.path().join("sessions").join(id.replace('-', "")).join("events.jsonl");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.remove(lines.len() / 2);
+    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+    let tampered = sandbox.harness(None, &["verify", &id]);
+    assert!(!tampered.status.success());
+    assert!(stdout(&tampered).contains("INVALID"), "{}", stdout(&tampered));
+}
