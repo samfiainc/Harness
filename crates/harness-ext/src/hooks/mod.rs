@@ -2,9 +2,15 @@
 //! lifecycle, able to observe, veto, or amend what the agent does.
 
 mod config;
+mod event;
+mod outcome;
 
 pub use config::{
     DEFAULT_HOOK_TIMEOUT, HOOKS_FILE_NAME, HookCommand, HookConfig, HookEventName, HookFile,
     HookGroup, MAX_GROUPS_PER_EVENT, MAX_HOOK_TIMEOUT, MAX_HOOKS_FILE_BYTES, MAX_HOOKS_PER_GROUP,
     Matcher, PROJECT_HOOKS_PATH, fingerprint, parse,
+};
+pub use event::{HookEvent, HookInput, MAX_HOOK_PAYLOAD_BYTES};
+pub use outcome::{
+    HookDecision, HookOutcome, HookRun, HookStatus, MAX_ADDITIONAL_CONTEXT_BYTES, MAX_REASON_BYTES,
 };
