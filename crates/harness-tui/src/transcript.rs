@@ -124,6 +124,83 @@ fn render_message(
     }
 }
 
+/// How much of a streaming assistant message has been rendered for good.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct StreamProgress {
+    /// Bytes of the message text whose rendering is final.
+    text_bytes: usize,
+    /// Length of the reasoning the thinking block was rendered from.
+    reasoning_bytes: usize,
+    /// Leading lines of the entry that are final.
+    lines: usize,
+    /// Whether any of the final lines come from the message text.
+    has_text: bool,
+}
+
+/// Renders a streaming assistant message incrementally.
+///
+/// Markdown is re-parsed only from the last stable split point (see
+/// [`markdown::stable_split`]); the lines before it are reused from `previous`. The
+/// result is identical to [`render_message`], which the tests assert.
+fn render_streaming(
+    message: &str,
+    reasoning: &str,
+    context: &RenderContext<'_>,
+    previous: Option<(StreamProgress, Vec<Line<'static>>)>,
+) -> (Vec<Line<'static>>, StreamProgress) {
+    let theme = context.theme;
+    let inner = context.width.saturating_sub(2).max(1);
+    let indent = Span::raw("  ");
+    let gutter = |segment: Vec<Line<'static>>, lines: &mut Vec<Line<'static>>| {
+        let first =
+            if lines.is_empty() { Span::styled("● ", theme.assistant) } else { indent.clone() };
+        lines.extend(with_gutter(segment, first, &indent));
+    };
+    let (mut progress, mut lines) = match previous {
+        Some((progress, mut lines))
+            if progress.reasoning_bytes == reasoning.len()
+                && progress.lines <= lines.len()
+                && progress.text_bytes <= message.len()
+                && message.is_char_boundary(progress.text_bytes) =>
+        {
+            lines.truncate(progress.lines);
+            (progress, lines)
+        }
+        _ => {
+            let mut lines = Vec::new();
+            gutter(render_thinking(reasoning, false, inner, context), &mut lines);
+            let progress = StreamProgress {
+                reasoning_bytes: reasoning.len(),
+                lines: lines.len(),
+                ..StreamProgress::default()
+            };
+            (progress, lines)
+        }
+    };
+
+    let split = markdown::stable_split(message, progress.text_bytes);
+    let segment =
+        |source: &str, streaming: bool, lines: &mut Vec<Line<'static>>, has_text: &mut bool| {
+            let rendered =
+                markdown::render(source, theme, MarkdownOptions { width: inner, streaming });
+            if rendered.is_empty() {
+                return;
+            }
+            if *has_text {
+                // The blank line between blocks, as the whole-message renderer emits it.
+                gutter(vec![Line::default()], lines);
+            }
+            gutter(rendered, lines);
+            *has_text = true;
+        };
+    segment(&message[progress.text_bytes..split], false, &mut lines, &mut progress.has_text);
+    progress.text_bytes = split;
+    progress.lines = lines.len();
+    let mut has_text = progress.has_text;
+    segment(&message[split..], true, &mut lines, &mut has_text);
+    (lines, progress)
+}
+
 fn render_thinking(
     reasoning: &str,
     live: bool,
@@ -386,6 +463,9 @@ pub struct RenderStats {
     pub entries_rendered: u64,
     /// Lines copied into frames.
     pub lines_drawn: u64,
+    /// Bytes of streaming assistant text parsed as Markdown. While a message streams,
+    /// only its unfinished tail is re-parsed, so this grows with the tail, not the message.
+    pub streamed_bytes_parsed: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -404,6 +484,8 @@ struct CachedEntry {
     height: usize,
     /// `None` once evicted; the height stays valid.
     lines: Option<Vec<Line<'static>>>,
+    /// Incremental progress, for assistant messages that are still streaming.
+    stream: Option<StreamProgress>,
 }
 
 /// The transcript viewport: a per-entry line cache plus the scroll window over it.
@@ -503,7 +585,35 @@ impl TranscriptView {
             {
                 continue;
             }
-            let lines = render_entry(entry, &context);
+            let (lines, stream) = match entry {
+                TranscriptEntry::Message {
+                    role: Role::Assistant,
+                    text,
+                    reasoning,
+                    streaming: true,
+                    ..
+                } if !text.is_empty() => {
+                    // Reuse the finished part of the previous render of this message.
+                    let previous = self.entries.get_mut(index).and_then(|cached| {
+                        let progress = cached.stream?;
+                        let lines = cached.lines.take()?;
+                        self.cached_lines -= lines.len();
+                        Some((progress, lines))
+                    });
+                    let reused = previous.as_ref().map_or(0, |(progress, _)| progress.text_bytes);
+                    let (lines, progress) = render_streaming(text, reasoning, &context, previous);
+                    // A discarded cache re-parses everything; either way this is an
+                    // upper bound on the Markdown parsed for this frame.
+                    let parsed = if progress.text_bytes >= reused {
+                        text.len() - reused
+                    } else {
+                        text.len()
+                    };
+                    self.stats.streamed_bytes_parsed += parsed as u64;
+                    (lines, Some(progress))
+                }
+                _ => (render_entry(entry, &context), None),
+            };
             self.stats.entries_rendered += 1;
             self.cached_lines += lines.len();
             let cached = CachedEntry {
@@ -511,6 +621,7 @@ impl TranscriptView {
                 frame: entry_frame,
                 height: lines.len(),
                 lines: Some(lines),
+                stream,
             };
             if let Some(slot) = self.entries.get_mut(index) {
                 self.cached_lines -= slot.lines.as_ref().map_or(0, Vec::len);
@@ -902,6 +1013,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn incremental_streaming_matches_a_full_render_at_every_step() {
+        let theme = Theme::default();
+        let source = "Intro **bold** text\nsoft break\n\n- one\n- two\n\n  continued\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> quote\n\nFinal `code` paragraph that is long enough to wrap around.\n";
+        for (width, show_thinking, reasoning) in
+            [(40, false, "why\nnot"), (24, true, "why\nnot"), (40, false, "")]
+        {
+            let context = RenderContext { show_thinking, ..context(&theme, width) };
+            let mut previous: Option<(StreamProgress, Vec<Line<'static>>)> = None;
+            let mut reused = 0;
+            for (end, character) in source.char_indices() {
+                let text = &source[..end + character.len_utf8()];
+                if let Some((progress, _)) = &previous {
+                    reused = reused.max(progress.lines);
+                }
+                let (lines, progress) =
+                    render_streaming(text, reasoning, &context, previous.take());
+                let full = render_message(Role::Assistant, text, reasoning, true, &context);
+                assert_eq!(lines, full, "width {width}, after {text:?}");
+                previous = Some((progress, lines));
+            }
+            assert!(reused > 10, "finished blocks are reused, not re-rendered: {reused}");
+        }
+        // A cache built from different reasoning is discarded, not trusted.
+        let context = context(&theme, 40);
+        let (lines, progress) = render_streaming("a\n\nb", "old", &context, None);
+        let (changed, _) =
+            render_streaming("a\n\nb c", "new reasoning", &context, Some((progress, lines)));
+        assert_eq!(
+            changed,
+            render_message(Role::Assistant, "a\n\nb c", "new reasoning", true, &context)
+        );
+    }
+
     fn long_session(entries: usize) -> (Session, AppState) {
         let session = Session::new("/workspace".into(), "mock");
         let mut state = AppState::new(&session);
@@ -967,6 +1112,45 @@ mod tests {
             assert!(after.lines_drawn - before.lines_drawn <= 30);
         }
         assert_eq!(buffer_text(&terminal)[0], "❯ message 0");
+    }
+
+    #[test]
+    fn streaming_into_a_huge_message_parses_only_its_unfinished_tail() {
+        let session = Session::new("/workspace".into(), "mock");
+        let mut state = AppState::new(&session);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut view = TranscriptView::new();
+        let message = MessageId::new();
+        let paragraph = "A paragraph of **streamed** text with `code` that keeps arriving.\n\n";
+        let mut sequence = 0;
+        let mut delta = |state: &mut AppState, text: &str| {
+            sequence += 1;
+            state.apply(Event::new(
+                session.id,
+                sequence,
+                EventKind::TextDelta { message_id: message, delta: text.into() },
+            ));
+        };
+        // Build a single message of roughly 10,000 rendered lines, drawing as it grows.
+        for chunk in 0..5_000 {
+            delta(&mut state, paragraph);
+            if chunk % 50 == 0 {
+                draw(&mut terminal, &mut view, &mut state);
+            }
+        }
+        draw(&mut terminal, &mut view, &mut state);
+        assert!(state.scroll().max_offset() > 9_000, "{}", state.scroll().max_offset());
+
+        let before = view.stats();
+        for word in ["More ", "words ", "arrive ", "one ", "at ", "a ", "time."] {
+            delta(&mut state, word);
+            draw(&mut terminal, &mut view, &mut state);
+        }
+        let after = view.stats();
+        assert_eq!(after.entries_rendered - before.entries_rendered, 7);
+        let parsed = after.streamed_bytes_parsed - before.streamed_bytes_parsed;
+        assert!(parsed < 1_000, "seven small deltas re-parsed {parsed} bytes of a 340 kB message");
+        assert!(buffer_text(&terminal).concat().contains("More words arrive one at a time."));
     }
 
     #[test]

@@ -41,6 +41,53 @@ pub(crate) fn render(source: &str, theme: &Theme, options: MarkdownOptions) -> V
     render_blocks(&lines, context)
 }
 
+/// Finds the largest byte offset at which a still-growing Markdown text can be split so
+/// that everything before it is final: rendering the two parts separately (with one blank
+/// line between) gives exactly what rendering the whole text would, and stays so however
+/// the text continues. Scanning starts at `from`, which must itself be such an offset
+/// (or zero). Returns `from` when there is no later split point.
+///
+/// A split point is the start of a non-indented line that follows a blank line outside
+/// any code fence. Indented lines are excluded because they may continue a list item.
+#[must_use]
+pub(crate) fn stable_split(source: &str, from: usize) -> usize {
+    let mut split = from;
+    let mut open_fence: Option<Fence> = None;
+    let mut after_blank = false;
+    let mut seen_content = false;
+    let mut offset = from;
+    for line in source[from..].split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        // Without its newline the line is still being written and may yet change kind.
+        let complete = line.ends_with('\n');
+        let line = line.trim_end_matches(['\n', '\r']);
+        if let Some(fence) = &open_fence {
+            if complete && is_fence_end(line, fence) {
+                open_fence = None;
+            }
+            after_blank = false;
+            continue;
+        }
+        if line.trim().is_empty() {
+            after_blank = seen_content;
+            continue;
+        }
+        if after_blank && indent_of(line) < 2 && !line.starts_with('\t') {
+            split = start;
+        }
+        after_blank = false;
+        seen_content = true;
+        if complete {
+            open_fence = fence_start(line);
+        } else if fence_start(line).is_some() || line.trim_start().starts_with(['`', '~']) {
+            // A fence may be opening on this unfinished line; nothing after it is stable.
+            break;
+        }
+    }
+    split
+}
+
 /// Nested containers deeper than this are rendered as plain paragraphs, bounding recursion
 /// on adversarial input such as thousands of `>` markers.
 const MAX_DEPTH: usize = 12;
@@ -1283,6 +1330,48 @@ mod tests {
         assert!(!rendered(&emphasis, 40).is_empty());
         let brackets = "[".repeat(5_000);
         assert!(!rendered(&brackets, 40).is_empty());
+    }
+
+    #[test]
+    fn stable_splits_fall_on_top_level_blank_lines_outside_fences() {
+        fn at(source: &str) -> &str {
+            &source[stable_split(source, 0)..]
+        }
+        assert_eq!(at("one\n\ntwo\n\nthree"), "three");
+        assert_eq!(at("no blank line\nyet"), "no blank line\nyet");
+        assert_eq!(at("para\n\n"), "para\n\n", "nothing follows the blank line yet");
+        assert_eq!(at("- item\n\n  continuation"), "- item\n\n  continuation");
+        assert_eq!(at("- item\n\n- sibling"), "- sibling");
+        assert_eq!(at("a\n\n```\ncode\n\nmore code"), "```\ncode\n\nmore code");
+        assert_eq!(at("a\n\n```\ncode\n```\n\nafter"), "after");
+        assert_eq!(at("a\n\n``"), "``", "a possible fence starts the unstable tail");
+        assert_eq!(at("a\n\n```rust"), "```rust");
+        assert_eq!(at("\n\nfirst"), "\n\nfirst", "leading blank lines are not a boundary");
+        let source = "one\n\ntwo\n\nthree\n\nfour";
+        let first = stable_split(source, 0);
+        assert_eq!(stable_split(source, source.find("two").unwrap()), first, "scans resume");
+    }
+
+    #[test]
+    fn rendering_split_parts_matches_rendering_the_whole() {
+        let source = "# Title\n\nIntro **bold**\nsoft\n\n- a\n- b\n\n  continued\n\n- c\n\n1. x\n\n2. y\n\n> quote\n\n> more\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n\n  indented para\n\nlast `code` line\n";
+        let theme = theme();
+        let mut boundaries: Vec<usize> = source.char_indices().map(|(index, _)| index).collect();
+        boundaries.push(source.len());
+        for end in boundaries {
+            let partial = &source[..end];
+            let split = stable_split(partial, 0);
+            let whole = render(partial, &theme, MarkdownOptions { width: 30, streaming: true });
+            let mut parts =
+                render(&partial[..split], &theme, MarkdownOptions { width: 30, streaming: false });
+            let tail =
+                render(&partial[split..], &theme, MarkdownOptions { width: 30, streaming: true });
+            if !parts.is_empty() && !tail.is_empty() {
+                parts.push(Line::default());
+            }
+            parts.extend(tail);
+            assert_eq!(parts, whole, "split at {split} of {partial:?}");
+        }
     }
 
     #[test]
