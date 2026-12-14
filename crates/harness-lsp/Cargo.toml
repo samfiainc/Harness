@@ -10,8 +10,13 @@ repository.workspace = true
 
 [dependencies]
 lsp-types = "0.94.1"
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3.23"
+tokio = { workspace = true, features = ["test-util"] }
