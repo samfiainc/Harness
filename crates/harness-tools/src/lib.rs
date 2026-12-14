@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod checkpoint;
+mod background;
 mod edit_file;
 mod error;
 mod file_index;
@@ -21,6 +22,10 @@ mod workspace;
 mod write_file;
 
 pub use checkpoint::{Checkpoint, CheckpointSummary, RestoreReport};
+pub use background::{
+    BackgroundProcessError, BackgroundProcessId, BackgroundProcessRegistry,
+    BackgroundProcessSnapshot, BackgroundProcessStatus,
+};
 pub use edit_file::EditFile;
 pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
