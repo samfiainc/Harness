@@ -189,6 +189,95 @@ impl SandboxPolicy {
     }
 }
 
+impl SandboxPolicy {
+    /// Validate the policy and resolve every path against the filesystem.
+    ///
+    /// OS sandboxes match on fully resolved paths, so a rule written against a symlink (for
+    /// example `/tmp` on macOS) would silently not apply. The returned policy has:
+    ///
+    /// * writable and readable roots canonicalized (they must exist);
+    /// * read-only and denied paths resolved as far as they exist, keeping any missing tail;
+    /// * the resolved target of a symlinked `<root>/.git` added to the read-only paths;
+    /// * every list sorted and de-duplicated.
+    ///
+    /// A policy in [`SandboxMode::DangerFullAccess`] is returned unchanged.
+    pub fn canonicalize(&self) -> Result<Self, PolicyError> {
+        self.validate()?;
+        if !self.is_sandboxed() {
+            return Ok(self.clone());
+        }
+        let mut resolved = self.clone();
+        resolved.writable_roots = resolve_all("writable_roots", &self.writable_roots, true)?;
+        if resolved.writable_roots.iter().any(|root| is_filesystem_root(root)) {
+            return Err(PolicyError::RootWritable);
+        }
+        resolved.readable_roots = match &self.readable_roots {
+            Some(roots) => Some(resolve_all("readable_roots", roots, true)?),
+            None => None,
+        };
+        resolved.read_only_paths = resolve_all("read_only_paths", &self.read_only_paths, false)?;
+        if !self.allow_git_dir_write {
+            let git_dirs = resolved
+                .effective_writable_roots()
+                .iter()
+                .map(|root| resolve("writable_roots", &root.join(".git"), false))
+                .collect::<Result<Vec<_>, _>>()?;
+            resolved.read_only_paths.extend(git_dirs);
+            sort_dedup(&mut resolved.read_only_paths);
+        }
+        resolved.denied_paths = resolve_all("denied_paths", &self.denied_paths, false)?;
+        Ok(resolved)
+    }
+}
+
+fn resolve_all(
+    field: &'static str,
+    paths: &[PathBuf],
+    must_exist: bool,
+) -> Result<Vec<PathBuf>, PolicyError> {
+    let mut resolved =
+        paths.iter().map(|path| resolve(field, path, must_exist)).collect::<Result<Vec<_>, _>>()?;
+    sort_dedup(&mut resolved);
+    Ok(resolved)
+}
+
+fn sort_dedup(paths: &mut Vec<PathBuf>) {
+    paths.sort();
+    paths.dedup();
+}
+
+/// Canonicalize `path`. Unless `must_exist`, a missing tail is kept verbatim below the deepest
+/// ancestor that does exist.
+pub(crate) fn resolve(
+    field: &'static str,
+    path: &Path,
+    must_exist: bool,
+) -> Result<PathBuf, PolicyError> {
+    let unresolvable = |error: std::io::Error| PolicyError::Unresolvable {
+        field,
+        path: path.to_path_buf(),
+        reason: error.to_string(),
+    };
+    let mut existing = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::canonicalize(&existing) {
+            Ok(mut resolved) => {
+                resolved.extend(missing.iter().rev());
+                return Ok(resolved);
+            }
+            Err(error) if !must_exist && error.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                    return Err(unresolvable(error));
+                };
+                missing.push(name.to_owned());
+                existing = parent.to_path_buf();
+            }
+            Err(error) => return Err(unresolvable(error)),
+        }
+    }
+}
+
 /// Lexical checks shared by every path in a policy and by command working directories.
 pub(crate) fn check_path(field: &'static str, path: &Path) -> Result<(), PolicyError> {
     let owned = || path.to_path_buf();
@@ -310,6 +399,11 @@ impl SandboxPolicyBuilder {
     pub fn tmp(mut self, tmp: TmpDirPolicy) -> Self {
         self.policy.tmp = tmp;
         self
+    }
+
+    /// Validate the policy and resolve its paths; see [`SandboxPolicy::canonicalize`].
+    pub fn build(self) -> Result<SandboxPolicy, PolicyError> {
+        self.policy.canonicalize()
     }
 
     /// Return the policy exactly as written, without validation.
@@ -513,5 +607,109 @@ mod tests {
         assert_eq!(policy.validate(), Ok(()));
         policy.env.exclude.push(String::new());
         assert!(policy.validate().is_err());
+    }
+
+    #[cfg(unix)]
+    mod canonicalization {
+        use std::os::unix::fs::symlink;
+
+        use super::*;
+
+        fn real(dir: &tempfile::TempDir) -> PathBuf {
+            dir.path().canonicalize().unwrap()
+        }
+
+        #[test]
+        fn resolves_symlinked_roots_and_deduplicates() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = real(&dir).join("root");
+            std::fs::create_dir(&root).unwrap();
+            let link = real(&dir).join("link");
+            symlink(&root, &link).unwrap();
+            let policy = SandboxPolicy::builder(SandboxMode::WorkspaceWrite)
+                .writable_roots([link.clone(), root.clone()])
+                .readable_root(link)
+                .build_unchecked()
+                .canonicalize()
+                .unwrap();
+            assert_eq!(policy.writable_roots, std::slice::from_ref(&root));
+            assert_eq!(policy.readable_roots, Some(vec![root.clone()]));
+            assert_eq!(policy.read_only_paths, [root.join(".git")]);
+        }
+
+        #[test]
+        fn missing_roots_are_rejected() {
+            let dir = tempfile::tempdir().unwrap();
+            let missing = real(&dir).join("missing");
+            let error = SandboxPolicy::workspace_write(&missing).canonicalize().unwrap_err();
+            assert!(matches!(
+                error,
+                PolicyError::Unresolvable { field: "writable_roots", ref path, .. } if *path == missing
+            ));
+            let readable = SandboxPolicy::builder(SandboxMode::ReadOnly)
+                .readable_root(&missing)
+                .build_unchecked();
+            assert!(matches!(
+                readable.canonicalize(),
+                Err(PolicyError::Unresolvable { field: "readable_roots", .. })
+            ));
+        }
+
+        #[test]
+        fn a_symlink_to_the_filesystem_root_is_not_writable() {
+            let dir = tempfile::tempdir().unwrap();
+            let link = real(&dir).join("slash");
+            symlink("/", &link).unwrap();
+            assert_eq!(
+                SandboxPolicy::workspace_write(link).canonicalize(),
+                Err(PolicyError::RootWritable)
+            );
+        }
+
+        #[test]
+        fn missing_protected_paths_keep_their_tail() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = real(&dir);
+            let link = root.join("link");
+            symlink(&root, &link).unwrap();
+            let policy = SandboxPolicy::builder(SandboxMode::WorkspaceWrite)
+                .writable_root(&root)
+                .read_only_path(link.join("a/b"))
+                .deny_path(link.join("secret"))
+                .build_unchecked()
+                .canonicalize()
+                .unwrap();
+            assert_eq!(policy.read_only_paths, [root.join(".git"), root.join("a/b")]);
+            assert_eq!(policy.denied_paths, [root.join("secret")]);
+        }
+
+        #[test]
+        fn a_symlinked_git_directory_protects_its_target() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = real(&dir);
+            std::fs::create_dir(root.join("gitdir")).unwrap();
+            symlink(root.join("gitdir"), root.join(".git")).unwrap();
+            let policy = SandboxPolicy::workspace_write(&root).canonicalize().unwrap();
+            assert_eq!(policy.read_only_paths, [root.join("gitdir")]);
+            assert_eq!(policy.protected_paths(), [root.join(".git"), root.join("gitdir")]);
+            let open = SandboxPolicy {
+                allow_git_dir_write: true,
+                ..SandboxPolicy::workspace_write(&root)
+            };
+            assert!(open.canonicalize().unwrap().protected_paths().is_empty());
+        }
+
+        #[test]
+        fn canonicalization_is_idempotent_and_validates_first() {
+            let dir = tempfile::tempdir().unwrap();
+            let once = SandboxPolicy::workspace_write(real(&dir)).canonicalize().unwrap();
+            assert_eq!(once.canonicalize().unwrap(), once);
+            assert!(matches!(
+                SandboxPolicy::workspace_write("relative").canonicalize(),
+                Err(PolicyError::NotAbsolute { .. })
+            ));
+            let full = SandboxPolicy::danger_full_access();
+            assert_eq!(full.canonicalize().unwrap(), full);
+        }
     }
 }
