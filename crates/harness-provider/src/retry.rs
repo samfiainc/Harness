@@ -110,13 +110,34 @@ impl RetryPolicy {
         &self,
         safety: RetrySafety,
         cancellation: CancellationToken,
-        mut operation: F,
-        mut jitter: J,
+        operation: F,
+        jitter: J,
     ) -> Result<T, ProviderError>
     where
         F: FnMut(CancellationToken) -> Fut,
         Fut: Future<Output = Result<T, ProviderError>>,
         J: FnMut() -> f64,
+    {
+        self.execute_observed(safety, cancellation, operation, jitter, |_| {}).await
+    }
+
+    /// Runs an operation like [`Self::execute_with_jitter`] and reports every
+    /// retry to `on_retry` after its delay is chosen and before sleeping.
+    ///
+    /// The observer is not called for the final failure, which is returned.
+    pub async fn execute_observed<T, F, Fut, J, O>(
+        &self,
+        safety: RetrySafety,
+        cancellation: CancellationToken,
+        mut operation: F,
+        mut jitter: J,
+        mut on_retry: O,
+    ) -> Result<T, ProviderError>
+    where
+        F: FnMut(CancellationToken) -> Fut,
+        Fut: Future<Output = Result<T, ProviderError>>,
+        J: FnMut() -> f64,
+        O: FnMut(RetryNotice<'_>),
     {
         let deadline = self.max_elapsed.and_then(|elapsed| Instant::now().checked_add(elapsed));
         let mut backoff = DecorrelatedBackoff::new(self.initial_delay, self.max_delay);
@@ -154,6 +175,12 @@ impl RetryPolicy {
                 return Err(error);
             }
 
+            on_retry(RetryNotice {
+                attempt,
+                max_attempts: self.max_attempts,
+                delay,
+                error: &error,
+            });
             tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
@@ -165,6 +192,19 @@ impl RetryPolicy {
             attempt += 1;
         }
     }
+}
+
+/// A retry that is about to happen, as reported to a retry observer.
+#[derive(Clone, Copy, Debug)]
+pub struct RetryNotice<'a> {
+    /// The attempt that just failed, counted from one.
+    pub attempt: u32,
+    /// The most attempts the policy allows, including the first.
+    pub max_attempts: u32,
+    /// How long the policy will wait before the next attempt.
+    pub delay: Duration,
+    /// The failure that caused the retry.
+    pub error: &'a ProviderError,
 }
 
 impl Default for RetryPolicy {
@@ -438,6 +478,43 @@ mod tests {
         assert_eq!(result.unwrap_err().kind, ProviderErrorKind::RateLimited);
         assert_eq!(calls, 1);
         assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observer_sees_each_retry_but_not_the_final_failure() {
+        let policy = RetryPolicy::new(3, BASE, Duration::from_secs(1), None);
+        let mut notices = Vec::new();
+
+        let result = policy
+            .execute_observed(
+                RetrySafety::Idempotent,
+                CancellationToken::new(),
+                |_| async {
+                    Err::<(), _>(
+                        error(ProviderErrorKind::RateLimited)
+                            .with_retry_after(Duration::from_secs(2)),
+                    )
+                },
+                || 0.0,
+                |notice: RetryNotice<'_>| {
+                    notices.push((
+                        notice.attempt,
+                        notice.max_attempts,
+                        notice.delay,
+                        notice.error.kind,
+                    ));
+                },
+            )
+            .await;
+
+        assert_eq!(result.unwrap_err().kind, ProviderErrorKind::RateLimited);
+        assert_eq!(
+            notices,
+            vec![
+                (1, 3, Duration::from_secs(2), ProviderErrorKind::RateLimited),
+                (2, 3, Duration::from_secs(2), ProviderErrorKind::RateLimited),
+            ]
+        );
     }
 
     #[tokio::test]
