@@ -3,6 +3,10 @@
 #![forbid(unsafe_code)]
 
 mod app;
+#[allow(dead_code)] // wired into the application state next
+mod approval;
+#[allow(dead_code)] // wired into the application state next
+mod commands;
 #[allow(dead_code)] // consumed by the transcript renderer
 mod diff;
 #[allow(dead_code)] // consumed by the transcript renderer
@@ -21,6 +25,14 @@ mod tools;
 mod ui;
 
 pub use app::run;
+pub use approval::{
+    APPROVAL_OPTIONS, ApprovalChoice, ApprovalDeliveryError, ApprovalModal, ApprovalRequest,
+    ApprovalResponder, ApprovalResponse, ChannelApprovalResponder, UnconfiguredApprovals,
+};
+pub use commands::{
+    COMMANDS, Command, CommandError, CommandHandler, CommandOutcome, CommandSpec,
+    UnavailableCommands,
+};
 pub use history::{
     DEFAULT_HISTORY_LIMIT, HISTORY_FILE_NAME, MAX_HISTORY_ENTRY_BYTES, PromptHistory,
 };
