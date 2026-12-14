@@ -142,6 +142,8 @@ pub(crate) enum Context {
     Prompt,
     /// An open completion popup (keys it does not bind fall through to the prompt).
     Completion,
+    /// A reverse history search (other keys accept the match and then act normally).
+    Search,
     /// The approval modal's list of choices.
     Approval,
     /// The approval modal's feedback line.
@@ -154,9 +156,10 @@ pub(crate) enum Context {
 
 impl Context {
     /// Contexts in the order the help overlay lists them.
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Prompt,
         Self::Completion,
+        Self::Search,
         Self::Global,
         Self::Approval,
         Self::Feedback,
@@ -170,6 +173,7 @@ impl Context {
             Self::Global => "Anywhere",
             Self::Prompt => "Prompt",
             Self::Completion => "Completion popup",
+            Self::Search => "History search",
             Self::Approval => "Approval",
             Self::Feedback => "Approval feedback",
             Self::Sessions => "Session picker",
@@ -227,6 +231,13 @@ pub(crate) enum KeyAction {
     ShowHelp,
     CycleMode,
     ToggleTasks,
+    SearchHistory,
+    // History search.
+    SearchOlder,
+    SearchNewer,
+    SearchAccept,
+    SearchCancel,
+    SearchBackspace,
     // Completion popup.
     CompletionPrevious,
     CompletionNext,
@@ -294,7 +305,7 @@ const fn bind_when(
     Binding { context, chords, when, action, help }
 }
 
-use Context::{Approval, Completion, Feedback, Global, Help, Prompt, Sessions};
+use Context::{Approval, Completion, Feedback, Global, Help, Prompt, Search, Sessions};
 use KeyCode::{
     BackTab, Backspace, Delete, Down, End, Enter, Esc, Home, Left, PageDown, PageUp, Right, Tab, Up,
 };
@@ -355,6 +366,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
     bind(Prompt, &[any(Down)], KeyAction::LineDown, "next line; at the last line, newer prompt"),
     bind(Prompt, &[ctrl('p')], KeyAction::HistoryPrevious, "older prompt from history"),
     bind(Prompt, &[ctrl('n')], KeyAction::HistoryNext, "newer prompt from history"),
+    bind(Prompt, &[ctrl('r')], KeyAction::SearchHistory, "search prompt history backwards"),
     bind_when(
         Prompt,
         &[any(Home)],
@@ -407,6 +419,27 @@ pub(crate) const BINDINGS: &[Binding] = &[
         "insert the item; run it if it is a complete command",
     ),
     bind(Completion, &[any(Esc)], KeyAction::CompletionDismiss, "close the popup"),
+    // --- history search ---------------------------------------------------------------
+    bind(Search, &[ctrl('r')], KeyAction::SearchOlder, "older match"),
+    bind(Search, &[ctrl('s')], KeyAction::SearchNewer, "newer match"),
+    bind(
+        Search,
+        &[any(Enter), any(Tab)],
+        KeyAction::SearchAccept,
+        "put the match in the prompt to edit or send",
+    ),
+    bind(
+        Search,
+        &[any(Esc), ctrl('g'), ctrl('c')],
+        KeyAction::SearchCancel,
+        "stop searching and keep the draft",
+    ),
+    bind(
+        Search,
+        &[any(Backspace), ctrl('h')],
+        KeyAction::SearchBackspace,
+        "delete from the search text",
+    ),
     // --- approval modal ---------------------------------------------------------------
     bind(
         Approval,

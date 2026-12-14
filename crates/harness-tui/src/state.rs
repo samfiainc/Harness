@@ -19,8 +19,8 @@ use harness_runtime::PermissionMode;
 use serde_json::Value;
 
 use crate::{
-    ApprovalModal, ApprovalRequest, Command, Completion, InputState, PromptHistory, Theme,
-    ThemeName, commands, completion,
+    ApprovalModal, ApprovalRequest, Command, Completion, HistorySearch, InputState, PromptHistory,
+    Theme, ThemeName, commands, completion,
 };
 
 /// Bytes of output retained per tool call; the rest is dropped and marked truncated.
@@ -411,6 +411,7 @@ pub struct AppState {
 
     input: InputState,
     history: PromptHistory,
+    history_search: Option<HistorySearch>,
     unsaved_history: Vec<String>,
     queued: VecDeque<String>,
     completion: Option<Completion>,
@@ -464,6 +465,7 @@ impl AppState {
             clock: Duration::ZERO,
             input: InputState::default(),
             history: PromptHistory::default(),
+            history_search: None,
             unsaved_history: Vec::new(),
             queued: VecDeque::new(),
             completion: None,
@@ -1034,6 +1036,54 @@ impl AppState {
         self.input.set(&entry);
         self.completion = None;
         true
+    }
+
+    // --- history search ------------------------------------------------------------
+
+    /// Starts a reverse search through the prompt history (Ctrl+R). The draft is kept
+    /// and comes back if the search is cancelled.
+    pub fn start_history_search(&mut self) {
+        self.history.reset_navigation();
+        self.completion = None;
+        self.history_search = Some(HistorySearch::new(self.input.value()));
+    }
+
+    #[must_use]
+    pub const fn history_search(&self) -> Option<&HistorySearch> {
+        self.history_search.as_ref()
+    }
+
+    /// What the editor shows during a search: the matching prompt, or the draft while
+    /// nothing matches.
+    #[must_use]
+    pub fn history_search_preview(&self) -> Option<&str> {
+        let search = self.history_search.as_ref()?;
+        Some(search.matched(&self.history).unwrap_or(search.draft()))
+    }
+
+    /// Applies an edit or a step to the active search, if there is one.
+    pub fn update_history_search(
+        &mut self,
+        update: impl FnOnce(&mut HistorySearch, &PromptHistory),
+    ) {
+        if let Some(search) = &mut self.history_search {
+            update(search, &self.history);
+        }
+    }
+
+    /// Ends the search and puts the matching prompt in the editor to edit or send. With
+    /// no match the draft stays as it was.
+    pub fn accept_history_search(&mut self) {
+        let Some(search) = self.history_search.take() else { return };
+        if let Some(entry) = search.matched(&self.history).map(str::to_owned) {
+            self.input.set(&entry);
+        }
+        self.refresh_completion();
+    }
+
+    /// Ends the search and leaves the draft untouched.
+    pub fn cancel_history_search(&mut self) {
+        self.history_search = None;
     }
 
     pub fn push_notice(&mut self, level: NoticeLevel, text: impl Into<String>) {

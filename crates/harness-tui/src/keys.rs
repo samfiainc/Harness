@@ -96,6 +96,14 @@ fn paste(state: &mut AppState, pasted: &str) {
     if *state.overlay() != Overlay::None {
         return;
     }
+    if state.history_search().is_some() {
+        state.update_history_search(|search, history| {
+            for character in pasted.chars().take(256) {
+                search.push(character, history);
+            }
+        });
+        return;
+    }
     if !state.input_mut().insert_str(pasted) {
         state
             .push_notice(NoticeLevel::Warning, "the pasted text was truncated: the prompt is full");
@@ -129,6 +137,24 @@ fn dispatch_key(key: KeyEvent, state: &mut AppState, page_height: usize) -> Acti
         }
         state.set_overlay(Overlay::None);
         return Action::None;
+    }
+    // A history search owns the keyboard unless a modal is in front of it.
+    let modal = state.approval().is_some() || *state.overlay() != Overlay::None;
+    if !modal && state.history_search().is_some() {
+        if let Some(action) = find(Context::Search).or_else(|| find(Context::Global)) {
+            return perform(action, key, state, page_height);
+        }
+        if let KeyCode::Char(character) = key.code
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            state.update_history_search(|search, history| search.push(character, history));
+            return Action::None;
+        }
+        // Any other key takes the match and then does what it normally does.
+        state.accept_history_search();
+        state.dismiss_completion();
     }
     if let Some(action) = find(Context::Global) {
         return perform(action, key, state, page_height);
@@ -277,6 +303,28 @@ fn perform(action: KeyAction, key: KeyEvent, state: &mut AppState, page_height: 
         }
         KeyAction::ShowHelp => state.set_overlay(Overlay::Help),
         KeyAction::CycleMode => return Action::CycleMode,
+        KeyAction::SearchHistory => state.start_history_search(),
+
+        // --- history search ---
+        KeyAction::SearchOlder => {
+            state.update_history_search(|search, history| {
+                search.older(history);
+            });
+        }
+        KeyAction::SearchNewer => {
+            state.update_history_search(|search, history| {
+                search.newer(history);
+            });
+        }
+        KeyAction::SearchBackspace => {
+            state.update_history_search(|search, history| search.pop(history));
+        }
+        KeyAction::SearchAccept => {
+            state.accept_history_search();
+            // The match is there to be edited or sent, not completed.
+            state.dismiss_completion();
+        }
+        KeyAction::SearchCancel => state.cancel_history_search(),
         KeyAction::LineStart
         | KeyAction::LineEnd
         | KeyAction::WordLeft
@@ -822,6 +870,88 @@ mod tests {
         assert_eq!(*state.overlay(), Overlay::None);
         key(&mut state, KeyCode::F(1));
         assert_eq!(*state.overlay(), Overlay::Help, "F1 works with a draft");
+    }
+
+    fn searchable() -> AppState {
+        let (_, mut state, _) = setup();
+        state.set_history(PromptHistory::from_entries(
+            ["fix the parser", "run cargo test", "/theme light", "cargo fmt --all"]
+                .map(str::to_owned),
+            10,
+        ));
+        state
+    }
+
+    #[test]
+    fn ctrl_r_searches_history_and_enter_takes_the_match_without_sending() {
+        let mut state = searchable();
+        type_text(&mut state, "draft");
+        assert_eq!(ctrl(&mut state, 'r'), Action::None);
+        assert_eq!(state.history_search_preview(), Some("draft"), "nothing typed yet");
+        type_text(&mut state, "cargo");
+        assert_eq!(state.history_search_preview(), Some("cargo fmt --all"));
+        assert_eq!(state.input().value(), "draft", "the draft is untouched while searching");
+        ctrl(&mut state, 'r');
+        assert_eq!(state.history_search_preview(), Some("run cargo test"));
+        ctrl(&mut state, 'r');
+        assert_eq!(state.history_search_preview(), Some("run cargo test"), "the oldest match");
+        ctrl(&mut state, 's');
+        assert_eq!(state.history_search_preview(), Some("cargo fmt --all"));
+        key(&mut state, KeyCode::Backspace);
+        ctrl(&mut state, 'h');
+        assert_eq!(state.history_search().unwrap().query(), "car");
+
+        assert_eq!(key(&mut state, KeyCode::Enter), Action::None, "Enter does not send");
+        assert!(state.history_search().is_none());
+        assert_eq!(state.input().value(), "cargo fmt --all");
+        assert_eq!(state.run_state(), RunState::Idle);
+        assert_eq!(key(&mut state, KeyCode::Enter), Action::Run("cargo fmt --all".into()));
+    }
+
+    #[test]
+    fn a_history_search_can_be_cancelled_or_left_by_another_key() {
+        for cancel in [
+            (KeyCode::Esc, KeyModifiers::NONE),
+            (KeyCode::Char('g'), KeyModifiers::CONTROL),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            let mut state = searchable();
+            type_text(&mut state, "draft");
+            ctrl(&mut state, 'r');
+            type_text(&mut state, "parser");
+            assert_eq!(press(&mut state, cancel.0, cancel.1), Action::None, "{cancel:?}");
+            assert!(state.history_search().is_none());
+            assert_eq!(state.input().value(), "draft", "cancelling keeps the draft");
+            assert!(!state.escape_armed(), "the Esc that cancels does not arm a clear");
+        }
+
+        // A failed search keeps the draft even when accepted.
+        let mut state = searchable();
+        type_text(&mut state, "draft");
+        ctrl(&mut state, 'r');
+        type_text(&mut state, "zzz");
+        assert!(state.history_search().unwrap().is_failing());
+        key(&mut state, KeyCode::Tab);
+        assert_eq!(state.input().value(), "draft");
+
+        // An editing key accepts the match and then applies: here, End then typing.
+        ctrl(&mut state, 'r');
+        type_text(&mut state, "theme");
+        ctrl(&mut state, 'a');
+        assert!(state.history_search().is_none());
+        assert_eq!((state.input().value(), state.input().cursor()), ("/theme light", 0));
+        assert!(state.completion().is_none(), "a recalled command is not re-completed");
+
+        // Scrolling keys work without leaving the search; pastes extend the query.
+        ctrl(&mut state, 'r');
+        state.scroll_mut().set_max_offset(50);
+        key(&mut state, KeyCode::PageUp);
+        assert!(state.history_search().is_some() && !state.scroll().is_following());
+        handle_event(TerminalEvent::Paste("fmt".into()), &mut state, &TranscriptView::new());
+        assert_eq!(state.history_search_preview(), Some("cargo fmt --all"));
+        assert_eq!(state.input().value(), "/theme light");
+        assert_eq!(ctrl(&mut state, 'l'), Action::Redraw);
+        assert!(state.history_search().is_some());
     }
 
     #[test]

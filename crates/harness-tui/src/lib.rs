@@ -49,7 +49,7 @@ pub use completion::{
 };
 pub use gitinfo::current_branch;
 pub use history::{
-    DEFAULT_HISTORY_LIMIT, HISTORY_FILE_NAME, MAX_HISTORY_ENTRY_BYTES, PromptHistory,
+    DEFAULT_HISTORY_LIMIT, HISTORY_FILE_NAME, HistorySearch, MAX_HISTORY_ENTRY_BYTES, PromptHistory,
 };
 pub use input::{InputState, MAX_INPUT_BYTES};
 pub use state::{

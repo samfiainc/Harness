@@ -40,7 +40,13 @@ pub fn draw(
     let theme = state.theme().clone();
     let bordered = area.height >= 8 && area.width >= 20;
     let text_width = usize::from(area.width).saturating_sub(if bordered { 4 } else { 2 }).max(1);
-    let layout = layout_input(state.input(), text_width);
+    // During a history search the editor previews the match instead of the draft.
+    let preview = state.history_search_preview().map(|preview| {
+        let mut shown = InputState::default();
+        shown.set(preview);
+        shown
+    });
+    let layout = layout_input(preview.as_ref().unwrap_or(state.input()), text_width);
     let max_rows = MAX_INPUT_ROWS.min(usize::from(area.height) / 3).max(1);
     let input_height = if bordered { layout.rows.len().min(max_rows) as u16 + 2 } else { 1 };
     let status_height = u16::from(area.height >= 4);
@@ -284,9 +290,24 @@ fn draw_input(
     if area.height == 0 || area.width == 0 {
         return None;
     }
+    let search = state.history_search().map(|search| {
+        let label = if search.is_failing() { "no match for: " } else { "search history: " };
+        // The cursor sits after the query, so its tail must stay visible.
+        let room = usize::from(area.width).saturating_sub(display_width(label) + 6);
+        (label, text::truncate_start(&text::sanitize(search.query()), room))
+    });
+    let mut search_cursor = None;
     let inner = if bordered {
         let activity = match state.run_state() {
             _ if state.approval().is_some() => " waiting for your approval ".to_owned(),
+            _ if search.is_some() => {
+                let (label, query) = search.as_ref().map_or(("", ""), |(l, q)| (l, q.as_str()));
+                search_cursor = Some(Position::new(
+                    area.x + 2 + (display_width(label) + display_width(query)) as u16,
+                    area.y,
+                ));
+                format!(" {label}{query} ")
+            }
             RunState::Running => format!(
                 " {} working · {} · esc to interrupt ",
                 spinner(state),
@@ -298,6 +319,7 @@ fn draw_input(
             RunState::Idle => String::new(),
         };
         let hint = match state.run_state() {
+            _ if search.is_some() => " enter use · ctrl+r older · ctrl+s newer · esc cancel ",
             _ if state.escape_armed() => " esc again to clear ",
             RunState::Idle => " enter send · shift+enter newline · / commands · @ files ",
             RunState::Running | RunState::Cancelling => " enter queues a follow-up ",
@@ -324,7 +346,31 @@ fn draw_input(
     let visible = usize::from(inner.height);
     let (cursor_row, cursor_column) = layout.cursor;
     let scroll = cursor_row.saturating_sub(visible - 1);
-    let lines: Vec<Line<'static>> = if state.input().is_empty() {
+    let shown_empty = layout.rows.iter().all(String::is_empty);
+    let lines: Vec<Line<'static>> = if let (Some((label, query)), false) = (&search, bordered) {
+        // No border to carry the search line: it takes the editor's row.
+        let room = usize::from(inner.width).saturating_sub(display_width(label));
+        let query = text::truncate_start(query, room.saturating_sub(1));
+        search_cursor = Some(Position::new(
+            inner.x + (display_width(label) + display_width(&query)) as u16,
+            inner.y,
+        ));
+        vec![Line::from(vec![
+            Span::styled(text::truncate(label, usize::from(inner.width)), theme.dim),
+            Span::styled(query, theme.text),
+        ])]
+    } else if shown_empty && search.is_some() {
+        vec![Line::from(vec![
+            Span::styled("❯ ", theme.user),
+            Span::styled(
+                text::truncate(
+                    "type to search your prompts",
+                    usize::from(inner.width).saturating_sub(2),
+                ),
+                theme.dim,
+            ),
+        ])]
+    } else if state.input().is_empty() && search.is_none() {
         vec![Line::from(vec![
             Span::styled("❯ ", theme.user),
             Span::styled(
@@ -349,6 +395,9 @@ fn draw_input(
             .collect()
     };
     frame.render_widget(Paragraph::new(lines), inner);
+    if search.is_some() {
+        return search_cursor.filter(|position| area.contains(*position));
+    }
     let column = (cursor_column + 2).min(usize::from(inner.width).saturating_sub(1));
     Some(Position::new(inner.x + column as u16, inner.y + (cursor_row - scroll) as u16))
 }
@@ -1013,6 +1062,49 @@ mod tests {
                 screen(&mut state, width, height);
             }
         }
+    }
+
+    #[test]
+    fn a_history_search_previews_the_match_and_keeps_the_cursor_on_the_query() {
+        let (_, mut state) = state();
+        state.set_history(crate::PromptHistory::from_entries(
+            ["first line\nsecond line".to_owned(), "cargo test".to_owned()],
+            10,
+        ));
+        type_text(&mut state, "my draft");
+        state.start_history_search();
+        let (rows, cursor) = render(&mut state, 70, 16);
+        assert!(rows[12].starts_with("╭ search history:  ─"), "{rows:#?}");
+        assert!(rows[13].contains("❯ my draft"), "the draft shows until something matches");
+        assert!(rows[14].contains("enter use · ctrl+r older · ctrl+s newer · esc cancel"));
+        assert_eq!(cursor, Some(Position::new(2 + 16, 12)));
+
+        state.update_history_search(|search, history| {
+            for character in "line".chars() {
+                search.push(character, history);
+            }
+        });
+        let (rows, cursor) = render(&mut state, 70, 16);
+        assert!(rows[11].starts_with("╭ search history: line ─"), "{rows:#?}");
+        assert!(rows[12].contains("❯ first line") && rows[13].contains("  second line"));
+        assert_eq!(cursor, Some(Position::new(2 + 16 + 4, 11)));
+
+        state.update_history_search(|search, history| search.push('!', history));
+        let rows = screen(&mut state, 70, 16);
+        assert!(rows[12].starts_with("╭ no match for: line! ─"), "{rows:#?}");
+        assert!(rows[13].contains("❯ my draft"));
+
+        // Without room for a border the search line takes the editor's row.
+        let (rows, cursor) = render(&mut state, 30, 5);
+        assert_eq!(rows[3], "no match for: line!");
+        assert_eq!(cursor, Some(Position::new(19, 3)));
+        for width in 0..40 {
+            for height in 0..12 {
+                screen(&mut state, width, height);
+            }
+        }
+        state.cancel_history_search();
+        assert!(screen(&mut state, 70, 16)[13].contains("❯ my draft"));
     }
 
     #[test]
