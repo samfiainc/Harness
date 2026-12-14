@@ -56,6 +56,8 @@ pub enum Command {
     },
     /// Check local workspace, storage, and provider configuration.
     Doctor,
+    /// List the models in the built-in catalog.
+    Models,
 }
 
 /// Options shared by every command that drives the agent.
@@ -65,8 +67,8 @@ pub struct AgentArgs {
     /// or a bare model name together with --provider.
     #[arg(long, short = 'm', env = "HARNESS_MODEL")]
     pub model: Option<String>,
-    /// Model provider: anthropic, openai, openai-responses, gemini, ollama, or mock.
-    /// Detected from the configured API keys when omitted.
+    /// Model provider, e.g. anthropic, openai, gemini, openrouter, ollama, or mock
+    /// (`harness doctor` lists all). Detected from the configured API keys when omitted.
     #[arg(long, env = "HARNESS_PROVIDER")]
     pub provider: Option<String>,
     /// How much the agent may do without asking: plan, ask, accept-edits, or auto.

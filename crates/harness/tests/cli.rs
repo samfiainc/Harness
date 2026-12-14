@@ -164,9 +164,11 @@ fn continue_resumes_the_latest_session_for_the_workspace() {
 #[test]
 fn failures_exit_nonzero_with_actionable_messages() {
     let sandbox = Sandbox::new();
-    let cases: [(&[&str], &str); 5] = [
+    let cases: [(&[&str], &str); 7] = [
         (&["run", "hi"], "no model provider is configured"),
-        (&["run", "hi", "--provider", "openai"], "needs a model"),
+        (&["run", "hi", "--provider", "ollama"], "needs a model"),
+        (&["run", "hi", "--provider", "openai"], "set OPENAI_API_KEY"),
+        (&["run", "hi", "--model", "nonsense-model"], "not in the model catalog"),
         (&["run", "  ", "--provider", "mock"], "the prompt is empty"),
         (&["run", "hi", "--provider", "mock", "--allow", "bash("], "invalid permission rule"),
         (&["chat"], "no model provider is configured"),
@@ -192,9 +194,15 @@ fn doctor_reports_provider_configuration_as_json() {
     let providers = report["providers"].as_array().unwrap();
     let anthropic = providers.iter().find(|provider| provider["name"] == "anthropic").unwrap();
     assert_eq!(anthropic["configured"], false);
-    assert_eq!(anthropic["key_variable"], "ANTHROPIC_API_KEY");
-    let mock = providers.iter().find(|provider| provider["name"] == "mock").unwrap();
-    assert_eq!(mock["configured"], true);
+    assert_eq!(anthropic["api_key_vars"][0], "ANTHROPIC_API_KEY");
+    assert!(anthropic["problem"].as_str().unwrap().contains("ANTHROPIC_API_KEY"));
+    assert!(providers.iter().any(|provider| provider["name"] == "openrouter"));
+
+    let models = sandbox.harness(None, &["--json", "models"]);
+    let models: Value = serde_json::from_str(&stdout(&models)).unwrap();
+    let specs: Vec<&str> =
+        models.as_array().unwrap().iter().filter_map(|model| model["spec"].as_str()).collect();
+    assert!(specs.contains(&"anthropic/claude-fable-5-2"), "{specs:?}");
     assert!(Path::new(report["workspace"].as_str().unwrap()).is_absolute());
 }
 

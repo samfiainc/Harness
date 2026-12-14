@@ -62,6 +62,7 @@ async fn execute(cli: Cli) -> Result<()> {
             manage::rollback(workspace, &data_dir, checkpoint, force, cli.json).await
         }
         Command::Doctor => manage::doctor(workspace, &data_dir, cli.json).await,
+        Command::Models => manage::models(cli.json),
     }
 }
 
@@ -75,7 +76,7 @@ async fn run(
     let app = App::build(workspace, data_dir, &args.agent, as_json).await?;
     let mut session = app.open_session(&args.agent).await?;
     let session_id = session.id;
-    let mut renderer = (!as_json).then(|| Renderer::new(app.style));
+    let mut renderer = (!as_json).then(|| Renderer::new(app.style, app.selection.pricing));
     if !as_json {
         eprintln!(
             "{}",
