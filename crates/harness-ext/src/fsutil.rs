@@ -1,7 +1,5 @@
 //! Bounded, symlink-aware filesystem helpers shared by every loader.
 
-#![allow(dead_code, reason = "consumed by the loaders added in following commits")]
-
 use std::{
     fs,
     io::{self, Read},
@@ -85,8 +83,23 @@ pub(crate) fn confine(root: &Path, base: &Path, relative: &str) -> Result<PathBu
     {
         return Err(ConfineError::Outside);
     }
+    // Lexical escapes are refused without consulting the filesystem, so the
+    // answer never reveals whether an outside path exists.
+    let mut lexical = base.to_path_buf();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            Component::Normal(part) => lexical.push(part),
+            Component::CurDir | Component::Prefix(_) | Component::RootDir => {}
+        }
+        if !lexical.starts_with(root) {
+            return Err(ConfineError::Outside);
+        }
+    }
     let root = fs::canonicalize(root).map_err(ConfineError::Io)?;
-    let candidate = fs::canonicalize(base.join(path)).map_err(|error| {
+    let candidate = fs::canonicalize(&lexical).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             ConfineError::NotFound
         } else {
@@ -186,6 +199,11 @@ mod tests {
         fs::write(temp.path().join("secret"), "").unwrap();
         assert!(confine(&root, &root.join("sub"), "../ok.md").is_ok());
         assert!(matches!(confine(&root, &root, "../secret"), Err(ConfineError::Outside)));
+        assert!(matches!(confine(&root, &root, "../absent"), Err(ConfineError::Outside)));
+        assert!(matches!(
+            confine(&root, &root, "sub/../../root/ok.md"),
+            Err(ConfineError::Outside)
+        ));
         assert!(matches!(confine(&root, &root, "/etc/passwd"), Err(ConfineError::Outside)));
         assert!(matches!(confine(&root, &root, "nope.md"), Err(ConfineError::NotFound)));
         assert!(matches!(confine(&root, &root, ""), Err(ConfineError::Outside)));

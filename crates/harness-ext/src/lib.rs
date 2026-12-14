@@ -8,11 +8,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod commands;
 mod diagnostic;
 pub mod frontmatter;
 mod fsutil;
 mod loader;
 pub mod skills;
 
+pub use commands::{
+    AttachedFile, Command, CommandCatalog, CommandError, ExpandedCommand, parse_invocation,
+};
 pub use diagnostic::{Diagnostic, Scope, Severity};
 pub use skills::{LoadedSkill, Skill, SkillCatalog, SkillError, SkillTool};
