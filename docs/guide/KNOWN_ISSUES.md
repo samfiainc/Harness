@@ -247,3 +247,59 @@ I/O failed for mcp__demo__add: `a` and `b` must both be numbers
 ```
 
 Reproduce with the walkthrough in [`examples/mcp`](../../examples/mcp/README.md).
+
+## `delete_file` and `move_file` are not checkpointed
+
+The README says "Every run records the original contents of each file before the first time it changes it" and that `/undo` or `harness rollback` restores them. Files removed by the `delete_file` tool or moved by the `move_file` tool are not recorded, so rollback does not bring them back. (Deletions and moves made through `apply_patch` are recorded and restored correctly.)
+
+```sh
+echo keep > keep.txt; mkdir -p d; echo a > d/a.txt
+cat > "$DEMO/script.json" <<'EOF'
+[{"tool_calls":[{"name":"delete_file","arguments":{"path":"keep.txt"}}]},
+ {"tool_calls":[{"name":"move_file","arguments":{"source":"d/a.txt","destination":"d/b.txt"}}]},
+ {"text":"done"}]
+EOF
+HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness --json run go --provider mock --mode auto < /dev/null > "$DEMO/report.json"
+harness checkpoints
+harness rollback "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint_id"])' "$DEMO/report.json")"
+ls keep.txt d
+```
+
+```text
+run_75eb2c05912a41ec916f387f0d4735a0	0 files	2026-12-14 05:27:34
+Checkpoint run_75eb2c05912a41ec916f387f0d4735a0 contains no file changes.
+ls: keep.txt: No such file or directory
+d:
+b.txt
+```
+
+Expected: `keep.txt` restored and `d/b.txt` moved back to `d/a.txt`.
+
+Workaround: none inside Harness; rely on git for deletions and moves. `--deny delete_file --deny move_file` pushes the model towards `apply_patch`, whose deletions and moves are covered.
+
+## `harness verify` cannot detect a consistent rewrite
+
+The README says a session can be verified "it has not been tampered with". `verify` checks that the event log is internally consistent and agrees with the snapshot. It has no stored reference to compare against, so editing the same text in both `events.jsonl` and `session.json` yields `result valid` with a different `hash`.
+
+```sh
+echo "the launch code is 0000" > notes.txt
+cat > "$DEMO/script.json" <<'EOF'
+[{"tool_calls":[{"name":"read_file","arguments":{"path":"notes.txt"}}]},{"text":"Read it."}]
+EOF
+HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness --json run "read notes" --provider mock < /dev/null > "$DEMO/report.json"
+ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["session_id"])' "$DEMO/report.json")
+harness verify "$ID" | tail -2
+DIR="$HARNESS_DATA_DIR/sessions/$(echo "$ID" | tr -d -)"
+for f in events.jsonl session.json; do
+  sed 's/launch code is 0000/launch code is 1111/' "$DIR/$f" > "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f"
+done
+harness verify "$ID" | tail -2      # a different hash, and still `result    valid`
+```
+
+This is a limit of the design rather than a defect in the check, but the wording oversells it. To detect such a change, record `transcript_hash` somewhere else when the session ends; see [sessions](sessions.md#tamper-detection-demonstrated).
+
+Related: a session whose process was killed mid-run keeps reporting `MissingTerminal` and `MissingToolResult` from `verify` after it has been resumed and repaired, because recovery repairs the snapshot without appending a terminal event for the dead run.
+
+## `harness serve` silently ignores `--resume` and `--continue`
+
+`harness serve --help` lists `-r/--resume` and `-c/--continue` because the agent options are shared by every command. `serve` never opens a session itself, so the flags have no effect and no warning is printed.
