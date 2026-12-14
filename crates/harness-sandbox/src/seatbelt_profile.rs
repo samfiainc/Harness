@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::SandboxError;
 use crate::network::{HostRule, NetworkPolicy};
-use crate::policy::SandboxPolicy;
+use crate::policy::{SandboxPolicy, TmpDirPolicy};
 
 /// Backend name used in errors.
 pub(crate) const SEATBELT: &str = "seatbelt";
@@ -133,6 +133,14 @@ pub fn build_profile(policy: &SandboxPolicy, tmp_dirs: &[PathBuf]) -> Result<Str
             }
             profile.push_str(")\n");
         }
+    }
+
+    if policy.tmp == TmpDirPolicy::Shared {
+        // Lets libSystem locate the per-user temporary directory (`confstr`), which Apple's
+        // toolchain shims use for their caches. It is deliberately absent otherwise: once the
+        // helper is reachable, sandboxed processes have `TMPDIR` rewritten to that shared
+        // directory, which would defeat a private one.
+        profile.push_str("(allow mach-lookup (global-name \"com.apple.bsd.dirhelper\"))\n");
     }
 
     let protected = policy.protected_paths();
@@ -332,6 +340,15 @@ mod tests {
             rules(&profile),
             "(allow file-read*)\n(allow file-write* (subpath \"/private/tmp/t\"))\n"
         );
+    }
+
+    #[test]
+    fn the_directory_helper_is_reachable_only_with_a_shared_tmp() {
+        let private = build_profile(&SandboxPolicy::read_only(), &[]).unwrap();
+        assert!(!private.contains("com.apple.bsd.dirhelper"));
+        let policy = SandboxPolicy { tmp: TmpDirPolicy::Shared, ..SandboxPolicy::read_only() };
+        let shared = build_profile(&policy, &[PathBuf::from("/private/tmp")]).unwrap();
+        assert!(shared.contains("(allow mach-lookup (global-name \"com.apple.bsd.dirhelper\"))\n"));
     }
 
     #[test]
