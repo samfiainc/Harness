@@ -530,7 +530,12 @@ impl PendingToolCall {
 }
 
 /// Converts provider usage into Harness usage, whose categories are disjoint:
-/// `input_tokens` excludes the tokens also counted as cache reads.
+/// `input_tokens` excludes the tokens also counted as cache reads or writes.
+///
+/// OpenAI's `prompt_tokens` is the whole prompt. `prompt_tokens_details`
+/// breaks out `cached_tokens` and, on models that bill cache writes,
+/// `cache_write_tokens`; the two do not overlap.
+/// <https://developers.openai.com/api/docs/guides/prompt-caching>
 fn parse_usage(value: &Value) -> Usage {
     let prompt_tokens = value.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
     let cache_read_tokens = value
@@ -540,11 +545,16 @@ fn parse_usage(value: &Value) -> Usage {
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .min(prompt_tokens);
+    let cache_write_tokens = value
+        .pointer("/prompt_tokens_details/cache_write_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(prompt_tokens - cache_read_tokens);
     Usage {
-        input_tokens: prompt_tokens - cache_read_tokens,
+        input_tokens: prompt_tokens - cache_read_tokens - cache_write_tokens,
         output_tokens: value.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
         cache_read_tokens,
-        cache_write_tokens: 0,
+        cache_write_tokens,
     }
 }
 
@@ -610,6 +620,42 @@ fn api_error(
         ProviderError::new(kind, format!("{provider} HTTP {}: {message}", status.as_u16()));
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn cache_reads_and_writes_are_subtracted_from_the_prompt() {
+        let usage = parse_usage(&json!({
+            "prompt_tokens": 12_000,
+            "completion_tokens": 40,
+            "prompt_tokens_details": {"cached_tokens": 4_000, "cache_write_tokens": 7_000},
+        }));
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 1_000,
+                output_tokens: 40,
+                cache_read_tokens: 4_000,
+                cache_write_tokens: 7_000,
+            }
+        );
+        assert_eq!(usage.prompt_tokens(), 12_000);
+    }
+
+    #[test]
+    fn inconsistent_cache_counts_never_underflow() {
+        let usage = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 90, "cache_write_tokens": 50},
+        }));
+        assert_eq!(usage.cache_read_tokens, 90);
+        assert_eq!(usage.cache_write_tokens, 10);
+        assert_eq!(usage.input_tokens, 0);
+        assert_eq!(parse_usage(&json!({})), Usage::default());
+    }
 }
 
 #[cfg(test)]

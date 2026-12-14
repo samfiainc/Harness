@@ -600,7 +600,11 @@ fn responses_stream(
 }
 
 /// Converts provider usage into Harness usage, whose categories are disjoint:
-/// `input_tokens` excludes the tokens also counted as cache reads.
+/// `input_tokens` excludes the tokens also counted as cache reads or writes.
+///
+/// `usage.input_tokens` is the whole prompt; `input_tokens_details` breaks
+/// out `cached_tokens` and `cache_write_tokens`, which do not overlap.
+/// <https://developers.openai.com/api/docs/guides/prompt-caching>
 fn parse_usage(value: &Value) -> Usage {
     let prompt_tokens = value.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
     let cache_read_tokens = value
@@ -608,11 +612,16 @@ fn parse_usage(value: &Value) -> Usage {
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .min(prompt_tokens);
+    let cache_write_tokens = value
+        .pointer("/input_tokens_details/cache_write_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(prompt_tokens - cache_read_tokens);
     Usage {
-        input_tokens: prompt_tokens - cache_read_tokens,
+        input_tokens: prompt_tokens - cache_read_tokens - cache_write_tokens,
         output_tokens: value.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
         cache_read_tokens,
-        cache_write_tokens: 0,
+        cache_write_tokens,
     }
 }
 
@@ -639,6 +648,35 @@ fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> P
     );
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn cache_reads_and_writes_are_subtracted_from_the_prompt() {
+        // The worked example from the prompt-caching guide.
+        let usage = parse_usage(&json!({
+            "input_tokens": 12_000,
+            "output_tokens": 300,
+            "input_tokens_details": {"cached_tokens": 4_000, "cache_write_tokens": 7_000},
+        }));
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 1_000,
+                output_tokens: 300,
+                cache_read_tokens: 4_000,
+                cache_write_tokens: 7_000,
+            }
+        );
+        let odd = parse_usage(&json!({
+            "input_tokens": 10,
+            "input_tokens_details": {"cached_tokens": 50, "cache_write_tokens": 50},
+        }));
+        assert_eq!((odd.input_tokens, odd.cache_read_tokens, odd.cache_write_tokens), (0, 10, 0));
+    }
 }
 
 #[cfg(test)]
