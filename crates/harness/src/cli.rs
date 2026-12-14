@@ -121,6 +121,13 @@ pub struct AgentArgs {
     /// Disable the automatic per-run file checkpoint.
     #[arg(long)]
     pub no_checkpoint: bool,
+    /// Size of the model's context window in tokens, for models the built-in
+    /// catalog does not know.
+    #[arg(long, value_name = "TOKENS")]
+    pub context_window: Option<u64>,
+    /// Never prune or summarise the conversation; fail when it no longer fits.
+    #[arg(long)]
+    pub no_compaction: bool,
     /// Do not offer the model sub-agents to delegate to.
     #[arg(long)]
     pub no_subagents: bool,

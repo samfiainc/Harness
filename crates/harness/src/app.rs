@@ -10,8 +10,8 @@ use harness_core::{RuntimeConfig, Session};
 use harness_ext::CommandCatalog;
 use harness_provider::ProviderRegistry;
 use harness_runtime::{
-    Agent, FileSessionStore, PermissionMode, Permissions, RuleAction, RunOptions, RunReport,
-    RuntimeError, SessionStore, Steering, builtin_subagents,
+    Agent, ContextSettings, FileSessionStore, PermissionMode, Permissions, RuleAction, RunOptions,
+    RunReport, RuntimeError, SessionStore, Steering, builtin_subagents,
 };
 use harness_tools::{Workspace, standard_registry};
 use tokio::{signal, sync::broadcast::error::RecvError};
@@ -26,6 +26,10 @@ use crate::{
     provider::{self, ModelSelection},
     render::{EventSink, Style},
 };
+
+/// Context window assumed for models the catalog does not list. If the real
+/// window is smaller, the provider's overflow error triggers compaction.
+const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 
 /// How many recent sessions `--continue` inspects for a workspace match.
 const CONTINUE_SEARCH_LIMIT: usize = 200;
@@ -88,6 +92,7 @@ impl App {
         if let Some(max_output_tokens) = args.max_output_tokens {
             config.max_output_tokens = max_output_tokens;
         }
+        let max_output_tokens = u64::from(config.max_output_tokens);
 
         let input = Arc::new(Input::spawn());
         let approvals =
@@ -133,6 +138,13 @@ impl App {
         }
         if !args.no_checkpoint {
             agent = agent.with_checkpoint_root(data_dir.join("checkpoints"));
+        }
+        if !args.no_compaction {
+            let window = args
+                .context_window
+                .or(selection.context_window.map(u64::from))
+                .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+            agent = agent.with_context(ContextSettings::for_window(window, max_output_tokens));
         }
         if !args.no_subagents {
             agent = agent.with_subagents(if subagents.is_empty() {
