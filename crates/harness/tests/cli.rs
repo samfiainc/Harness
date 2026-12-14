@@ -164,7 +164,7 @@ fn continue_resumes_the_latest_session_for_the_workspace() {
 #[test]
 fn failures_exit_nonzero_with_actionable_messages() {
     let sandbox = Sandbox::new();
-    let cases: [(&[&str], &str); 9] = [
+    let cases: [(&[&str], &str); 11] = [
         (&["run", "hi"], "no model provider is configured"),
         (&["run", "hi", "--provider", "ollama"], "needs a model"),
         (&["run", "hi", "--provider", "openai"], "set OPENAI_API_KEY"),
@@ -174,6 +174,8 @@ fn failures_exit_nonzero_with_actionable_messages() {
         (&["chat"], "no model provider is configured"),
         (&["tui", "--provider", "mock"], "the terminal UI needs a terminal"),
         (&[], "the terminal UI needs a terminal"),
+        (&["serve", "--provider", "mock", "-c"], "do not apply to `harness serve`"),
+        (&["serve", "--provider", "mock", "--resume", "abc"], "do not apply to `harness serve`"),
     ];
     for (arguments, expected) in cases {
         let output = sandbox.harness(None, arguments);
@@ -367,7 +369,7 @@ fn stream_json_emits_one_event_per_line_and_a_final_result() {
 }
 
 #[test]
-fn a_run_that_stops_at_its_step_limit_exits_with_status_two() {
+fn a_run_that_stops_at_its_step_limit_exits_with_status_three() {
     let sandbox = Sandbox::new();
     std::fs::write(sandbox.path("a.txt"), "hello").unwrap();
     let script = json!([
@@ -378,9 +380,12 @@ fn a_run_that_stops_at_its_step_limit_exits_with_status_two() {
         Some(&script),
         &["--json", "run", "read it", "--provider", "mock", "--max-steps", "1"],
     );
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let report: Value = serde_json::from_str(&stdout(&output)).unwrap();
     assert_eq!(report["finish_reason"], "max_steps");
+
+    // Usage errors keep the parser's status 2, so the two cannot be confused.
+    assert_eq!(sandbox.harness(None, &["run", "--bogus"]).status.code(), Some(2));
 }
 
 #[test]
