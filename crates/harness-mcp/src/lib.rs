@@ -8,6 +8,7 @@
 
 mod client;
 mod config;
+mod config_file;
 mod error;
 mod expand;
 mod protocol;
@@ -15,6 +16,12 @@ mod tool;
 
 pub use client::McpClient;
 pub use config::McpConfig;
+pub use config_file::{
+    ConfigIssue, ConfigScope, ConfigSource, DEFAULT_REQUEST_TIMEOUT, DEFAULT_STARTUP_TIMEOUT,
+    MAX_CONFIG_FILE_BYTES, MAX_SERVER_NAME_BYTES, MAX_SERVERS_PER_FILE, McpConfigLocations,
+    McpServerConfig, McpServers, McpTransportConfig, ToolFilter, load_mcp_config, parse_mcp_config,
+    validate_server_name,
+};
 pub use error::McpError;
 pub use expand::{EnvLookup, ExpandError, ProcessEnv, expand_env};
 pub use protocol::{
