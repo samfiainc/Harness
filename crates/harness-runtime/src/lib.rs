@@ -14,6 +14,7 @@ pub use error::RuntimeError;
 pub use file_store::FileSessionStore;
 pub use isolation::{
     BaseRevision, IntegrationPlan, IsolationError, OwnedPath, WorktreePlan, WriterSpec,
+    create_writer_worktree, plan_git_integration,
 };
 pub use memory_store::MemoryStore;
 pub use store::{SessionStore, SessionSummary, StoreError};

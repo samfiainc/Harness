@@ -1,7 +1,9 @@
 use std::{
     collections::BTreeSet,
+    ffi::OsStr,
     fmt,
     path::{Component, Path, PathBuf},
+    process::{Command, Output},
 };
 
 use thiserror::Error;
@@ -19,6 +21,27 @@ impl BaseRevision {
             return Err(IsolationError::InvalidBaseRevision(revision));
         }
         Ok(Self(revision.to_ascii_lowercase()))
+    }
+
+    /// Resolves a revision to a commit without invoking a shell.
+    pub fn resolve(repository: &Path, revision: &str) -> Result<Self, IsolationError> {
+        let commit = format!("{revision}^{{commit}}");
+        let output = run_git(
+            repository,
+            "rev-parse",
+            &[
+                OsStr::new("rev-parse"),
+                OsStr::new("--verify"),
+                OsStr::new("--end-of-options"),
+                OsStr::new(&commit),
+            ],
+        )?;
+        Self::new(String::from_utf8_lossy(&output.stdout).trim())
+    }
+
+    /// Records the repository's current `HEAD` commit.
+    pub fn head(repository: &Path) -> Result<Self, IsolationError> {
+        Self::resolve(repository, "HEAD")
     }
 
     #[must_use]
@@ -69,7 +92,10 @@ impl OwnedPath {
     }
 
     fn overlaps(&self, other: &Self) -> bool {
-        self.0.starts_with(&other.0) || other.0.starts_with(&self.0)
+        self.0 == Path::new(".")
+            || other.0 == Path::new(".")
+            || self.0.starts_with(&other.0)
+            || other.0.starts_with(&self.0)
     }
 }
 
@@ -258,6 +284,8 @@ pub enum IsolationError {
     MissingOwnership { writer: String },
     #[error("duplicate writer `{0}`")]
     DuplicateWriter(String),
+    #[error("unknown writer `{0}`")]
+    UnknownWriter(String),
     #[error("writers `{first}` and `{second}` cannot share worktree `{path}`")]
     DuplicateWorktree { first: String, second: String, path: PathBuf },
     #[error(
@@ -272,6 +300,70 @@ pub enum IsolationError {
         "writer `{writer}` is stale: based on {base_revision}, but integration target is {target_revision}"
     )]
     StaleWriter { writer: String, base_revision: BaseRevision, target_revision: BaseRevision },
+    #[error("git {operation} failed for `{repository}`: {message}")]
+    Git { operation: &'static str, repository: PathBuf, message: String },
+}
+
+/// Creates one writer branch and worktree at the plan's recorded base commit.
+///
+/// The writer ID determines the branch name. Git rejects an existing branch or worktree
+/// path, so this operation never reuses or resets an existing writer checkout.
+pub fn create_writer_worktree(
+    repository: &Path,
+    plan: &WorktreePlan,
+    writer_id: &str,
+) -> Result<PathBuf, IsolationError> {
+    let writer =
+        plan.writer(writer_id).ok_or_else(|| IsolationError::UnknownWriter(writer_id.into()))?;
+    let branch = writer.branch_name();
+    run_git(
+        repository,
+        "worktree add",
+        &[
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("-b"),
+            OsStr::new(&branch),
+            OsStr::new("--"),
+            writer.worktree_path.as_os_str(),
+            OsStr::new(plan.base_revision.as_str()),
+        ],
+    )?;
+    Ok(writer.worktree_path.clone())
+}
+
+/// Reads the integration target and rejects the plan if any writer is stale.
+pub fn plan_git_integration(
+    repository: &Path,
+    plan: &WorktreePlan,
+) -> Result<IntegrationPlan, IsolationError> {
+    plan.integration_at(BaseRevision::head(repository)?)
+}
+
+fn run_git(
+    repository: &Path,
+    operation: &'static str,
+    args: &[&OsStr],
+) -> Result<Output, IsolationError> {
+    let output =
+        Command::new("git").arg("-C").arg(repository).args(args).output().map_err(|error| {
+            IsolationError::Git {
+                operation,
+                repository: repository.to_path_buf(),
+                message: error.to_string(),
+            }
+        })?;
+    if output.status.success() {
+        return Ok(output);
+    }
+
+    let details = if output.stderr.is_empty() { &output.stdout } else { &output.stderr };
+    let message = String::from_utf8_lossy(details).trim().to_owned();
+    Err(IsolationError::Git {
+        operation,
+        repository: repository.to_path_buf(),
+        message: if message.is_empty() { output.status.to_string() } else { message },
+    })
 }
 
 fn valid_writer_id(id: &str) -> bool {
@@ -348,6 +440,10 @@ fn integration_order(writers: &[WriterSpec]) -> Result<Vec<String>, IsolationErr
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use tempfile::{TempDir, tempdir};
+
     use super::*;
 
     fn revision(byte: char) -> BaseRevision {
@@ -358,6 +454,38 @@ mod tests {
         WriterSpec::new(id, format!("/worktrees/{id}"), [path]).unwrap()
     }
 
+    fn git(repository: &Path, args: &[&str]) -> String {
+        let output = Command::new("git").arg("-C").arg(repository).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn commit_file(repository: &Path, name: &str, contents: &str, message: &str) {
+        let path = repository.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+        git(repository, &["add", "--", name]);
+        git(repository, &["commit", "--quiet", "-m", message]);
+    }
+
+    fn repository() -> (TempDir, PathBuf, BaseRevision) {
+        let temp = tempdir().unwrap();
+        let repository = temp.path().join("repo");
+        fs::create_dir(&repository).unwrap();
+        git(&repository, &["init", "--quiet"]);
+        git(&repository, &["config", "user.name", "Harness Tests"]);
+        git(&repository, &["config", "user.email", "harness@example.invalid"]);
+        commit_file(&repository, "README.md", "base\n", "base");
+        let base = BaseRevision::head(&repository).unwrap();
+        (temp, repository, base)
+    }
+
     #[test]
     fn owned_paths_are_normalized_and_overlap_by_component() {
         let source = OwnedPath::new("src/./runtime").unwrap();
@@ -365,7 +493,9 @@ mod tests {
         assert!(source.overlaps(&OwnedPath::new("src").unwrap()));
         assert!(source.overlaps(&OwnedPath::new("src/runtime/file.rs").unwrap()));
         assert!(!source.overlaps(&OwnedPath::new("src/runtime-other").unwrap()));
-        assert_eq!(OwnedPath::new(".").unwrap().as_path(), Path::new("."));
+        let root = OwnedPath::new(".").unwrap();
+        assert_eq!(root.as_path(), Path::new("."));
+        assert!(root.overlaps(&source));
     }
 
     #[test]
@@ -493,5 +623,64 @@ mod tests {
         }
         assert_eq!(BaseRevision::new("A".repeat(40)).unwrap().as_str(), "a".repeat(40));
         BaseRevision::new("0123456789abcdef".repeat(4)).unwrap();
+    }
+
+    #[test]
+    fn git_resolves_commits_and_creates_writer_worktrees_at_the_base() {
+        let (temp, repository, base) = repository();
+        assert_eq!(BaseRevision::resolve(&repository, "HEAD").unwrap(), base);
+        assert_eq!(BaseRevision::resolve(&repository, base.as_str()).unwrap(), base);
+
+        let worktree = temp.path().join("writer checkout");
+        let writer = WriterSpec::new("writer-1", &worktree, ["src/lib.rs"]).unwrap();
+        let plan = WorktreePlan::new(base.clone(), vec![writer]).unwrap();
+        assert_eq!(create_writer_worktree(&repository, &plan, "writer-1").unwrap(), worktree);
+        assert_eq!(BaseRevision::head(&worktree).unwrap(), base);
+        assert_eq!(git(&worktree, &["branch", "--show-current"]), "harness/isolated/writer-1");
+        assert!(worktree.join("README.md").is_file());
+
+        assert!(matches!(
+            create_writer_worktree(&repository, &plan, "writer-1"),
+            Err(IsolationError::Git { operation: "worktree add", .. })
+        ));
+        assert_eq!(
+            create_writer_worktree(&repository, &plan, "missing"),
+            Err(IsolationError::UnknownWriter("missing".into()))
+        );
+    }
+
+    #[test]
+    fn git_integration_planning_rejects_an_advanced_target() {
+        let (temp, repository, base) = repository();
+        let writer = WriterSpec::new("writer", temp.path().join("writer"), ["src/lib.rs"]).unwrap();
+        let plan = WorktreePlan::new(base.clone(), vec![writer]).unwrap();
+        assert_eq!(plan_git_integration(&repository, &plan).unwrap().writer_ids(), ["writer"]);
+
+        commit_file(&repository, "README.md", "advanced\n", "advance target");
+        let target = BaseRevision::head(&repository).unwrap();
+        assert_ne!(target, base);
+        assert_eq!(
+            plan_git_integration(&repository, &plan),
+            Err(IsolationError::StaleWriter {
+                writer: "writer".into(),
+                base_revision: base,
+                target_revision: target,
+            })
+        );
+    }
+
+    #[test]
+    fn git_failures_include_the_failed_operation() {
+        let (_temp, repository, _base) = repository();
+        for result in [
+            BaseRevision::resolve(&repository, "--help"),
+            BaseRevision::head(&repository.join("missing")),
+        ] {
+            assert!(matches!(
+                result,
+                Err(IsolationError::Git { operation: "rev-parse", message, .. })
+                    if !message.is_empty()
+            ));
+        }
     }
 }
