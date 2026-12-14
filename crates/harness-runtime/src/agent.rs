@@ -3,6 +3,7 @@ use std::{
     panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use chrono::Utc;
@@ -17,7 +18,7 @@ use harness_provider::{
 };
 use harness_tools::{Checkpoint, ToolContext, ToolRegistry, Workspace};
 use serde_json::json;
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, instrument, warn};
 
@@ -69,9 +70,9 @@ pub struct Agent {
     repository_instructions: bool,
     /// Context-window management; `None` sends the transcript as it is.
     context: Option<ContextSettings>,
-    /// Token usage spent by sub-agents, keyed by the parent session that
-    /// should account for it.
-    delegated_usage: Arc<Mutex<HashMap<SessionId, Usage>>>,
+    /// Sub-agent runs in flight and the tokens they spent, keyed by the
+    /// parent session that should account for them.
+    delegations: Arc<Delegations>,
 }
 
 impl Agent {
@@ -96,7 +97,7 @@ impl Agent {
             prompt_sections: Arc::new(Vec::new()),
             repository_instructions: true,
             context: None,
-            delegated_usage: Arc::default(),
+            delegations: Arc::default(),
         }
     }
 
@@ -225,22 +226,49 @@ impl Agent {
         self.tools = Arc::new(tools);
     }
 
-    /// Charge `usage` spent on behalf of `parent` to that session's run.
-    pub(crate) fn charge_delegated(&self, parent: SessionId, usage: Usage) {
-        self.delegated_usage
-            .lock()
-            .expect("delegated usage lock poisoned")
-            .entry(parent)
-            .or_default()
-            .accumulate(usage);
+    /// Announce a sub-agent run made on behalf of `parent`. The returned
+    /// guard reports what the run spent when it is dropped, however the run
+    /// ends.
+    pub(crate) fn begin_delegation(&self, parent: SessionId) -> Delegation {
+        self.delegations.lock().entry(parent).or_default().running += 1;
+        Delegation { delegations: self.delegations.clone(), parent, usage: Usage::default() }
     }
 
-    fn take_delegated(&self, session: SessionId) -> Usage {
-        self.delegated_usage
-            .lock()
-            .expect("delegated usage lock poisoned")
-            .remove(&session)
-            .unwrap_or_default()
+    /// The tokens sub-agents spent on behalf of `session` since the last call.
+    ///
+    /// A delegation whose tool call was abandoned (the run was cancelled, or
+    /// the call timed out) is still winding down in the background; this
+    /// waits for it, briefly, so its tokens land in the run that caused them.
+    async fn settle_delegated(&self, session: SessionId) -> Usage {
+        let deadline = tokio::time::sleep(DELEGATION_SETTLE_TIMEOUT);
+        tokio::pin!(deadline);
+        loop {
+            let changed = self.delegations.changed.notified();
+            tokio::pin!(changed);
+            // Register before looking, so a completion in between is not missed.
+            changed.as_mut().enable();
+            {
+                let mut delegations = self.delegations.lock();
+                match delegations.get(&session) {
+                    None => return Usage::default(),
+                    Some(delegated) if delegated.running == 0 => {
+                        return delegations.remove(&session).unwrap_or_default().usage;
+                    }
+                    Some(_) => {}
+                }
+            }
+            tokio::select! {
+                () = &mut changed => {}
+                () = &mut deadline => {
+                    warn!(%session, "a sub-agent is still running; its usage will be charged late");
+                    let mut delegations = self.delegations.lock();
+                    return delegations
+                        .get_mut(&session)
+                        .map(|delegated| std::mem::take(&mut delegated.usage))
+                        .unwrap_or_default();
+                }
+            }
+        }
     }
 
     pub async fn create_session(&self, workspace: PathBuf) -> Result<Session, RuntimeError> {
@@ -513,10 +541,10 @@ impl Agent {
             if self.execute_tools(session, run_id, tool_calls, &environment).await?
                 == BatchOutcome::Cancelled
             {
-                usage.accumulate(self.take_delegated(session.id));
+                usage.accumulate(self.settle_delegated(session.id).await);
                 return self.cancelled(session, run_id, usage).await;
             }
-            usage.accumulate(self.take_delegated(session.id));
+            usage.accumulate(self.settle_delegated(session.id).await);
         }
 
         self.finished(session, run_id, FinishReason::MaxSteps, usage, steps, response).await
@@ -1020,6 +1048,56 @@ impl Agent {
         )
         .await?;
         Err(error)
+    }
+}
+
+/// How long a run waits for abandoned sub-agent runs to report their usage.
+const DELEGATION_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct Delegated {
+    usage: Usage,
+    running: usize,
+}
+
+/// Sub-agent accounting shared by an agent and everything derived from it.
+#[derive(Default)]
+struct Delegations {
+    by_parent: Mutex<HashMap<SessionId, Delegated>>,
+    changed: Notify,
+}
+
+impl Delegations {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Delegated>> {
+        // The map is only ever updated in single steps, so a panic elsewhere
+        // cannot leave it half-written.
+        self.by_parent.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// One sub-agent run in flight; see [`Agent::begin_delegation`].
+pub(crate) struct Delegation {
+    delegations: Arc<Delegations>,
+    parent: SessionId,
+    usage: Usage,
+}
+
+impl Delegation {
+    /// Record what the sub-agent run spent.
+    pub(crate) fn charge(&mut self, usage: Usage) {
+        self.usage = usage;
+    }
+}
+
+impl Drop for Delegation {
+    fn drop(&mut self) {
+        {
+            let mut delegations = self.delegations.lock();
+            let delegated = delegations.entry(self.parent).or_default();
+            delegated.running = delegated.running.saturating_sub(1);
+            delegated.usage.accumulate(self.usage);
+        }
+        self.delegations.changed.notify_waiters();
     }
 }
 

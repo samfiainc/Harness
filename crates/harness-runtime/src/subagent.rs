@@ -211,16 +211,32 @@ impl Tool for TaskTool {
             )
             .await
             .map_err(failed)?;
+        // The registry abandons this call when the run is cancelled or the
+        // call times out. The child must not be abandoned with it: it has to
+        // record the end of its own run and report what it spent. So it runs
+        // as its own task, which is told to stop if this call goes away.
+        let cancellation = context.cancellation.child_token();
+        let stop_child = cancellation.clone().drop_guard();
+        let mut delegation =
+            context.session_id.map(|parent| self.template.begin_delegation(parent));
         let options = RunOptions {
-            cancellation: context.cancellation.clone(),
+            cancellation,
             checkpoint: context.checkpoint.clone(),
             ..RunOptions::default()
         };
-        let outcome = child.run_with(&mut session, arguments.prompt, options).await;
-        // Whatever happened, the tokens were spent on the parent's behalf.
-        if let Some(parent) = context.session_id {
-            self.template.charge_delegated(parent, session.usage);
-        }
+        let prompt = arguments.prompt;
+        let child_run = tokio::spawn(async move {
+            let outcome = child.run_with(&mut session, prompt, options).await;
+            // Whatever happened, the tokens were spent on the parent's behalf.
+            if let Some(delegation) = &mut delegation {
+                delegation.charge(session.usage);
+            }
+            (outcome, session)
+        });
+        let (outcome, session) = child_run
+            .await
+            .map_err(|error| ToolError::Failed(format!("the sub-agent crashed: {error}")))?;
+        drop(stop_child);
         let report = match outcome {
             Ok(report) => report,
             Err(RuntimeError::Cancelled) => return Err(ToolError::Cancelled),
