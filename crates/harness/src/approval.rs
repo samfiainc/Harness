@@ -138,6 +138,7 @@ mod tests {
     fn prompt_previews_arguments_and_bounds_large_payloads() {
         let content = (0..100).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
         let request = ApprovalRequest {
+            session_id: harness_core::SessionId::new(),
             call: ToolCall::new(
                 "write_file",
                 json!({"path": "notes.md", "content": content, "wide": "x".repeat(500)}),

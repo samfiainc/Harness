@@ -137,6 +137,7 @@ mod tests {
 
     fn request() -> ApprovalRequest {
         ApprovalRequest {
+            session_id: harness_core::SessionId::new(),
             call: ToolCall::new("write_file", json!({"path": "a"})),
             kind: ToolKind::Edit,
             reason: "edit tool requires approval".into(),

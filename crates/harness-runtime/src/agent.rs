@@ -760,8 +760,13 @@ impl Agent {
             EventKind::ApprovalRequested { call_id: call.id.clone(), reason: reason.clone() },
         )
         .await?;
-        let request =
-            ApprovalRequest { call: call.clone(), kind, reason, subject: call_subject(call) };
+        let request = ApprovalRequest {
+            session_id: session.id,
+            call: call.clone(),
+            kind,
+            reason,
+            subject: call_subject(call),
+        };
         let response = tokio::select! {
             biased;
             () = environment.cancellation.cancelled() => {

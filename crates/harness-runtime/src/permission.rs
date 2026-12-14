@@ -15,7 +15,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use harness_core::{ToolCall, ToolKind};
+use harness_core::{SessionId, ToolCall, ToolKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -342,6 +342,8 @@ impl Permissions {
 /// A request for the user to approve one tool call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ApprovalRequest {
+    /// The session whose run is asking.
+    pub session_id: SessionId,
     pub call: ToolCall,
     pub kind: ToolKind,
     /// Why approval is needed.
