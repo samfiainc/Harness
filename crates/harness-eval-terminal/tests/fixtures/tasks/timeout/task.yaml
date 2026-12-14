@@ -1,0 +1,8 @@
+instruction: This verifier intentionally times out.
+author_name: Harness Fixture
+difficulty: easy
+category: regression
+tags: [local, timeout]
+max_agent_timeout_sec: 1.0
+max_test_timeout_sec: 0.05
+run_tests_in_same_shell: false

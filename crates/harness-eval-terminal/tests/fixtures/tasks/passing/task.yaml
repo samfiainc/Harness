@@ -1,0 +1,11 @@
+instruction: |
+  Write the word "fixed" to answer.txt in the attempt workspace.
+author_name: Harness Fixture
+author_email: fixture@example.invalid
+difficulty: easy
+category: regression
+tags: [local, fixture]
+parser_name: pytest
+max_agent_timeout_sec: 2.0
+max_test_timeout_sec: 1.0
+run_tests_in_same_shell: false
