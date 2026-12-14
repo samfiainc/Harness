@@ -149,7 +149,7 @@ impl EvaluationManifest {
     }
 }
 
-fn validate_command(command: &CommandSpec) -> Result<(), EvalError> {
+pub(crate) fn validate_command(command: &CommandSpec) -> Result<(), EvalError> {
     if command.program.trim().is_empty() {
         return Err(EvalError::invalid("command", "program must not be empty"));
     }

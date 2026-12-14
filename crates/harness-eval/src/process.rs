@@ -84,6 +84,18 @@ pub(crate) fn tail(text: &str, limit: usize) -> &str {
     &text[start..]
 }
 
+/// The first `limit` bytes of `text`, cut at a character boundary.
+pub(crate) fn head(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Run `command` to completion, a deadline, or cancellation.
 ///
 /// The caller configures the program, arguments, directory and environment;
@@ -307,9 +319,11 @@ mod tests {
     }
 
     #[test]
-    fn tail_respects_character_boundaries() {
+    fn head_and_tail_respect_character_boundaries() {
         let text = "aé€b";
         assert_eq!(tail(text, 2), "b");
+        assert_eq!(head(text, 2), "a");
         assert_eq!(tail(text, 100), text);
+        assert_eq!(head(text, 100), text);
     }
 }

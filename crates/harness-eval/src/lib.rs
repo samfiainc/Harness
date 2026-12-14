@@ -9,12 +9,14 @@
 
 mod comparison;
 mod error;
+mod glob;
 mod json;
 mod manifest;
 mod process;
 mod run;
 pub mod stats;
 mod verdict;
+mod verifier;
 mod workspace;
 
 pub use comparison::{
@@ -35,6 +37,7 @@ pub use run::{
 pub use verdict::{
     IndependentVerdict, IndependentVerdictReport, VERDICT_REPORT_SCHEMA_VERSION, VerdictOutcome,
 };
+pub use verifier::{MAX_VERIFIED_FILE_BYTES, Matcher, Verification, Verifier, VerifyContext};
 pub use workspace::{
     ChangeKind, ChangedFile, DEFAULT_MAX_DIFF_BYTES, DiffSummary, PreparedWorkspace,
     WorkspaceSource,
