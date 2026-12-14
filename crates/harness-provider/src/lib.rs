@@ -4,6 +4,7 @@
 
 mod anthropic;
 mod error;
+mod gemini;
 mod mock;
 mod openai;
 mod provider;
@@ -11,6 +12,7 @@ mod types;
 
 pub use anthropic::AnthropicProvider;
 pub use error::{ProviderError, ProviderErrorKind};
+pub use gemini::GeminiProvider;
 pub use mock::{ScriptedProvider, text_response};
 pub use openai::OpenAiProvider;
 pub use provider::ModelProvider;
