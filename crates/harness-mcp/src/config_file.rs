@@ -294,12 +294,29 @@ impl McpServers {
 pub struct McpConfigLocations {
     pub user_home: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
+    /// The directory holding the user's `mcp.json` and trust store, when it
+    /// is not `<user_home>/.harness`.
+    pub user_dir: Option<PathBuf>,
 }
 
 impl McpConfigLocations {
     #[must_use]
     pub fn new(user_home: Option<PathBuf>, workspace: Option<PathBuf>) -> Self {
-        Self { user_home, workspace }
+        Self { user_home, workspace, user_dir: None }
+    }
+
+    /// Read the user's configuration and trust store from `user_dir` itself
+    /// (for example a relocated Harness data directory) rather than from
+    /// `~/.harness`.
+    #[must_use]
+    pub fn in_user_dir(user_dir: impl Into<PathBuf>, workspace: Option<PathBuf>) -> Self {
+        Self { user_home: None, workspace, user_dir: Some(user_dir.into()) }
+    }
+
+    /// The directory holding the user's `mcp.json`, if one is known.
+    #[must_use]
+    pub fn user_config_dir(&self) -> Option<PathBuf> {
+        self.user_dir.clone().or_else(|| self.user_home.as_ref().map(|home| home.join(".harness")))
     }
 
     /// Locate the home directory through `HOME` (or `USERPROFILE` on Windows).
@@ -310,16 +327,16 @@ impl McpConfigLocations {
             .or_else(|| env.var("USERPROFILE"))
             .filter(|home| !home.is_empty())
             .map(PathBuf::from);
-        Self { user_home, workspace }
+        Self { user_home, workspace, user_dir: None }
     }
 
     /// Candidate files in increasing order of precedence.
     #[must_use]
     pub fn sources(&self) -> Vec<ConfigSource> {
         let mut sources = Vec::new();
-        if let Some(home) = &self.user_home {
+        if let Some(directory) = self.user_config_dir() {
             sources.push(ConfigSource {
-                path: home.join(".harness").join("mcp.json"),
+                path: directory.join("mcp.json"),
                 scope: ConfigScope::User,
                 base_dir: None,
             });
@@ -339,7 +356,7 @@ impl McpConfigLocations {
     /// Default location of the trust store, `~/.harness/mcp-trust.json`.
     #[must_use]
     pub fn trust_store_path(&self) -> Option<PathBuf> {
-        self.user_home.as_ref().map(|home| home.join(".harness").join("mcp-trust.json"))
+        self.user_config_dir().map(|directory| directory.join("mcp-trust.json"))
     }
 }
 
@@ -1191,5 +1208,23 @@ mod tests {
         let none = McpConfigLocations::from_env(None, &BTreeMap::<String, String>::new());
         assert!(none.sources().is_empty());
         assert!(none.trust_store_path().is_none());
+    }
+
+    #[test]
+    fn a_relocated_user_directory_holds_the_config_and_the_trust_store() {
+        let locations =
+            McpConfigLocations::in_user_dir("/data/harness", Some(PathBuf::from("/work")));
+        let sources = locations.sources();
+        assert_eq!(sources[0].path, Path::new("/data/harness/mcp.json"));
+        assert_eq!(sources[0].scope, ConfigScope::User);
+        assert_eq!(sources.len(), 3);
+        assert_eq!(
+            locations.trust_store_path().as_deref(),
+            Some(Path::new("/data/harness/mcp-trust.json"))
+        );
+
+        let home = McpConfigLocations::new(Some(PathBuf::from("/home/me")), None);
+        assert_eq!(home.sources()[0].path, Path::new("/home/me/.harness/mcp.json"));
+        assert_eq!(McpConfigLocations::new(None, None).trust_store_path(), None);
     }
 }
