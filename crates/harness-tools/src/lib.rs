@@ -12,6 +12,7 @@ mod repo_map;
 mod run_command;
 mod search;
 mod tool;
+mod tree;
 mod workspace;
 mod write_file;
 
@@ -24,6 +25,7 @@ pub use repo_map::RepositoryMap;
 pub use run_command::RunCommand;
 pub use search::SearchContent;
 pub use tool::{SharedTool, Tool, ToolContext, ToolOutput};
+pub use tree::DirectoryTree;
 pub use workspace::Workspace;
 pub use write_file::WriteFile;
 
