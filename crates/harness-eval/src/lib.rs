@@ -10,9 +10,14 @@
 mod error;
 mod json;
 mod manifest;
+mod run;
 
 pub use error::EvalError;
 pub use manifest::{
     CommandSpec, EvaluationCase, EvaluationManifest, ManifestDescriptor, Script, ScriptStep,
     VerifierSpec,
+};
+pub use run::{
+    ArtifactPaths, CaseReport, EvaluationRunner, RunArtifacts, RunReport, RunSummary, ScriptReport,
+    ScriptStatus, StepReport, StepStatus, VerifierOutcome, VerifierReport,
 };
