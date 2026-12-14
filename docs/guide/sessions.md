@@ -368,7 +368,7 @@ harness --json run "edit things" --provider mock --mode accept-edits
 run_775c7834d0294de28b1f6d87d6be676f	2 files	2026-12-14 05:27:23
 ```
 
-`harness rollback CHECKPOINT` puts the files back: changed files get their old contents, and files the run created are removed.
+`harness rollback CHECKPOINT` puts the files back: changed files get their old contents, deleted files return, moved files go back where they were, and files the run created are removed.
 
 ```sh
 harness rollback 775c7834-d029-4de2-8b1f-6d87d6be676f
@@ -407,13 +407,22 @@ Neither uses `--force`: they refuse rather than overwrite your later edits.
 | --- | --- | --- |
 | `write_file`, `edit_file`, `multi_edit` | yes | yes |
 | `apply_patch`, including files it adds, deletes, and moves | yes | yes |
+| `delete_file` | yes | yes: the file is restored |
+| `move_file` | yes, as two files (the source and the destination) | yes: the file is moved back |
 | sub-agents using those tools | yes, in the parent run's checkpoint | yes |
-| **`delete_file`** | **no** | **no** |
-| **`move_file`** | **no** | **no** |
 | shell commands (`bash`, `run_command`, background processes) | no | no |
 | MCP tools | no | no |
 
-Shell commands are outside the file tools by design: a checkpoint cannot know what a process wrote. The two file tools in bold are a gap: a file removed with `delete_file` or moved with `move_file` is not brought back by rollback, and the checkpoint reports `0 files` if those were the run's only changes. See [known issues](KNOWN_ISSUES.md#delete_file-and-move_file-are-not-checkpointed). Until that is fixed, treat rollback as covering edits and creations, and keep your work in git.
+Every file tool that changes the workspace is covered. A run that deleted `keep.txt` and moved `d/a.txt` to `d/b.txt`, rolled back:
+
+```text
+Restored 3 file(s) from run_1cdd54b97f9e4fc89e869d9b33f5919e:
+  d/a.txt
+  d/b.txt
+  keep.txt
+```
+
+Shell commands are outside the file tools by design: a checkpoint cannot know what a process wrote. For anything a command changed, rely on git.
 
 Other facts:
 

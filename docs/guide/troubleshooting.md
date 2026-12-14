@@ -193,9 +193,9 @@ Harness was killed mid-run last time. The session has been repaired and is usabl
 
 A file changed after the run you are rolling back. Nothing was restored. Look at the file; `--force` discards the later change. The same message appears if you roll back the same checkpoint twice, because the first rollback already changed the files.
 
-### Rollback did not bring back a deleted or moved file
+### Rollback did not bring back a file
 
-`delete_file` and `move_file` are not recorded in checkpoints, and neither is anything a shell command did. ([Known issue](KNOWN_ISSUES.md#delete_file-and-move_file-are-not-checkpointed).) Recover from git.
+Checkpoints record what the file tools did, including `delete_file` and `move_file`. They do not record anything a shell command did (`rm`, `mv`, `git checkout`, a build that rewrites files), nor what an MCP tool did. Recover those from git. See [what a checkpoint covers](sessions.md#what-a-checkpoint-covers).
 
 ### `harness verify` says `INVALID`
 

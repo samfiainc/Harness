@@ -17,7 +17,6 @@ Each reproduction below was run against the binary as written. The first two gro
 
 | Issue | Consequence |
 | --- | --- |
-| [`delete_file` and `move_file` are not checkpointed](#delete_file-and-move_file-are-not-checkpointed) | Rollback and `/undo` do not restore them. |
 | [`verify` cannot detect a consistent rewrite](#harness-verify-cannot-detect-a-consistent-rewrite) | "Valid" means consistent, not original. |
 | [The API's session delete only hides](#delete-v1sessionsid-does-not-delete) | The session is still on disk. |
 
@@ -137,35 +136,6 @@ Reproduce: create `.harness/commands/review.md` containing `Review pull request 
 Cause: `crates/harness/src/tui.rs` does not pass the loaded `CommandCatalog` to the UI; only `chat.rs` calls `expand_input`.
 
 Also not applied anywhere in the binary, although parsed and documented in the crate README: the `allowed-tools` and `model` keys of skills and commands, and the `model` key of agent files.
-
-## `delete_file` and `move_file` are not checkpointed
-
-The README says "Every run records the original contents of each file before the first time it changes it" and that `/undo` or `harness rollback` restores them. Files removed by the `delete_file` tool or moved by the `move_file` tool are not recorded, so rollback does not bring them back. (Deletions and moves made through `apply_patch` are recorded and restored correctly.)
-
-```sh
-echo keep > keep.txt; mkdir -p d; echo a > d/a.txt
-cat > "$DEMO/script.json" <<'EOF'
-[{"tool_calls":[{"name":"delete_file","arguments":{"path":"keep.txt"}}]},
- {"tool_calls":[{"name":"move_file","arguments":{"source":"d/a.txt","destination":"d/b.txt"}}]},
- {"text":"done"}]
-EOF
-HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness --json run go --provider mock --mode auto < /dev/null > "$DEMO/report.json"
-harness checkpoints
-harness rollback "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["checkpoint_id"])' "$DEMO/report.json")"
-ls keep.txt d
-```
-
-```text
-run_75eb2c05912a41ec916f387f0d4735a0	0 files	2026-12-14 05:27:34
-Checkpoint run_75eb2c05912a41ec916f387f0d4735a0 contains no file changes.
-ls: keep.txt: No such file or directory
-d:
-b.txt
-```
-
-Expected: `keep.txt` restored and `d/b.txt` moved back to `d/a.txt`.
-
-Workaround: none inside Harness; rely on git for deletions and moves. `--deny delete_file --deny move_file` pushes the model towards `apply_patch`, whose deletions and moves are covered.
 
 ## `harness verify` cannot detect a consistent rewrite
 

@@ -877,9 +877,24 @@ echo keep > "$W/keep.txt"
 printf '%s' '[{"tool_calls":[{"name":"delete_file","arguments":{"path":"keep.txt"}}]},{"text":"done"}]' > "$SCRIPT"
 hs --json run "delete" --provider mock --mode auto
 CK=$(printf '%s\n' "$OUT" | json_field checkpoint_id)
+check_no_file "delete_file removed the file" "$W/keep.txt"
 h rollback "$CK"
-check "delete_file is not checkpointed (known issue)" "contains no file changes"
-check_no_file "delete_file is not undone (known issue)" "$W/keep.txt"
+check "delete_file is checkpointed" "Restored 1 file(s) from run_"
+OUT=$(cat "$W/keep.txt" 2>&1)
+check "rollback restores a deleted file" "keep"
+
+mkdir -p "$W/d"
+echo a > "$W/d/a.txt"
+printf '%s' '[{"tool_calls":[{"name":"move_file","arguments":{"source":"d/a.txt","destination":"d/b.txt"}}]},{"text":"done"}]' > "$SCRIPT"
+hs --json run "move" --provider mock --mode auto
+CK=$(printf '%s\n' "$OUT" | json_field checkpoint_id)
+check_file "move_file moved the file" "$W/d/b.txt"
+h checkpoints
+check "move_file is checkpointed as two files" "2 files"
+h rollback "$CK"
+check "rollback lists both ends of a move" "  d/b.txt"
+check_file "rollback moves the file back" "$W/d/a.txt"
+check_no_file "rollback removes the destination" "$W/d/b.txt"
 
 hs --json run "no checkpoint" --provider mock --no-checkpoint
 check "--no-checkpoint" '"checkpoint_id": null'
