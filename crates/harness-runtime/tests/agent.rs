@@ -9,7 +9,7 @@ use harness_provider::{
     CompletionRequest, ModelProvider, ProviderError, ProviderStream, ScriptedProvider, StopReason,
     StreamEvent, text_response,
 };
-use harness_runtime::{Agent, MemoryStore, RuntimeError, SessionStore};
+use harness_runtime::{Agent, MemoryStore, RunOptions, RuntimeError, SessionStore, Steering};
 use harness_tools::{Checkpoint, ToolRegistry, Workspace, standard_registry};
 use serde_json::json;
 use tempfile::tempdir;
@@ -143,6 +143,84 @@ async fn system_prompt_is_identical_across_steps_and_includes_repository_instruc
     assert!(system.contains("# Project facts\nThe answer is 42."));
     assert!(system.contains("# Environment"));
     assert!(session.messages.iter().all(|message| message.role != Role::System));
+}
+
+#[tokio::test]
+async fn steering_messages_are_delivered_before_the_run_can_finish() {
+    let temp = tempdir().unwrap();
+    let provider = Arc::new(RecordingProvider::new([
+        text_response("First answer.", Usage::default()),
+        text_response("Second answer.", Usage::default()),
+    ]));
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(MemoryStore::new()),
+        ToolRegistry::new(),
+        RuntimeConfig::default(),
+    );
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    let steering = Steering::new();
+    // Queued before the first completion returns, as if typed during the run.
+    steering.push("also handle the edge case");
+    let options = RunOptions { steering: steering.clone(), ..RunOptions::default() };
+
+    let report = agent.run_with(&mut session, "start", options).await.unwrap();
+    assert_eq!(report.response, "First answer.");
+    let roles: Vec<Role> = session.messages.iter().map(|message| message.role).collect();
+    assert_eq!(roles, [Role::User, Role::User, Role::Assistant]);
+    assert_eq!(session.messages[1].text(), "also handle the edge case");
+    assert!(steering.is_empty());
+}
+
+/// Queues a steering message while its first completion is being produced.
+struct SteersWhileAnswering {
+    steering: Steering,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl ModelProvider for SteersWhileAnswering {
+    fn id(&self) -> &str {
+        "steers"
+    }
+
+    async fn complete(
+        &self,
+        _: CompletionRequest,
+        _: CancellationToken,
+    ) -> Result<ProviderStream, ProviderError> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call == 0 {
+            self.steering.push("one more thing");
+        }
+        let events = text_response(format!("answer {call}"), Usage::default());
+        Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+    }
+}
+
+#[tokio::test]
+async fn a_message_queued_while_the_model_answers_extends_the_run() {
+    let temp = tempdir().unwrap();
+    let steering = Steering::new();
+    let provider = Arc::new(SteersWhileAnswering {
+        steering: steering.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(MemoryStore::new()),
+        ToolRegistry::new(),
+        RuntimeConfig::default(),
+    );
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+    let options = RunOptions { steering, ..RunOptions::default() };
+
+    let report = agent.run_with(&mut session, "start", options).await.unwrap();
+    assert_eq!(report.steps, 2);
+    assert_eq!(report.response, "answer 1");
+    let roles: Vec<Role> = session.messages.iter().map(|message| message.role).collect();
+    assert_eq!(roles, [Role::User, Role::Assistant, Role::User, Role::Assistant]);
+    assert_eq!(session.messages[2].text(), "one more thing");
 }
 
 #[tokio::test]
