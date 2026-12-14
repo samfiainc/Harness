@@ -104,17 +104,20 @@ impl ModelProvider for OpenAiResponsesProvider {
             return Err(ProviderError::cancelled());
         }
         let body = request_body(&request, &self.catalog)?;
+        let mut builder = self
+            .client
+            .post(self.endpoint())
+            .bearer_auth(self.api_key.expose_secret())
+            .header(header::ACCEPT, "text/event-stream");
+        if let Some(request_id) = http::client_request_id(&request.metadata) {
+            builder = builder.header(http::OPENAI_CLIENT_REQUEST_ID, request_id);
+        }
         let response = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
-            response = self
-                .client
-                .post(self.endpoint())
-                .bearer_auth(self.api_key.expose_secret())
-                .header(header::ACCEPT, "text/event-stream")
-                .json(&body)
-                .send() => response
-                    .map_err(|error| ProviderError::new(ProviderErrorKind::Network, error.to_string()))?,
+            response = builder.json(&body).send() => {
+                response.map_err(|error| http::transport_error(&error))?
+            }
         };
         http::record_rate_limits(
             self.rate_limits.as_ref(),
@@ -126,12 +129,17 @@ impl ModelProvider for OpenAiResponsesProvider {
         let status = response.status();
         if !status.is_success() {
             let retry_after = http::retry_after(response.headers());
+            let request_id = http::response_request_id(response.headers());
             let message = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
                 message = http::read_error_body(response) => message,
             };
-            return Err(api_error(status, &message, retry_after));
+            let mut error = api_error(status, &message, retry_after);
+            if let Some(request_id) = request_id {
+                error.message.push_str(&format!(" (request {request_id})"));
+            }
+            return Err(error);
         }
         let capture = request.provider_state.map(|sink| (sink, request.model));
         Ok(Box::pin(responses_stream(response, cancellation, capture)))
@@ -799,6 +807,74 @@ fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> P
     );
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod request_id_tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    /// Answers each connection with HTTP 400 and returns the request heads.
+    async fn rejecting_server(
+        connections: usize,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for _ in 0..connections {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut received = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    received.extend_from_slice(&buffer[..read]);
+                    if read == 0 || String::from_utf8_lossy(&received).contains("\"stream\":true") {
+                        break;
+                    }
+                }
+                let body = r#"{"error":{"message":"bad request"}}"#;
+                let response = format!(
+                    "HTTP/1.1 400 Bad Request\r\nx-request-id: req_server_1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                heads.push(String::from_utf8_lossy(&received).to_ascii_lowercase());
+            }
+            heads
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn every_attempt_of_a_step_carries_the_same_client_request_id() {
+        let (base_url, server) = rejecting_server(3).await;
+        let provider =
+            OpenAiResponsesProvider::new(SecretString::from("secret"), base_url).unwrap();
+        let request = |step: u32, run: Option<&str>| {
+            let mut request = CompletionRequest::new("gpt-4.1", vec![Message::user("hi")]);
+            request.metadata = match run {
+                Some(run) => json!({"run_id": run, "step": step}),
+                None => Value::Null,
+            };
+            request
+        };
+        let mut errors = Vec::new();
+        for request in [request(4, Some("run-9")), request(4, Some("run-9")), request(1, None)] {
+            errors.push(provider.complete(request, CancellationToken::new()).await.err().unwrap());
+        }
+        let heads = server.await.unwrap();
+        assert!(heads[0].contains("x-client-request-id: harness-run-9-4"), "{}", heads[0]);
+        assert!(heads[1].contains("x-client-request-id: harness-run-9-4"), "{}", heads[1]);
+        assert!(!heads[2].contains("x-client-request-id"), "{}", heads[2]);
+        // The provider's own request ID is reported with the failure.
+        assert_eq!(errors[0].kind, ProviderErrorKind::InvalidRequest);
+        assert!(errors[0].message.ends_with("(request req_server_1)"), "{}", errors[0]);
+    }
 }
 
 #[cfg(test)]

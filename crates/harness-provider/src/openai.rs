@@ -180,6 +180,12 @@ impl OpenAiProvider {
             .and_then(|catalog| catalog.find_for_provider(ProviderId::OpenAi, &request.model))
     }
 
+    /// The `X-Client-Request-Id` for a request. Only OpenAI documents the
+    /// header, so other servers are not sent it.
+    fn client_request_id(&self, request: &CompletionRequest) -> Option<String> {
+        self.official.then(|| http::client_request_id(&request.metadata)).flatten()
+    }
+
     fn body_options(&self, request: &CompletionRequest) -> BodyOptions {
         let spec = self.model_spec(request);
         let unknown_models_reason = self.reasoning_effort.unwrap_or(self.official);
@@ -265,6 +271,9 @@ impl ModelProvider for OpenAiProvider {
         if let Some(api_key) = &self.api_key {
             builder = builder.bearer_auth(api_key.expose_secret());
         }
+        if let Some(request_id) = self.client_request_id(&request) {
+            builder = builder.header(http::OPENAI_CLIENT_REQUEST_ID, request_id);
+        }
         let send = builder.json(&body).send();
         let response = tokio::select! {
             biased;
@@ -281,12 +290,17 @@ impl ModelProvider for OpenAiProvider {
         let status = response.status();
         if !status.is_success() {
             let retry_after = http::retry_after(response.headers());
+            let request_id = http::response_request_id(response.headers());
             let body = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
                 body = http::read_error_body(response) => body,
             };
-            return Err(api_error(&self.id, status, &body, retry_after));
+            let mut error = api_error(&self.id, status, &body, retry_after);
+            if let Some(request_id) = request_id {
+                error.message.push_str(&format!(" (request {request_id})"));
+            }
+            return Err(error);
         }
         Ok(Box::pin(openai_stream(response.bytes_stream(), cancellation, self.id.clone())))
     }
@@ -767,6 +781,26 @@ fn api_error(
         ProviderError::new(kind, format!("{provider} HTTP {}: {message}", status.as_u16()));
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod request_id_tests {
+    use super::*;
+
+    #[test]
+    fn only_openais_own_endpoint_gets_a_client_request_id() {
+        let mut request = CompletionRequest::new("gpt-5.5", vec![Message::user("hi")]);
+        request.metadata = json!({"run_id": "run-1", "step": 2});
+        let openai =
+            OpenAiProvider::compatible("openai", None, "https://api.openai.com/v1").unwrap();
+        assert_eq!(openai.client_request_id(&request).as_deref(), Some("harness-run-1-2"));
+        let groq =
+            OpenAiProvider::compatible("groq", None, "https://api.groq.com/openai/v1").unwrap();
+        assert_eq!(groq.client_request_id(&request), None);
+
+        request.metadata = Value::Null;
+        assert_eq!(openai.client_request_id(&request), None);
+    }
 }
 
 #[cfg(test)]
