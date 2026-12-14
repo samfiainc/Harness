@@ -4,17 +4,17 @@ use axum::{
     Json,
     extract::{Path, Query, State, rejection::QueryRejection},
     http::{
-        HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, StatusCode,
         header::{CONTENT_TYPE, LOCATION},
     },
     response::{IntoResponse, Response},
 };
-use harness_core::{Message, Session, SessionId, SessionStatus};
+use harness_core::{Event, Message, Session, SessionId, SessionStatus};
 use harness_runtime::{ExportOptions, NoRedaction, export_json, export_markdown, fork_session};
 use serde::{Deserialize, Serialize};
 
 use super::{page_size, query, session_id};
-use crate::{ApiError, Server};
+use crate::{ApiError, Server, feed::validate_cursor, sse::replay_cursor};
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct MessagesQuery {
@@ -59,6 +59,43 @@ pub(crate) async fn messages(
     let messages = session.messages.into_iter().skip(offset).take(end - offset).collect();
     let next_cursor = (end < total).then(|| end.to_string());
     Ok(Json(MessagesResponse { messages, total, next_cursor }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct EventsQuery {
+    pub(crate) after: Option<String>,
+    pub(crate) limit: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct EventsResponse {
+    events: Vec<Event>,
+    /// Sequence of the newest durable event when the page was read.
+    latest_sequence: u64,
+    /// Pass as `after` to continue; equals the request's `after` for an empty page.
+    next_after: u64,
+    /// Whether more events were already available beyond this page.
+    has_more: bool,
+}
+
+/// Durable events with a sequence greater than `after`, oldest first.
+pub(crate) async fn events(
+    State(server): State<Server>,
+    Path(id): Path<String>,
+    params: Result<Query<EventsQuery>, QueryRejection>,
+) -> Result<Json<EventsResponse>, ApiError> {
+    let id = session_id(&id)?;
+    let params = query(params)?;
+    let limit = page_size(params.limit)?;
+    let after = replay_cursor(params.after.as_deref(), &HeaderMap::new())?;
+    let history = server.session_events(id).await?;
+    validate_cursor(id, after, &history)?;
+    let latest_sequence = history.last().map_or(0, |event| event.sequence);
+    let events: Vec<Event> =
+        history.into_iter().filter(|event| event.sequence > after).take(limit).collect();
+    let next_after = events.last().map_or(after, |event| event.sequence);
+    let has_more = next_after < latest_sequence;
+    Ok(Json(EventsResponse { events, latest_sequence, next_after, has_more }))
 }
 
 #[derive(Serialize)]

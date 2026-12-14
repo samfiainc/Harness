@@ -1,11 +1,9 @@
-//! Versioned HTTP APIs over the durable Harness runtime.
+//! Headless remote-control API for the Harness runtime.
 //!
-//! [`Server::router`] exposes health and session resources under `/v1`, accepts
-//! prompts at `/v1/sessions/{id}/admissions`, and streams durable events from
-//! `/v1/sessions/{id}/events`. SSE event IDs are per-session sequence numbers.
-//! Clients can resume with `?after={sequence}` or `Last-Event-ID`; unavailable
-//! cursors return a structured `resync_required` error, while live stream gaps
-//! produce an SSE `resync` notification followed by durable replay.
+//! [`Server::router`] exposes a versioned REST surface under `/v1`, durable
+//! event replay, resumable server-sent event streams and a JSON-RPC WebSocket.
+//! See the crate README for the route reference and `openapi.json` for the
+//! machine-readable contract.
 
 #![forbid(unsafe_code)]
 // Scaffolding for the v1 API lands over several commits; removed once every piece is wired.
@@ -14,11 +12,12 @@
 mod api;
 mod config;
 mod error;
-mod events;
+mod feed;
 mod routes;
 mod runs;
 mod seams;
 mod server;
+mod sse;
 
 pub use api::runs::{AdmissionRequest, AdmissionResponse};
 pub use config::{

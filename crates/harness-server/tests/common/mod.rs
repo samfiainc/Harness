@@ -166,3 +166,108 @@ pub async fn wait_for_cancellation(store: &dyn SessionStore, session_id: Session
     .await
     .expect("cancelled run should persist its terminal event");
 }
+
+/// One parsed server-sent event frame.
+#[derive(Clone, Debug, Default)]
+pub struct Frame {
+    pub event: Option<String>,
+    pub id: Option<String>,
+    pub data: String,
+    pub comment: Option<String>,
+}
+
+impl Frame {
+    pub fn json(&self) -> Value {
+        serde_json::from_str(&self.data)
+            .unwrap_or_else(|error| panic!("frame data is not JSON ({error}): {self:?}"))
+    }
+
+    pub fn sequence(&self) -> u64 {
+        self.json()["sequence"].as_u64().expect("event frame should carry a sequence")
+    }
+
+    pub fn is(&self, event: &str) -> bool {
+        self.event.as_deref() == Some(event)
+    }
+}
+
+/// Incremental SSE parser over a response body; tolerant of frames split
+/// across or merged within body chunks.
+pub struct SseReader {
+    body: futures::stream::BoxStream<'static, Result<axum::body::Bytes, axum::Error>>,
+    buffer: String,
+}
+
+impl SseReader {
+    pub fn new(response: Response) -> Self {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
+        Self {
+            body: futures::StreamExt::boxed(response.into_body().into_data_stream()),
+            buffer: String::new(),
+        }
+    }
+
+    /// The next frame including keep-alive comments, or `None` at end of stream.
+    pub async fn next_any(&mut self) -> Option<Frame> {
+        loop {
+            if let Some(end) = self.buffer.find("\n\n") {
+                let raw: String = self.buffer.drain(..end + 2).collect();
+                let mut frame = Frame::default();
+                for line in raw.lines() {
+                    if let Some(comment) = line.strip_prefix(':') {
+                        frame.comment = Some(comment.trim().to_owned());
+                    } else if let Some(value) = line.strip_prefix("event: ") {
+                        frame.event = Some(value.to_owned());
+                    } else if let Some(value) = line.strip_prefix("id: ") {
+                        frame.id = Some(value.to_owned());
+                    } else if let Some(value) = line.strip_prefix("data: ") {
+                        frame.data.push_str(value);
+                    }
+                }
+                return Some(frame);
+            }
+            let chunk = tokio::time::timeout(
+                Duration::from_secs(10),
+                futures::StreamExt::next(&mut self.body),
+            )
+            .await
+            .expect("timed out waiting for an SSE frame")?;
+            self.buffer.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+        }
+    }
+
+    /// The next non-comment frame, or `None` at end of stream.
+    pub async fn try_next(&mut self) -> Option<Frame> {
+        loop {
+            let frame = self.next_any().await?;
+            if frame.comment.is_none() {
+                return Some(frame);
+            }
+        }
+    }
+
+    pub async fn next(&mut self) -> Frame {
+        self.try_next().await.expect("SSE stream ended unexpectedly")
+    }
+
+    /// Frames up to and including the first one named `event`.
+    pub async fn until(&mut self, event: &str) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        loop {
+            let frame = self.next().await;
+            let done = frame.is(event);
+            frames.push(frame);
+            if done {
+                return frames;
+            }
+        }
+    }
+}
+
+/// Assert that event frames carry exactly the sequences `first..=last`, in order.
+pub fn assert_contiguous(frames: &[Frame], first: u64, last: u64) {
+    let sequences: Vec<u64> = frames.iter().map(Frame::sequence).collect();
+    let expected: Vec<u64> = (first..=last).collect();
+    assert_eq!(sequences, expected, "events must arrive exactly once and in order");
+}
