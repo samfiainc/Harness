@@ -11,11 +11,21 @@ The project is under active development. The implemented surface is documented b
 
 ## Quick start
 
+From a repository checkout:
+
 ```sh
-cargo install --path crates/harness
+cargo install --path crates/harness --locked
 harness doctor
 harness run "Explain this repository"
 ```
+
+Tagged releases provide checksum-verified binaries for x86-64 Linux, Intel and Apple Silicon macOS, and x86-64 Windows. On Linux or macOS, install a specific release with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/samfiainc/Harness/v0.1.0/scripts/install.sh | bash -s -- --version v0.1.0
+```
+
+The installer uses `~/.local/bin` by default. See [RELEASING.md](docs/RELEASING.md) for Windows instructions, custom installation directories, supported targets, and the release process.
 
 The default `mock` provider is deterministic and works offline. For a live OpenAI-compatible run:
 
