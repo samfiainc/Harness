@@ -16,8 +16,9 @@ mod usage;
 
 pub use config::{DEFAULT_SYSTEM_PROMPT, RuntimeConfig};
 pub use effect::{
-    FileDeleteEffect, FileReadEffect, FileWriteEffect, FileWriteMode, NetworkDestination,
-    NetworkEffect, NetworkProtocol, PreparedEffect, ProcessEffect,
+    EffectFingerprint, FileDeleteEffect, FileReadEffect, FileWriteEffect, FileWriteMode,
+    NetworkDestination, NetworkEffect, NetworkProtocol, ParseEffectFingerprintError,
+    PreparedEffect, ProcessEffect,
 };
 pub use event::{Event, EventKind, FinishReason};
 pub use id::{EventId, MessageId, RunId, SessionId, TaskId, ToolCallId};
