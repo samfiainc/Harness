@@ -159,12 +159,13 @@ impl SessionStore for FileSessionStore {
 
     async fn append(&self, event: &Event) -> Result<(), StoreError> {
         let session = event.session_id;
+        let sequence = event.sequence;
         let mut line = serde_json::to_vec(event)?;
         line.push(b'\n');
         let durable = !event.kind.is_transient();
 
         // Stream deltas for a log that is already open only touch memory.
-        if !durable && let Some(armed) = self.shared.try_buffer(session, &line) {
+        if !durable && let Some(armed) = self.shared.try_buffer(session, sequence, &line) {
             if let Some(log) = armed {
                 self.schedule_flush(&log);
             }
@@ -173,7 +174,8 @@ impl SessionStore for FileSessionStore {
 
         let shared = Arc::clone(&self.shared);
         let path = self.events_path(session);
-        let armed = blocking(move || shared.append(session, &path, &line, durable)).await?;
+        let armed =
+            blocking(move || shared.append(session, &path, sequence, &line, durable)).await?;
         if let Some(log) = armed {
             self.schedule_flush(&log);
         }
@@ -181,7 +183,9 @@ impl SessionStore for FileSessionStore {
     }
 
     async fn load(&self, id: SessionId) -> Result<Session, StoreError> {
+        let shared = Arc::clone(&self.shared);
         let path = self.snapshot_path(id);
+        let events_path = self.events_path(id);
         blocking(move || {
             let bytes = match fs::read(&path) {
                 Ok(bytes) => bytes,
@@ -190,7 +194,9 @@ impl SessionStore for FileSessionStore {
                 }
                 Err(error) => return Err(StoreError::io(&path, error)),
             };
-            Ok(serde_json::from_slice(&bytes)?)
+            let mut session: Session = serde_json::from_slice(&bytes)?;
+            shared.skip_logged_deltas(&mut session, &events_path, &path);
+            Ok(session)
         })
         .await
     }
@@ -384,6 +390,9 @@ struct OpenLog {
     /// A durable append failed after writing some of its record; the log is
     /// cut back to `committed_len` before anything else is written.
     needs_rollback: bool,
+    /// Sequence of the last accepted event, buffered ones included; 0 for an
+    /// empty log.
+    last_sequence: u64,
 }
 
 impl OpenLog {
@@ -493,9 +502,11 @@ impl SessionLog {
                 Err(error) => return Err(io_error(error)),
             };
         let tail = inspect_tail(&mut file).map_err(io_error)?;
-        if tail.last_record == LastRecord::Invalid {
-            return Err(self.corrupt_journal(tail.valid_len));
-        }
+        let last_sequence = match tail.last_record {
+            LastRecord::None => 0,
+            LastRecord::Sequence(sequence) => sequence,
+            LastRecord::Invalid => return Err(self.corrupt_journal(tail.valid_len)),
+        };
         if tail.torn_len > 0 {
             // A crash interrupted an append. Its caller was never told the
             // event was stored, so the partial record is dropped; appending
@@ -520,7 +531,13 @@ impl SessionLog {
             Some(wrap) => wrap(file),
             None => Box::new(file),
         };
-        Ok(OpenLog { file, identity, committed_len: tail.valid_len, needs_rollback: false })
+        Ok(OpenLog {
+            file,
+            identity,
+            committed_len: tail.valid_len,
+            needs_rollback: false,
+            last_sequence,
+        })
     }
 
     fn corrupt_journal(&self, valid_len: u64) -> StoreError {
@@ -560,22 +577,42 @@ impl SessionLog {
         self.ensure_open().map(|_| ())
     }
 
-    fn append_durable(&mut self, line: &[u8]) -> Result<(), StoreError> {
+    /// Opens the log if needed and rejects an event that is not the next one.
+    fn expect_sequence(&mut self, sequence: u64) -> Result<(), StoreError> {
         self.ensure_open()?;
         self.verify_present()?;
+        let session = self.session;
+        let expected = self.ensure_open()?.last_sequence + 1;
+        if sequence == expected {
+            Ok(())
+        } else {
+            Err(StoreError::SequenceConflict { session, expected, actual: sequence })
+        }
+    }
+
+    fn append_durable(&mut self, sequence: u64, line: &[u8]) -> Result<(), StoreError> {
+        self.expect_sequence(sequence)?;
         let Self { open: Some(open), pending, path, .. } = self else {
             return Err(StoreError::NotFound(self.session));
         };
         open.write_pending(pending, path)?;
-        open.write_durable(line, path)
+        open.write_durable(line, path)?;
+        open.last_sequence = sequence;
+        Ok(())
     }
 
-    fn append_transient(&mut self, line: &[u8], max_buffered: usize) -> Result<(), StoreError> {
-        self.ensure_open()?;
+    fn append_transient(
+        &mut self,
+        sequence: u64,
+        line: &[u8],
+        max_buffered: usize,
+    ) -> Result<(), StoreError> {
+        self.expect_sequence(sequence)?;
         if !self.pending.is_empty() && self.pending.len() + line.len() > max_buffered {
             self.flush()?;
         }
         self.pending.extend_from_slice(line);
+        self.ensure_open()?.last_sequence = sequence;
         Ok(())
     }
 
@@ -659,19 +696,26 @@ impl Shared {
     }
 
     /// Buffers a stream delta without leaving the async thread. Returns `None`
-    /// when the log needs disk work first, otherwise whether a flush has to be
+    /// when the slow path has to decide (the log needs disk work first, or the
+    /// sequence is not the expected one), otherwise whether a flush has to be
     /// scheduled for the returned log.
-    fn try_buffer(&self, session: SessionId, line: &[u8]) -> Option<Option<SharedLog>> {
+    fn try_buffer(
+        &self,
+        session: SessionId,
+        sequence: u64,
+        line: &[u8],
+    ) -> Option<Option<SharedLog>> {
         let log = lock(&self.logs).touch(session)?;
         let armed = {
             // Contended means another task is doing disk I/O on this log.
             let mut guard = log.try_lock().ok()?;
-            if guard.closed
-                || guard.open.is_none()
-                || guard.pending.len() + line.len() > self.options.max_buffered_bytes
-            {
+            if guard.closed || guard.pending.len() + line.len() > self.options.max_buffered_bytes {
                 return None;
             }
+            // An unexpected sequence takes the slow path, which first checks
+            // that the log on disk still is the one this state describes.
+            let open = guard.open.as_mut().filter(|open| open.last_sequence + 1 == sequence)?;
+            open.last_sequence = sequence;
             guard.pending.extend_from_slice(line);
             guard.arm_flush(self.options.transient_flush_interval)
         };
@@ -747,16 +791,17 @@ impl Shared {
         &self,
         session: SessionId,
         path: &Path,
+        sequence: u64,
         line: &[u8],
         durable: bool,
     ) -> Result<Option<SharedLog>, StoreError> {
         let options = self.options;
         let (armed, log) = self.with_log(session, path, |log| {
             if durable {
-                log.append_durable(line)?;
+                log.append_durable(sequence, line)?;
                 Ok(false)
             } else {
-                log.append_transient(line, options.max_buffered_bytes)?;
+                log.append_transient(sequence, line, options.max_buffered_bytes)?;
                 Ok(log.arm_flush(options.transient_flush_interval))
             }
         })?;
@@ -794,6 +839,55 @@ impl Shared {
             .filter(|line| !line.is_empty())
             .map(|line| serde_json::from_slice(line).map_err(StoreError::from))
             .collect()
+    }
+
+    /// Sequence of the last event in the session's log, or `None` when that
+    /// cannot be told cheaply (no log, or a damaged one).
+    fn last_logged_sequence(&self, session: SessionId, events_path: &Path) -> Option<u64> {
+        let cached = lock(&self.logs).entries.get(&session).map(|entry| Arc::clone(&entry.log));
+        if let Some(log) = cached
+            && let Some(open) = &lock(&log).open
+        {
+            return Some(open.last_sequence);
+        }
+        let mut file = File::open(events_path).ok()?;
+        match inspect_tail(&mut file).ok()?.last_record {
+            LastRecord::Sequence(sequence) => Some(sequence),
+            LastRecord::None | LastRecord::Invalid => None,
+        }
+    }
+
+    /// Advances a loaded snapshot past stream deltas logged after it was saved.
+    ///
+    /// Deltas are appended without rewriting the snapshot, so after a crash
+    /// in the middle of a response the log is ahead of the snapshot by deltas
+    /// only. They change nothing in the snapshot except the next sequence
+    /// number; without this, the first append of the resumed session would be
+    /// a sequence conflict.
+    ///
+    /// A log that is ahead by a durable event is different: the snapshot is
+    /// missing that event's effect, so it is returned as stored and the
+    /// conflict on the next append tells the caller to rebuild from the log.
+    fn skip_logged_deltas(&self, session: &mut Session, events_path: &Path, snapshot_path: &Path) {
+        let Some(last) = self.last_logged_sequence(session.id, events_path) else { return };
+        if last < session.next_sequence {
+            return;
+        }
+        let Ok(events) = self.events(session.id, events_path, snapshot_path) else { return };
+        let mut next = session.next_sequence;
+        for event in events.iter().filter(|event| event.sequence >= session.next_sequence) {
+            if event.sequence != next || !event.kind.is_transient() {
+                tracing::warn!(
+                    session = %session.id,
+                    snapshot_next_sequence = session.next_sequence,
+                    log_sequence = event.sequence,
+                    "the event log is ahead of the snapshot by more than stream deltas"
+                );
+                return;
+            }
+            next += 1;
+        }
+        session.next_sequence = next;
     }
 
     fn flush_all(&self) -> Result<(), StoreError> {
