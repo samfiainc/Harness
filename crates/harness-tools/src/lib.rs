@@ -5,6 +5,7 @@
 mod checkpoint;
 mod background;
 mod apply_patch;
+mod diff;
 mod edit_file;
 mod error;
 mod file_index;
@@ -33,6 +34,7 @@ pub use background::{
     BackgroundProcessSnapshot, BackgroundProcessStatus,
 };
 pub use apply_patch::ApplyPatch;
+pub use diff::unified_diff;
 pub use edit_file::EditFile;
 pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
