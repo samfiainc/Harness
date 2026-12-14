@@ -12,8 +12,10 @@ mod config;
 mod config_file;
 mod error;
 mod expand;
+mod manager;
 mod protocol;
 mod render;
+mod resources;
 mod tool;
 mod transport;
 mod trust;
@@ -29,6 +31,9 @@ pub use config_file::{
 };
 pub use error::McpError;
 pub use expand::{EnvLookup, ExpandError, ProcessEnv, expand_env};
+pub use manager::{
+    McpManager, McpManagerOptions, McpServerState, McpServerStatus, ReconnectPolicy,
+};
 pub use protocol::{
     CallToolResult, ClientCapabilities, GetPromptResult, Implementation, InitializeResult,
     LogMessage, LoggingLevel, ProgressUpdate, Prompt, PromptArgument, PromptCapabilities,
@@ -36,6 +41,7 @@ pub use protocol::{
     ResourceTemplate, ServerCapabilities, ServerNotification, ToolCapabilities,
 };
 pub use render::{RenderedToolResult, render_resource, render_tool_result, truncate_text};
+pub use resources::{LIST_RESOURCES_TOOL, McpListResources, McpReadResource, READ_RESOURCE_TOOL};
 pub use tool::{
     MAX_TOOL_DESCRIPTION_BYTES, MAX_TOOL_NAME_BYTES, McpTool, NamespacedTool, namespaced_tool_name,
     namespaced_tool_specs, normalize_input_schema,

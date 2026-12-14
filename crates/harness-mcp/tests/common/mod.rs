@@ -176,6 +176,40 @@ pub async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
     }
 }
 
+/// A line-oriented MCP server. It relies on the client writing `"jsonrpc"` then `"id"` first.
+/// `$1` is a scratch directory. `$2` is a mode: `exit` leaves when stdin closes, `linger` ignores
+/// stdin closing, and `die-after-list` exits right after answering `tools/list`.
+pub const SH_SERVER: &str = r#"
+echo "sh-server starting in $(pwd)" >&2
+echo "$$" > "$1/pid"
+echo start >> "$1/starts"
+reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      reply "$id" '{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sh-server","version":"1"}}' ;;
+    *'"method":"tools/list"'*)
+      reply "$id" '{"tools":[{"name":"echo","inputSchema":{"type":"object"}},{"name":"crash","inputSchema":{"type":"object"}}]}'
+      if [ "$2" = "die-after-list" ]; then
+        echo "fatal: dying after tools/list" >&2
+        exit 1
+      fi ;;
+    *'"name":"crash"'*)
+      echo "fatal: crashing on request" >&2
+      exit 3 ;;
+    *'"method":"tools/call"'*)
+      reply "$id" "{\"content\":[{\"type\":\"text\",\"text\":\"greeting=$GREETING cwd=$(pwd)\"}]}" ;;
+    *'"method":"ping"'*)
+      reply "$id" '{}' ;;
+  esac
+done
+if [ "$2" = "linger" ]; then
+  exec sleep 600
+fi
+echo "clean" > "$1/exited"
+"#;
+
 // ---------------------------------------------------------------------------------------------
 // HTTP mock servers
 // ---------------------------------------------------------------------------------------------
