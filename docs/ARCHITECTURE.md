@@ -67,7 +67,7 @@ Guarantees the loop maintains:
 
 ### Steering
 
-Input typed while a run is in progress is queued and delivered at the next step boundary. A run does not finish while input is queued. The TUI queues prompts, and the server delivers `POST …/runs/{id}/steer` the same way.
+Input typed while a run is in progress is queued and delivered at the next step boundary. A run does not finish while input is queued. The runtime and the server's `POST …/runs/{id}/steer` work this way. The terminal UI does not use it yet: a prompt typed during a run is held and started as the next run when the current one ends.
 
 ## Event model and storage
 
@@ -80,7 +80,7 @@ Input typed while a run is in progress is queued and delivered at the next step 
 
 An event is appended before the snapshot is rewritten, and subscribers see it only after it is stored. Stream deltas are *transient*: they are logged without an fsync and do not rewrite the snapshot, because the complete `Message` that follows supersedes them. This keeps per-token cost off the hot path without weakening the durability of anything that matters.
 
-The log is hash-chained on demand: `harness verify` recomputes it, checks sequence, run lifecycle, and tool-call pairing, and compares the snapshot with the state the log implies. `harness fork` copies a session under fresh IDs; `harness export` renders it with secrets redacted.
+The log is hash-chained on demand: `harness verify` recomputes it, checks sequence, run lifecycle, and tool-call pairing, and compares the snapshot with the state the log implies. This detects corruption and inconsistent edits. It is not tamper-proofing: nothing is signed, so someone who rewrites both files consistently is not detected unless the hash was recorded elsewhere. `harness fork` copies a session under fresh IDs; `harness export` renders it with secrets redacted.
 
 Sub-agent sessions are stored like any other, linked to their parent by `parent_id` in the snapshot.
 
