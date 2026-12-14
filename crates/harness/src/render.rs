@@ -2,7 +2,9 @@
 
 use std::io::{IsTerminal, Write};
 
-use harness_core::{Event, EventKind, ToolCall, ToolResult, Usage};
+use harness_core::{
+    Event, EventKind, MICROS_PER_MINOR_UNIT, ModelPricing, ToolCall, ToolResult, Usage,
+};
 use serde_json::Value;
 
 const MAX_SUMMARY_CHARS: usize = 120;
@@ -149,17 +151,43 @@ pub fn format_usage(usage: Usage) -> String {
     line
 }
 
+/// Format a cost in micro-cents as dollars, keeping small amounts legible:
+/// `$0.0042`, `$0.37`, `$12.50`.
+#[must_use]
+pub fn format_cost(micros: u128) -> String {
+    let micro_dollars = micros / (MICROS_PER_MINOR_UNIT * 100 / 1_000_000);
+    let dollars = micro_dollars / 1_000_000;
+    let fraction = micro_dollars % 1_000_000;
+    if dollars == 0 && fraction < 10_000 {
+        format!("${dollars}.{:04}", fraction / 100)
+    } else {
+        format!("${dollars}.{:02}", fraction / 10_000)
+    }
+}
+
+/// Usage plus its list-price cost when the model's pricing is known.
+#[must_use]
+pub fn format_usage_and_cost(usage: Usage, pricing: Option<ModelPricing>) -> String {
+    match pricing {
+        Some(pricing) => {
+            format!("{} · {}", format_usage(usage), format_cost(pricing.cost(usage).total_micros()))
+        }
+        None => format_usage(usage),
+    }
+}
+
 /// Streams events to stdout (assistant text) and stderr (everything else).
 pub struct Renderer {
     style: Style,
     /// Whether assistant text has been written without a trailing newline.
     mid_line: bool,
+    pricing: Option<ModelPricing>,
 }
 
 impl Renderer {
     #[must_use]
-    pub const fn new(style: Style) -> Self {
-        Self { style, mid_line: false }
+    pub const fn new(style: Style, pricing: Option<ModelPricing>) -> Self {
+        Self { style, mid_line: false, pricing }
     }
 
     /// End a partially written assistant line so status output starts cleanly.
@@ -199,7 +227,8 @@ impl Renderer {
             }
             EventKind::RunFinished { usage, .. } => {
                 self.break_line();
-                eprintln!("{}", style.dim(&format!("  {}", format_usage(*usage))));
+                let summary = format_usage_and_cost(*usage, self.pricing);
+                eprintln!("{}", style.dim(&format!("  {summary}")));
             }
             _ => {}
         }
@@ -282,6 +311,19 @@ mod tests {
         };
         assert_eq!(format_usage(usage), "1.5k in · 20 out · 1.0k cached");
         assert_eq!(format_usage(Usage::default()), "0 in · 0 out");
+    }
+
+    #[test]
+    fn costs_are_formatted_in_dollars_from_micro_cents() {
+        // $3 / $15 per million tokens, expressed in micro-cents per million.
+        let pricing = ModelPricing::new(300_000_000, 1_500_000_000, 30_000_000, 375_000_000);
+        let usage = Usage { input_tokens: 1_000_000, output_tokens: 100_000, ..Usage::default() };
+        assert_eq!(format_cost(pricing.cost(usage).total_micros()), "$4.50");
+        let small = Usage { input_tokens: 1_000, output_tokens: 80, ..Usage::default() };
+        assert_eq!(format_cost(pricing.cost(small).total_micros()), "$0.0042");
+        assert_eq!(format_cost(0), "$0.0000");
+        assert_eq!(format_usage_and_cost(small, Some(pricing)), "1.0k in · 80 out · $0.0042");
+        assert_eq!(format_usage_and_cost(small, None), "1.0k in · 80 out");
     }
 
     #[test]

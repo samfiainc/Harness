@@ -8,7 +8,7 @@ use harness_tools::{Checkpoint, Workspace};
 use crate::{
     app::App,
     cli::AgentArgs,
-    render::{Renderer, format_usage},
+    render::{Renderer, format_tokens, format_usage_and_cost},
 };
 
 /// What the user typed at the prompt.
@@ -67,7 +67,7 @@ While the agent is working, Ctrl-C cancels the run.";
 pub async fn run(app: &App, args: &AgentArgs, first_prompt: Option<String>) -> Result<()> {
     let style = app.style;
     let mut session = app.open_session(args).await?;
-    let mut renderer = Renderer::new(style);
+    let mut renderer = Renderer::new(style, app.selection.pricing);
     let mut last_checkpoint: Option<RunId> = None;
     eprintln!(
         "{} {} · {} · mode {} · session {}",
@@ -138,7 +138,10 @@ fn print_status(app: &App, session: &Session) {
     eprintln!("mode      {}", app.agent.permissions().mode());
     eprintln!("workspace {}", session.workspace.display());
     eprintln!("messages  {}", session.messages.len());
-    eprintln!("tokens    {}", format_usage(session.usage));
+    eprintln!("tokens    {}", format_usage_and_cost(session.usage, app.selection.pricing));
+    if let Some(window) = app.selection.context_window {
+        eprintln!("context   {} token window", format_tokens(window.into()));
+    }
     let grants = app.agent.permissions().grants();
     if !grants.is_empty() {
         let rules: Vec<String> = grants.iter().map(ToString::to_string).collect();
