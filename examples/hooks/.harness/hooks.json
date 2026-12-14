@@ -1,0 +1,34 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|multi_edit|apply_patch|delete_file|move_file",
+        "hooks": [
+          { "type": "command", "command": "\"$HARNESS_PROJECT_DIR\"/.harness/hooks/protect-paths.py", "timeout": 10 }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|multi_edit|apply_patch",
+        "hooks": [
+          { "type": "command", "command": "\"$HARNESS_PROJECT_DIR\"/.harness/hooks/format-after-edit.py", "timeout": 30 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"$HARNESS_PROJECT_DIR\"/.harness/hooks/require-tests.sh ./run-tests.sh", "timeout": 300 }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "\"$HARNESS_PROJECT_DIR\"/.harness/hooks/add-context.sh", "timeout": 10 }
+        ]
+      }
+    ]
+  }
+}
