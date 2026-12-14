@@ -19,17 +19,24 @@ fn assert_outside_workspace(error: ToolError) {
 
 #[tokio::test]
 async fn nested_traversal_is_rejected_without_touching_outside_files() {
-    let workspace = tempdir().unwrap();
-    let outside = tempdir().unwrap();
-    let secret = outside.path().join("secret.txt");
+    let sandbox = tempdir().unwrap();
+    let workspace = sandbox.path().join("workspace");
+    let outside = sandbox.path().join("outside");
+    tokio::fs::create_dir(&workspace).await.unwrap();
+    tokio::fs::create_dir(&outside).await.unwrap();
+    let secret = outside.join("secret.txt");
     tokio::fs::write(&secret, "unchanged").await.unwrap();
-    let context = context(workspace.path());
+    let context = context(&workspace);
 
     assert_eq!(
         context.workspace.resolve("src/nested/../README.md").unwrap(),
         context.workspace.root().join("src/README.md")
     );
-    for path in ["../secret.txt", "src/../../secret.txt", "src/./../../../secret.txt"] {
+    for path in [
+        "../outside/secret.txt",
+        "src/../../outside/secret.txt",
+        "src/./../../../outside/secret.txt",
+    ] {
         assert_outside_workspace(context.workspace.resolve(path).unwrap_err());
         assert_outside_workspace(
             ReadFile.execute(json!({"path": path}), &context).await.unwrap_err(),
@@ -42,7 +49,7 @@ async fn nested_traversal_is_rejected_without_touching_outside_files() {
             .await
             .unwrap_err(),
     );
-    assert!(!workspace.path().parent().unwrap().join("created.txt").exists());
+    assert!(!sandbox.path().join("created.txt").exists());
     assert_eq!(tokio::fs::read_to_string(secret).await.unwrap(), "unchanged");
 }
 
@@ -102,6 +109,24 @@ async fn symlink_escapes_and_swaps_fail_closed_on_every_call() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn broken_symlink_parents_cannot_escape_when_their_target_is_missing() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let missing_target = outside.path().join("missing");
+    symlink(&missing_target, workspace.path().join("escape")).unwrap();
+    let context = context(workspace.path());
+
+    let result = WriteFile
+        .execute(json!({"path": "escape/nested/created.txt", "content": "attack"}), &context)
+        .await;
+    assert!(result.is_err(), "write followed a broken symlink outside the workspace");
+    assert!(!missing_target.exists(), "write created directories outside the workspace");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn unix_sockets_are_not_read_or_reported_as_regular_files() {
     use std::os::unix::net::UnixListener;
 
@@ -139,6 +164,36 @@ async fn unicode_paths_round_trip_without_normalizing_tool_input() {
     let read = ReadFile.execute(json!({"path": path}), &context).await.unwrap();
     assert!(read.output.contains(contents));
     assert_eq!(tokio::fs::read_to_string(workspace.path().join(path)).await.unwrap(), contents);
+}
+
+#[tokio::test]
+async fn textual_tool_outputs_respect_utf8_byte_budgets() {
+    let workspace = tempdir().unwrap();
+    let contents = "🦀é界".repeat(100);
+    tokio::fs::write(workspace.path().join("large.txt"), &contents).await.unwrap();
+    tokio::fs::write(workspace.path().join(format!("{}.txt", "🦀".repeat(20))), "needle")
+        .await
+        .unwrap();
+    let mut context = context(workspace.path());
+
+    for max_output_bytes in [0, 1, 2, 3, 4, 8, 64] {
+        context.max_output_bytes = max_output_bytes;
+        let output = ReadFile.execute(json!({"path": "large.txt"}), &context).await.unwrap();
+        assert!(output.truncated);
+        assert!(
+            output.output.len() <= max_output_bytes,
+            "read_file returned {} bytes with a {max_output_bytes}-byte budget",
+            output.output.len()
+        );
+    }
+
+    context.max_output_bytes = 64;
+    let search = SearchContent.execute(json!({"query": "🦀"}), &context).await.unwrap();
+    assert!(search.truncated);
+    assert!(search.output.len() <= 64, "search_content exceeded its output budget");
+    let list = ListFiles.execute(json!({}), &context).await.unwrap();
+    assert!(list.truncated);
+    assert!(list.output.len() <= 64, "list_files exceeded its output budget");
 }
 
 #[tokio::test]
