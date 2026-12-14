@@ -50,7 +50,7 @@ Useful flags on all of them:
     --lsp                      language-server tools and post-edit diagnostics
 ```
 
-Other commands: `sessions`, `show`, `export`, `fork`, `verify`, `checkpoints`, `rollback`, `models`, `mcp list|trust|untrust`, `doctor`. Every command has `--help`.
+Other commands: `sessions`, `show`, `export`, `fork`, `verify`, `checkpoints`, `rollback`, `models`, `mcp list|trust|untrust`, `eval run|report|compare`, `config`, `init`, `completions`, `doctor`. Every command has `--help`.
 
 ## Permissions
 
@@ -141,7 +141,8 @@ crates/harness-mcp        Model Context Protocol client
 crates/harness-lsp        Language Server Protocol client and tools
 crates/harness-server     HTTP, SSE, and WebSocket API
 crates/harness-tui        terminal UI
-crates/harness-eval*      evaluation manifests and benchmark adapters
+crates/harness-eval*      evaluation runner, verifiers, and benchmark adapters
+evals                     task suites (a 15-task offline smoke suite)
 docs                      architecture, decisions, tools, roadmap
 ```
 
@@ -159,6 +160,18 @@ What has **not** been verified:
 - **Live model providers.** Adapters are tested against recorded and hand-written protocol fixtures and local mock servers, not against the real APIs.
 - **Linux and Windows.** Development and test runs so far were on macOS. Both are type-checked and linted from macOS, and neither has run the test suite; the bubblewrap backend in particular has only been type-checked. [docs/PLATFORMS.md](docs/PLATFORMS.md) has the per-platform matrix and known gaps.
 - **Real language servers.** The LSP layer is tested against a scripted server speaking real LSP framing.
+
+## Evaluation
+
+`harness eval` runs a suite of tasks, each in an isolated workspace, and checks the result with a verifier that runs outside the agent.
+
+```sh
+harness eval run evals/smoke --reference --out /tmp/eval-reference   # offline: replays scripted solutions
+harness eval run evals/smoke --model anthropic/claude-fable-5-2 --attempts 3 --out /tmp/eval-fable
+harness eval compare /tmp/eval-a /tmp/eval-b --out /tmp/eval-diff
+```
+
+With `--reference`, each task's scripted solution is replayed through the real tools and loop, which makes the suite a regression test of Harness itself; all 15 smoke tasks pass that way. No suite has been run against a live model and no benchmark scores are claimed. See [`evals/README.md`](evals/README.md).
 
 ## Development
 
