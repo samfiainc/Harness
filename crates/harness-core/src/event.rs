@@ -30,6 +30,7 @@ impl Event {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum EventKind {
+    SessionCreated { title: String, workspace: std::path::PathBuf, model: String },
     RunStarted { model: String },
     RunFinished { reason: FinishReason, usage: Usage },
     RunCancelled,
@@ -50,6 +51,7 @@ pub enum EventKind {
 pub enum FinishReason {
     Completed,
     MaxSteps,
+    MaxTokens,
     Cancelled,
     ProviderError,
     ToolError,

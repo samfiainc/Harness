@@ -13,7 +13,13 @@ harness-core = { path = "../harness-core" }
 harness-provider = { path = "../harness-provider" }
 harness-tools = { path = "../harness-tools" }
 async-trait.workspace = true
+chrono.workspace = true
 futures.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3.23"

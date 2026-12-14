@@ -1,0 +1,60 @@
+use std::path::PathBuf;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use harness_core::{Event, Session, SessionId, SessionStatus};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("session not found: {0}")]
+    NotFound(SessionId),
+    #[error("event sequence conflict in session {session}: expected {expected}, got {actual}")]
+    SequenceConflict { session: SessionId, expected: u64, actual: u64 },
+    #[error("storage I/O failed for {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("storage serialization failed: {0}")]
+    Serialization(#[from] serde_json::Error),
+    #[error("storage task failed: {0}")]
+    Task(String),
+}
+
+impl StoreError {
+    pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Self::Io { path: path.into(), source }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionSummary {
+    pub id: SessionId,
+    pub title: String,
+    pub status: SessionStatus,
+    pub updated_at: DateTime<Utc>,
+    pub message_count: usize,
+}
+
+impl From<&Session> for SessionSummary {
+    fn from(session: &Session) -> Self {
+        Self {
+            id: session.id,
+            title: session.title.clone(),
+            status: session.status,
+            updated_at: session.updated_at,
+            message_count: session.messages.len(),
+        }
+    }
+}
+
+#[async_trait]
+pub trait SessionStore: Send + Sync + 'static {
+    async fn save(&self, session: &Session) -> Result<(), StoreError>;
+    async fn append(&self, event: &Event) -> Result<(), StoreError>;
+    async fn load(&self, id: SessionId) -> Result<Session, StoreError>;
+    async fn events(&self, id: SessionId) -> Result<Vec<Event>, StoreError>;
+    async fn list(&self) -> Result<Vec<SessionSummary>, StoreError>;
+}
