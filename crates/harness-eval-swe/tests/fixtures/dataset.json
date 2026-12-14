@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "name": "local-swe-fixture",
+  "revision": "sha256:8e26ca6db5c1f4a3a3d28f4e1c02f9a5e6a1a2c6f54c317bf09d52b48c",
+  "instances": [
+    {
+      "instance_id": "psf__requests-1",
+      "repo": "psf/requests",
+      "base_commit": "0123456789abcdef0123456789abcdef01234567",
+      "environment_setup_commit": "89abcdef0123456789abcdef0123456789abcdef",
+      "problem_statement": "The greeting ignores the supplied name. Return a personalized greeting.",
+      "hints_text": "Keep the public function signature unchanged.",
+      "created_at": "2024-01-02T03:04:05Z",
+      "version": "1.0",
+      "patch": "",
+      "test_patch": "",
+      "FAIL_TO_PASS": [
+        "tests/test_greeting.py::test_personalized_greeting"
+      ],
+      "PASS_TO_PASS": [
+        "tests/test_greeting.py::test_signature"
+      ]
+    }
+  ]
+}

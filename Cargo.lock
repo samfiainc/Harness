@@ -759,6 +759,15 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+name = "harness-eval-swe"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

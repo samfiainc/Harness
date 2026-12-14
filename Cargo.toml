@@ -4,6 +4,7 @@ members = [
     "crates/harness-core",
     "crates/harness-mcp",
     "crates/harness-eval",
+    "crates/harness-eval-swe",
     "crates/harness-provider",
     "crates/harness-runtime",
     "crates/harness-server",
