@@ -105,6 +105,63 @@ impl Message {
         self.tool_calls = tool_calls;
         self
     }
+
+    /// Key in [`Self::metadata`] that holds opaque provider continuation state.
+    ///
+    /// Some providers return data that must be sent back unmodified on later
+    /// requests: signed or encrypted reasoning that accompanies a tool call,
+    /// for example. A provider adapter produces the value for an assistant
+    /// message and reads it again when that message is part of a request. The
+    /// value is opaque to everything else: store it with the message, never
+    /// edit it, and never show it to the user. It is safe to drop; the model
+    /// then continues without the reasoning it carried.
+    pub const PROVIDER_STATE_KEY: &'static str = "provider_state";
+
+    /// The opaque provider continuation state stored with this message.
+    #[must_use]
+    pub fn provider_state(&self) -> Option<&Value> {
+        self.metadata.get(Self::PROVIDER_STATE_KEY).filter(|state| !state.is_null())
+    }
+
+    /// Stores provider continuation state, keeping other metadata.
+    ///
+    /// Metadata that is not a JSON object is replaced, since it cannot hold a
+    /// key.
+    pub fn set_provider_state(&mut self, state: Value) {
+        if state.is_null() {
+            self.clear_provider_state();
+            return;
+        }
+        match &mut self.metadata {
+            Value::Object(metadata) => {
+                metadata.insert(Self::PROVIDER_STATE_KEY.to_owned(), state);
+            }
+            metadata => {
+                let mut object = serde_json::Map::new();
+                object.insert(Self::PROVIDER_STATE_KEY.to_owned(), state);
+                *metadata = Value::Object(object);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn with_provider_state(mut self, state: Value) -> Self {
+        self.set_provider_state(state);
+        self
+    }
+
+    /// Removes provider continuation state and returns it.
+    ///
+    /// Metadata left empty becomes `null` again so the message serializes as
+    /// it did before the state was attached.
+    pub fn clear_provider_state(&mut self) -> Option<Value> {
+        let Value::Object(metadata) = &mut self.metadata else { return None };
+        let state = metadata.remove(Self::PROVIDER_STATE_KEY);
+        if metadata.is_empty() {
+            self.metadata = Value::Null;
+        }
+        state.filter(|state| !state.is_null())
+    }
 }
 
 #[cfg(test)]
@@ -119,6 +176,44 @@ mod tests {
             .push(ContentPart::Image { media_type: "image/png".into(), data: "AAAA".into() });
         message.content.push(ContentPart::text("world"));
         assert_eq!(message.text(), "hello\nworld");
+    }
+
+    #[test]
+    fn provider_state_round_trips_without_disturbing_other_metadata() {
+        let mut message = Message::assistant("done");
+        assert_eq!(message.provider_state(), None);
+        assert_eq!(message.clear_provider_state(), None);
+
+        message.metadata = serde_json::json!({"is_error": false});
+        message.set_provider_state(serde_json::json!({"anthropic": {"content": []}}));
+        assert_eq!(message.metadata["is_error"], false);
+        assert_eq!(
+            message.provider_state(),
+            Some(&serde_json::json!({"anthropic": {"content": []}}))
+        );
+        let decoded: Message =
+            serde_json::from_str(&serde_json::to_string(&message).unwrap()).unwrap();
+        assert_eq!(decoded.provider_state(), message.provider_state());
+
+        assert!(message.clear_provider_state().is_some());
+        assert_eq!(message.metadata, serde_json::json!({"is_error": false}));
+    }
+
+    #[test]
+    fn provider_state_replaces_non_object_metadata_and_clears_back_to_null() {
+        let mut message =
+            Message::assistant("done").with_provider_state(serde_json::json!({"a": 1}));
+        assert_eq!(message.metadata, serde_json::json!({"provider_state": {"a": 1}}));
+        message.clear_provider_state();
+        assert_eq!(message.metadata, Value::Null);
+
+        message.metadata = serde_json::json!("note");
+        message.set_provider_state(serde_json::json!(7));
+        assert_eq!(message.provider_state(), Some(&serde_json::json!(7)));
+        // Storing null is the same as clearing.
+        message.set_provider_state(Value::Null);
+        assert_eq!(message.provider_state(), None);
+        assert_eq!(message.metadata, Value::Null);
     }
 
     #[test]

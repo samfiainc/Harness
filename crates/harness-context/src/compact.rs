@@ -362,6 +362,7 @@ pub async fn compact_messages(
             max_output_tokens: config.summary_max_output_tokens,
             temperature: config.temperature,
             metadata: json!({"purpose": "context_compaction", "part": index + 1, "parts": total}),
+            ..CompletionRequest::default()
         };
         match run_summariser(provider, request, &cancellation).await {
             Ok((text, call_usage)) => {

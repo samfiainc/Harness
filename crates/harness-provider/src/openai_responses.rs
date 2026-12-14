@@ -1,8 +1,16 @@
 //! OpenAI Responses API streaming support.
 //!
-//! Assistant messages can replay encrypted reasoning by setting
-//! `metadata.openai_responses.reasoning_items` to the reasoning output items returned by OpenAI.
-//! The items are sent before the assistant message and its function calls.
+//! Reasoning models return opaque `reasoning` output items that must be sent
+//! back, with the other output items of the turn and in their original order,
+//! for the model to continue its reasoning after a tool call. The adapter
+//! records a turn's output items in the request's
+//! [`ProviderStateSink`](crate::ProviderStateSink) and replays them from the
+//! assistant message's provider state.
+//! <https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context>
+//!
+//! The older `metadata.openai_responses.reasoning_items` on an assistant
+//! message is still honoured: those items are sent before the message and its
+//! function calls.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,15 +27,20 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream,
-    RateLimitTracker, StopReason, StreamEvent, http,
+    CompletionRequest, ModelCatalog, ModelOption, ModelProvider, ProviderError, ProviderErrorKind,
+    ProviderId, ProviderStateSink, ProviderStream, RateLimitTracker, ReasoningControl, StopReason,
+    StreamEvent, TopEffort, http, image, provider_state,
 };
+
+/// Key of this adapter's entry in a message's provider state.
+const STATE_API: &str = "openai_responses";
 
 pub struct OpenAiResponsesProvider {
     client: Client,
     api_key: SecretString,
     base_url: String,
     rate_limits: Option<RateLimitTracker>,
+    catalog: ModelCatalog,
 }
 
 impl OpenAiResponsesProvider {
@@ -42,7 +55,17 @@ impl OpenAiResponsesProvider {
             api_key,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             rate_limits: None,
+            catalog: ModelCatalog::built_in(),
         })
+    }
+
+    /// Replaces the catalog consulted for each model's reasoning scale and
+    /// sampling restrictions. The default is the built-in catalog. A model
+    /// the catalog does not know is treated as a reasoning model.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.catalog = catalog;
+        self
     }
 
     pub fn from_env() -> Result<Self, ProviderError> {
@@ -80,18 +103,21 @@ impl ModelProvider for OpenAiResponsesProvider {
         if cancellation.is_cancelled() {
             return Err(ProviderError::cancelled());
         }
-        let body = request_body(&request)?;
+        let body = request_body(&request, &self.catalog)?;
+        let mut builder = self
+            .client
+            .post(self.endpoint())
+            .bearer_auth(self.api_key.expose_secret())
+            .header(header::ACCEPT, "text/event-stream");
+        if let Some(request_id) = http::client_request_id(&request.metadata) {
+            builder = builder.header(http::OPENAI_CLIENT_REQUEST_ID, request_id);
+        }
         let response = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
-            response = self
-                .client
-                .post(self.endpoint())
-                .bearer_auth(self.api_key.expose_secret())
-                .header(header::ACCEPT, "text/event-stream")
-                .json(&body)
-                .send() => response
-                    .map_err(|error| ProviderError::new(ProviderErrorKind::Network, error.to_string()))?,
+            response = builder.json(&body).send() => {
+                response.map_err(|error| http::transport_error(&error))?
+            }
         };
         http::record_rate_limits(
             self.rate_limits.as_ref(),
@@ -103,18 +129,29 @@ impl ModelProvider for OpenAiResponsesProvider {
         let status = response.status();
         if !status.is_success() {
             let retry_after = http::retry_after(response.headers());
+            let request_id = http::response_request_id(response.headers());
             let message = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
                 message = http::read_error_body(response) => message,
             };
-            return Err(api_error(status, &message, retry_after));
+            let mut error = api_error(status, &message, retry_after);
+            if let Some(request_id) = request_id {
+                error.message.push_str(&format!(" (request {request_id})"));
+            }
+            return Err(error);
         }
-        Ok(Box::pin(responses_stream(response, cancellation)))
+        let capture = request.provider_state.map(|sink| (sink, request.model));
+        Ok(Box::pin(responses_stream(response, cancellation, capture)))
     }
 }
 
-fn request_body(request: &CompletionRequest) -> Result<Value, ProviderError> {
+fn request_body(
+    request: &CompletionRequest,
+    catalog: &ModelCatalog,
+) -> Result<Value, ProviderError> {
+    let spec = catalog.find_for_provider(ProviderId::OpenAi, &request.model);
+    image::validate(request, &image::OPENAI, spec)?;
     let mut input = Vec::new();
     for message in &request.messages {
         append_message(&mut input, message)?;
@@ -126,8 +163,46 @@ fn request_body(request: &CompletionRequest) -> Result<Value, ProviderError> {
         "stream": true,
         "include": ["reasoning.encrypted_content"],
     });
+    if let Some(reasoning) = request.reasoning {
+        // `reasoning.effort` values are model-dependent; `summary: "auto"`
+        // asks for the most detailed summary the model offers, which is what
+        // the adapter streams as reasoning text.
+        // <https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort>
+        // <https://developers.openai.com/api/docs/guides/reasoning#reasoning-summaries>
+        let top = match spec.map(|spec| spec.reasoning_control) {
+            Some(ReasoningControl::Effort { top, .. }) => Some(top),
+            Some(ReasoningControl::None) => None,
+            // No OpenAI model takes a budget, and a model newer than the
+            // catalog is assumed to reason: both get the common scale.
+            Some(ReasoningControl::Budget) | None => Some(TopEffort::High),
+        };
+        match top {
+            Some(top) => {
+                if reasoning.budget_tokens.is_some() {
+                    tracing::debug!(
+                        model = %request.model,
+                        "OpenAI models are steered by effort; the thinking budget is ignored"
+                    );
+                }
+                body["reasoning"] =
+                    json!({"effort": top.wire_name(reasoning.effort), "summary": "auto"});
+            }
+            None => tracing::debug!(
+                model = %request.model,
+                "model does not support reasoning; the reasoning option is ignored"
+            ),
+        }
+    }
     if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
+        if spec.is_none_or(|spec| spec.supports(ModelOption::Temperature)) {
+            body["temperature"] = json!(temperature);
+        } else {
+            tracing::debug!(
+                model = %request.model,
+                temperature,
+                "model does not accept a sampling temperature; it is not sent"
+            );
+        }
     }
     if !request.tools.is_empty() {
         body["tools"] = request.tools.iter().map(tool_json).collect();
@@ -170,6 +245,10 @@ fn append_message(input: &mut Vec<Value>, message: &Message) -> Result<(), Provi
             }));
         }
         Role::Assistant => {
+            if let Some(items) = replayed_output_items(message) {
+                input.extend(items);
+                return Ok(());
+            }
             input.extend(reasoning_replay_items(message)?);
             let content = message
                 .content
@@ -190,26 +269,76 @@ fn append_message(input: &mut Vec<Value>, message: &Message) -> Result<(), Provi
             }));
         }
         Role::Tool => {
-            if message.content.iter().any(|part| !matches!(part, ContentPart::Text { .. })) {
-                return Err(ProviderError::new(
-                    ProviderErrorKind::InvalidRequest,
-                    "tool output images are not supported",
-                ));
-            }
             let call_id = message.tool_call_id.as_ref().ok_or_else(|| {
                 ProviderError::new(
                     ProviderErrorKind::InvalidRequest,
                     "tool message has no tool_call_id",
                 )
             })?;
+            // The output of a function call is a string or, for functions
+            // that return images, an array of `input_text` and `input_image`.
+            // <https://developers.openai.com/api/docs/guides/function-calling>
+            let output = if image::has_images(message) {
+                message
+                    .content
+                    .iter()
+                    .filter(|part| !matches!(part, ContentPart::Text { text } if text.is_empty()))
+                    .map(|part| input_content_json(part, Role::User))
+                    .collect::<Result<Value, _>>()?
+            } else {
+                json!(message.text())
+            };
             input.push(json!({
                 "type": "function_call_output",
                 "call_id": call_id,
-                "output": message.text(),
+                "output": output,
             }));
         }
     }
     Ok(())
+}
+
+/// The turn's output items as OpenAI returned them, from the provider state.
+///
+/// They are replayed verbatim, which keeps each reasoning item next to the
+/// function call it led to and preserves fields such as a message's `phase`.
+/// If the message no longer matches the items (its text was edited, a call
+/// was removed), `None` falls back to rebuilding the turn from the message,
+/// without reasoning.
+fn replayed_output_items(message: &Message) -> Option<Vec<Value>> {
+    let items = provider_state::for_api(message, STATE_API)?.get("output")?.as_array()?;
+    let mut calls = message.tool_calls.iter();
+    let mut text = String::new();
+    let mut consistent = true;
+    for item in items {
+        match item_type(item) {
+            Some("reasoning") => {}
+            Some("message") => {
+                for part in item.get("content").and_then(Value::as_array).into_iter().flatten() {
+                    if part.get("type").and_then(Value::as_str) == Some("output_text") {
+                        text.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
+                    }
+                }
+            }
+            Some("function_call") => {
+                let field = |name: &str| item.get(name).and_then(Value::as_str);
+                consistent &= calls.next().is_some_and(|call| {
+                    field("call_id") == Some(call.id.0.as_str())
+                        && field("name") == Some(call.name.as_str())
+                });
+            }
+            _ => consistent = false,
+        }
+    }
+    if !consistent || calls.next().is_some() || text != message.text() {
+        tracing::debug!(
+            message = %message.id,
+            "assistant message no longer matches its recorded output items; \
+             sending it without reasoning items"
+        );
+        return None;
+    }
+    Some(items.clone())
 }
 
 fn reasoning_replay_items(message: &Message) -> Result<Vec<Value>, ProviderError> {
@@ -265,7 +394,7 @@ fn input_content_json(part: &ContentPart, role: Role) -> Result<Value, ProviderE
         ContentPart::Text { text } => Ok(json!({"type": "input_text", "text": text})),
         ContentPart::Image { media_type, data } if role == Role::User => Ok(json!({
             "type": "input_image",
-            "image_url": format!("data:{media_type};base64,{data}"),
+            "image_url": format!("data:{};base64,{data}", image::media_type(media_type, data)),
         })),
         ContentPart::Image { .. } => Err(ProviderError::new(
             ProviderErrorKind::InvalidRequest,
@@ -300,6 +429,9 @@ struct ResponseState {
     text_delta_items: BTreeSet<String>,
     reasoning_delta_items: BTreeSet<String>,
     emitted_tool_call: bool,
+    /// Completed output items by position, kept for the provider state.
+    output_items: BTreeMap<u64, Value>,
+    has_reasoning_item: bool,
 }
 
 struct EventBatch {
@@ -402,8 +534,29 @@ impl ResponseState {
         }
     }
 
+    /// Keeps a completed output item for the provider state.
+    fn record_output_item(&mut self, value: &Value, item: &Value) {
+        if !matches!(item_type(item), Some("reasoning" | "message" | "function_call")) {
+            return;
+        }
+        self.has_reasoning_item |= item_type(item) == Some("reasoning");
+        let next = self.output_items.keys().next_back().map_or(0, |last| last + 1);
+        let index = value.get("output_index").and_then(Value::as_u64).unwrap_or(next);
+        self.output_items.insert(index, item.clone());
+    }
+
+    /// The provider state of a finished turn, when it contains reasoning.
+    fn provider_state(&mut self, model: &str) -> Option<Value> {
+        if !self.has_reasoning_item {
+            return None;
+        }
+        let output = std::mem::take(&mut self.output_items).into_values().collect::<Vec<_>>();
+        Some(provider_state::wrap(STATE_API, json!({"model": model, "output": output})))
+    }
+
     fn output_item_done(&mut self, value: &Value) -> Result<EventBatch, ProviderError> {
         let item = required_item(value)?;
+        self.record_output_item(value, item);
         match item_type(item) {
             Some("function_call") => {
                 let item_id = required_string(item, "id", "function call output item")?;
@@ -543,6 +696,7 @@ impl PendingFunctionCall {
 fn responses_stream(
     response: reqwest::Response,
     cancellation: CancellationToken,
+    capture: Option<(ProviderStateSink, String)>,
 ) -> impl futures::Stream<Item = Result<StreamEvent, ProviderError>> + Send {
     async_stream::stream! {
         let mut events = response.bytes_stream().eventsource();
@@ -595,12 +749,21 @@ fn responses_stream(
         if let Some(usage) = terminal.usage {
             yield Ok(StreamEvent::Usage(usage));
         }
+        if let Some((sink, model)) = capture
+            && let Some(provider_state) = state.provider_state(&model)
+        {
+            sink.set(provider_state);
+        }
         yield Ok(StreamEvent::Done(terminal.stop_reason));
     }
 }
 
 /// Converts provider usage into Harness usage, whose categories are disjoint:
-/// `input_tokens` excludes the tokens also counted as cache reads.
+/// `input_tokens` excludes the tokens also counted as cache reads or writes.
+///
+/// `usage.input_tokens` is the whole prompt; `input_tokens_details` breaks
+/// out `cached_tokens` and `cache_write_tokens`, which do not overlap.
+/// <https://developers.openai.com/api/docs/guides/prompt-caching>
 fn parse_usage(value: &Value) -> Usage {
     let prompt_tokens = value.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
     let cache_read_tokens = value
@@ -608,11 +771,16 @@ fn parse_usage(value: &Value) -> Usage {
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .min(prompt_tokens);
+    let cache_write_tokens = value
+        .pointer("/input_tokens_details/cache_write_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(prompt_tokens - cache_read_tokens);
     Usage {
-        input_tokens: prompt_tokens - cache_read_tokens,
+        input_tokens: prompt_tokens - cache_read_tokens - cache_write_tokens,
         output_tokens: value.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
         cache_read_tokens,
-        cache_write_tokens: 0,
+        cache_write_tokens,
     }
 }
 
@@ -639,6 +807,413 @@ fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> P
     );
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod request_id_tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    /// Answers each connection with HTTP 400 and returns the request heads.
+    async fn rejecting_server(
+        connections: usize,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for _ in 0..connections {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut received = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    received.extend_from_slice(&buffer[..read]);
+                    if read == 0 || String::from_utf8_lossy(&received).contains("\"stream\":true") {
+                        break;
+                    }
+                }
+                let body = r#"{"error":{"message":"bad request"}}"#;
+                let response = format!(
+                    "HTTP/1.1 400 Bad Request\r\nx-request-id: req_server_1\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                heads.push(String::from_utf8_lossy(&received).to_ascii_lowercase());
+            }
+            heads
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn every_attempt_of_a_step_carries_the_same_client_request_id() {
+        let (base_url, server) = rejecting_server(3).await;
+        let provider =
+            OpenAiResponsesProvider::new(SecretString::from("secret"), base_url).unwrap();
+        let request = |step: u32, run: Option<&str>| {
+            let mut request = CompletionRequest::new("gpt-4.1", vec![Message::user("hi")]);
+            request.metadata = match run {
+                Some(run) => json!({"run_id": run, "step": step}),
+                None => Value::Null,
+            };
+            request
+        };
+        let mut errors = Vec::new();
+        for request in [request(4, Some("run-9")), request(4, Some("run-9")), request(1, None)] {
+            errors.push(provider.complete(request, CancellationToken::new()).await.err().unwrap());
+        }
+        let heads = server.await.unwrap();
+        assert!(heads[0].contains("x-client-request-id: harness-run-9-4"), "{}", heads[0]);
+        assert!(heads[1].contains("x-client-request-id: harness-run-9-4"), "{}", heads[1]);
+        assert!(!heads[2].contains("x-client-request-id"), "{}", heads[2]);
+        // The provider's own request ID is reported with the failure.
+        assert_eq!(errors[0].kind, ProviderErrorKind::InvalidRequest);
+        assert!(errors[0].message.ends_with("(request req_server_1)"), "{}", errors[0]);
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::image::test_images::{JPEG, PNG};
+
+    fn image(media_type: &str, data: &str) -> ContentPart {
+        ContentPart::Image { media_type: media_type.into(), data: data.into() }
+    }
+
+    #[test]
+    fn user_images_are_input_images_and_tool_images_join_the_function_output() {
+        let mut user = Message::user("What changed?");
+        user.content.push(image("image/png", PNG));
+        let mut tool = Message::tool("call_1".into(), "screenshot", "after the click");
+        tool.content.push(image("image/png", JPEG));
+        let mut image_only = Message::tool("call_2".into(), "screenshot", "");
+        image_only.content.push(image("image/png", PNG));
+        let request = CompletionRequest::new("gpt-6.2-sol", vec![user, tool, image_only]);
+        let body = request_body(&request, &ModelCatalog::built_in()).unwrap();
+        assert_eq!(
+            body["input"],
+            json!([
+                {"role": "user", "content": [
+                    {"type": "input_text", "text": "What changed?"},
+                    {"type": "input_image", "image_url": format!("data:image/png;base64,{PNG}")},
+                ]},
+                {"type": "function_call_output", "call_id": "call_1", "output": [
+                    {"type": "input_text", "text": "after the click"},
+                    {"type": "input_image", "image_url": format!("data:image/jpeg;base64,{JPEG}")},
+                ]},
+                {"type": "function_call_output", "call_id": "call_2", "output": [
+                    {"type": "input_image", "image_url": format!("data:image/png;base64,{PNG}")},
+                ]},
+            ])
+        );
+    }
+
+    #[test]
+    fn text_only_tool_output_stays_a_string_and_bad_images_are_rejected() {
+        let tool = Message::tool("call_1".into(), "read_file", "contents");
+        let body =
+            request_body(&CompletionRequest::new("gpt-4.1", vec![tool]), &ModelCatalog::built_in())
+                .unwrap();
+        assert_eq!(body["input"][0]["output"], "contents");
+
+        let mut user = Message::user("look");
+        user.content.push(image("image/tiff", "AAAA"));
+        let error =
+            request_body(&CompletionRequest::new("gpt-4.1", vec![user]), &ModelCatalog::built_in())
+                .unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(error.message.contains("OpenAI does not accept `image/tiff`"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    fn reasoning_item() -> Value {
+        json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [{"type": "summary_text", "text": "Need the file."}],
+            "encrypted_content": "gAAAA-opaque",
+        })
+    }
+
+    fn message_item() -> Value {
+        json!({
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": "Reading.", "annotations": []}],
+        })
+    }
+
+    fn call_item() -> Value {
+        json!({
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": "read_file",
+            "arguments": "{\"path\":\"a.rs\"}",
+            "status": "completed",
+        })
+    }
+
+    fn done(index: u64, item: Value) -> Value {
+        json!({"type": "response.output_item.done", "output_index": index, "item": item})
+    }
+
+    fn assistant(state: Value) -> Message {
+        Message::assistant("Reading.")
+            .with_tool_calls(vec![ToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "a.rs"}),
+            }])
+            .with_provider_state(state)
+    }
+
+    fn turn_state() -> Value {
+        json!({"openai_responses": {
+            "model": "gpt-6.2-sol",
+            "output": [reasoning_item(), message_item(), call_item()],
+        }})
+    }
+
+    #[test]
+    fn completed_output_items_become_the_turn_state_in_output_order() {
+        let mut state = ResponseState::default();
+        // Items may complete out of order; `output_index` decides.
+        for event in [done(1, message_item()), done(0, reasoning_item()), done(2, call_item())] {
+            state.handle(&event).unwrap();
+        }
+        // Items this adapter never sends back are left out.
+        state.handle(&done(3, json!({"type": "web_search_call", "id": "ws_1"}))).unwrap();
+        assert_eq!(state.provider_state("gpt-6.2-sol"), Some(turn_state()));
+    }
+
+    #[test]
+    fn a_turn_without_reasoning_items_has_no_state() {
+        let mut state = ResponseState::default();
+        state.handle(&done(0, message_item())).unwrap();
+        state.handle(&done(1, call_item())).unwrap();
+        assert_eq!(state.provider_state("gpt-4.1"), None);
+    }
+
+    #[test]
+    fn the_recorded_items_are_replayed_verbatim_before_the_tool_output() {
+        let request = CompletionRequest::new(
+            "gpt-6.2-sol",
+            vec![
+                Message::user("Fix it"),
+                assistant(turn_state()),
+                Message::tool("call_1".into(), "read_file", "fn main() {}"),
+            ],
+        );
+        let body = request_body(&request, &ModelCatalog::built_in()).unwrap();
+        assert_eq!(
+            body["input"],
+            json!([
+                {"role": "user", "content": [{"type": "input_text", "text": "Fix it"}]},
+                reasoning_item(),
+                message_item(),
+                call_item(),
+                {"type": "function_call_output", "call_id": "call_1", "output": "fn main() {}"},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_message_that_no_longer_matches_is_rebuilt_without_reasoning() {
+        let rebuilt = |message: Message| {
+            let mut input = Vec::new();
+            append_message(&mut input, &message).unwrap();
+            json!(input)
+        };
+        let plain = json!([
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Reading."}]},
+            {"type": "function_call", "call_id": "call_1", "name": "read_file", "arguments": "{\"path\":\"a.rs\"}"},
+        ]);
+
+        let mut renamed = assistant(turn_state());
+        renamed.tool_calls[0].name = "other".into();
+        assert_eq!(rebuilt(renamed)[1]["name"], "other");
+
+        let mut edited = assistant(turn_state());
+        edited.content = vec![ContentPart::text("Reading. [pruned]")];
+        assert_eq!(rebuilt(edited)[0]["content"][0]["text"], "Reading. [pruned]");
+
+        let mut extra = assistant(turn_state());
+        extra.tool_calls.push(ToolCall::new("list", json!({})));
+        assert_eq!(rebuilt(extra).as_array().unwrap().len(), 3);
+
+        for broken in [
+            json!({"openai_responses": {"output": [{"type": "web_search_call"}]}}),
+            json!({"openai_responses": {"output": "nope"}}),
+            json!({"anthropic": {"content": []}}),
+        ] {
+            assert_eq!(rebuilt(assistant(broken.clone())), plain, "{broken}");
+        }
+    }
+
+    #[test]
+    fn legacy_reasoning_metadata_still_precedes_the_rebuilt_turn() {
+        let mut message = Message::assistant("Reading.");
+        message.metadata = json!({"openai_responses": {"reasoning_items": [reasoning_item()]}});
+        let mut input = Vec::new();
+        append_message(&mut input, &message).unwrap();
+        assert_eq!(input[0], reasoning_item());
+        assert_eq!(input[1]["type"], "message");
+    }
+
+    #[tokio::test]
+    async fn state_reaches_the_sink_before_done() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 8192];
+            let _ = socket.read(&mut request).await.unwrap();
+            let events = [
+                done(0, reasoning_item()),
+                json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Reading."}),
+                done(1, message_item()),
+                done(2, call_item()),
+                json!({"type": "response.completed", "response": {
+                    "status": "completed",
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                }}),
+            ];
+            let mut response = String::from(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            );
+            for event in events {
+                response.push_str(&format!("data: {event}\n\n"));
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let provider =
+            OpenAiResponsesProvider::new(SecretString::from("secret"), format!("http://{address}"))
+                .unwrap();
+        let sink = ProviderStateSink::new();
+        let request = CompletionRequest::new("gpt-6.2-sol", vec![Message::user("Fix it")])
+            .with_provider_state(sink.clone());
+        let events = provider
+            .complete(request, CancellationToken::new())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(events.last(), Some(&StreamEvent::Done(StopReason::ToolUse)));
+        // The summary of a reasoning item that streamed no deltas is still shown.
+        assert!(events.contains(&StreamEvent::ReasoningDelta("Need the file.".into())));
+        assert_eq!(sink.take(), Some(turn_state()));
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use crate::{ReasoningConfig, ReasoningEffort};
+
+    fn body(model: &str, reasoning: Option<ReasoningConfig>) -> Value {
+        let mut request = CompletionRequest::new(model, vec![Message::user("hi")]);
+        request.reasoning = reasoning;
+        request.max_output_tokens = 300;
+        request.temperature = Some(0.5);
+        request_body(&request, &ModelCatalog::built_in()).unwrap()
+    }
+
+    #[test]
+    fn reasoning_models_get_an_effort_and_a_summary() {
+        assert_eq!(
+            body("gpt-6.2-sol", Some(ReasoningEffort::High.into())),
+            json!({
+                "model": "gpt-6.2-sol",
+                "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+                "max_output_tokens": 300,
+                "stream": true,
+                "include": ["reasoning.encrypted_content"],
+                "reasoning": {"effort": "high", "summary": "auto"},
+            })
+        );
+    }
+
+    #[test]
+    fn max_effort_is_clamped_and_budgets_are_ignored() {
+        let max = Some(ReasoningConfig::new(ReasoningEffort::Max).with_budget_tokens(50_000));
+        for (model, wire) in
+            [("gpt-6.3-astra", "max"), ("gpt-5.5", "xhigh"), ("gpt-5.1", "high"), ("gpt-9", "high")]
+        {
+            assert_eq!(
+                body(model, max)["reasoning"],
+                json!({"effort": wire, "summary": "auto"}),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn models_without_reasoning_ignore_the_option() {
+        let body = body("gpt-4.1", Some(ReasoningEffort::High.into()));
+        assert!(body.get("reasoning").is_none());
+        assert_eq!(body["temperature"], 0.5);
+    }
+
+    #[test]
+    fn no_option_sends_no_reasoning_and_fixed_sampling_models_get_no_temperature() {
+        let body = body("gpt-6.2-sol", None);
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("temperature").is_none());
+        // Unknown models get what the caller asked for.
+        assert_eq!(self::body("gpt-9", None)["temperature"], 0.5);
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn cache_reads_and_writes_are_subtracted_from_the_prompt() {
+        // The worked example from the prompt-caching guide.
+        let usage = parse_usage(&json!({
+            "input_tokens": 12_000,
+            "output_tokens": 300,
+            "input_tokens_details": {"cached_tokens": 4_000, "cache_write_tokens": 7_000},
+        }));
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 1_000,
+                output_tokens: 300,
+                cache_read_tokens: 4_000,
+                cache_write_tokens: 7_000,
+            }
+        );
+        let odd = parse_usage(&json!({
+            "input_tokens": 10,
+            "input_tokens_details": {"cached_tokens": 50, "cache_write_tokens": 50},
+        }));
+        assert_eq!((odd.input_tokens, odd.cache_read_tokens, odd.cache_write_tokens), (0, 10, 0));
+    }
 }
 
 #[cfg(test)]
@@ -683,9 +1258,10 @@ mod tests {
             max_output_tokens: 123,
             temperature: Some(0.2),
             metadata: json!({"run_id": "run-1", "step": 2}),
+            ..CompletionRequest::default()
         };
 
-        let body = request_body(&request).unwrap();
+        let body = request_body(&request, &ModelCatalog::built_in()).unwrap();
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(body["metadata"], json!({"run_id": "run-1", "step": "2"}));
         assert_eq!(body["input"][0]["role"], "system");
@@ -708,7 +1284,9 @@ mod tests {
         message.metadata = json!({
             "openai_responses": {"reasoning_items": [{"type": "message"}]}
         });
-        let error = request_body(&CompletionRequest::new("test", vec![message])).unwrap_err();
+        let error =
+            request_body(&CompletionRequest::new("test", vec![message]), &ModelCatalog::built_in())
+                .unwrap_err();
         assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
     }
 

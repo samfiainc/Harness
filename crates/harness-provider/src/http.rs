@@ -62,6 +62,58 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         .or_else(|| parse_retry_after(headers, Utc::now()))
 }
 
+/// Request header for a caller-chosen request ID on the OpenAI API.
+///
+/// OpenAI logs the value and can look a request up by it when no response,
+/// and so no `x-request-id`, ever arrived. It must be ASCII and at most 512
+/// characters, or the request fails with a 400.
+/// <https://developers.openai.com/api/reference/overview>
+pub(crate) const OPENAI_CLIENT_REQUEST_ID: &str = "X-Client-Request-Id";
+
+/// Longest client request ID this crate sends.
+const MAX_CLIENT_REQUEST_ID_CHARS: usize = 128;
+
+/// A stable ID for one logical request, derived from `run_id` and `step` in
+/// [`CompletionRequest::metadata`](crate::CompletionRequest::metadata).
+///
+/// Every attempt of the same step gets the same ID, so a retry after a
+/// network failure can be matched to the attempt the provider may already
+/// have received. `None` when the metadata names no run.
+pub(crate) fn client_request_id(metadata: &serde_json::Value) -> Option<String> {
+    let field = |name: &str| match metadata.get(name)? {
+        serde_json::Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    };
+    let run_id = field("run_id")?;
+    let mut id = format!("harness-{run_id}");
+    if let Some(step) = field("step") {
+        id.push('-');
+        id.push_str(&step);
+    }
+    // Header-safe by construction: anything else becomes `_`.
+    let id = id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(MAX_CLIENT_REQUEST_ID_CHARS)
+        .collect();
+    Some(id)
+}
+
+/// The provider's own ID for a response, for error messages.
+pub(crate) fn response_request_id(headers: &HeaderMap) -> Option<String> {
+    ["x-request-id", "request-id"]
+        .into_iter()
+        .find_map(|name| headers.get(name)?.to_str().ok())
+        .map(|id| excerpt(id).chars().take(128).collect())
+}
+
 /// Which vendor's rate-limit header names a response uses.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RateLimitHeaders {
@@ -185,6 +237,58 @@ mod tests {
         assert!(tracker.snapshot("openai", "gpt").is_none());
         record_rate_limits(None, RateLimitHeaders::OpenAi, "openai", "gpt", &HeaderMap::new());
         assert_eq!(tracker.len(), 2);
+    }
+
+    #[test]
+    fn client_request_id_is_stable_safe_and_absent_without_a_run() {
+        use serde_json::json;
+
+        let id = |metadata| client_request_id(&metadata);
+        assert_eq!(id(json!({"run_id": "run-42", "step": 3})).as_deref(), Some("harness-run-42-3"));
+        // Same step, same ID: that is what makes a retry recognisable.
+        assert_eq!(
+            id(json!({"run_id": "run-42", "step": 3})),
+            id(json!({"step": 3, "run_id": "run-42"}))
+        );
+        assert_ne!(
+            id(json!({"run_id": "run-42", "step": 3})),
+            id(json!({"run_id": "run-42", "step": 4}))
+        );
+        assert_eq!(id(json!({"run_id": "run-42"})).as_deref(), Some("harness-run-42"));
+        assert_eq!(id(json!({"run_id": 7, "step": "2"})).as_deref(), Some("harness-7-2"));
+
+        // Nothing identifies the request.
+        for metadata in [
+            json!(null),
+            json!({}),
+            json!({"step": 3}),
+            json!({"run_id": "  "}),
+            json!({"run_id": null}),
+            json!({"run_id": ["a"]}),
+            json!({"purpose": "context_compaction", "part": 1}),
+        ] {
+            assert_eq!(id(metadata.clone()), None, "{metadata}");
+        }
+
+        // Header-unsafe input cannot produce a header-unsafe value.
+        let hostile = id(json!({"run_id": "a b\r\nX-Evil: 1\u{e9}", "step": "s/1"})).unwrap();
+        assert_eq!(hostile, "harness-a_b__X-Evil__1_-s_1");
+        assert!(hostile.is_ascii());
+        let long = id(json!({"run_id": "r".repeat(2_000)})).unwrap();
+        assert_eq!(long.len(), 128);
+    }
+
+    #[test]
+    fn response_request_id_reads_either_vendor_header() {
+        assert_eq!(
+            response_request_id(&headers(&[("x-request-id", "req_abc")])).as_deref(),
+            Some("req_abc")
+        );
+        assert_eq!(
+            response_request_id(&headers(&[("request-id", "req_011")])).as_deref(),
+            Some("req_011")
+        );
+        assert_eq!(response_request_id(&HeaderMap::new()), None);
     }
 
     #[test]

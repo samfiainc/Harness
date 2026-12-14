@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream,
-    RateLimitTracker, StopReason, StreamEvent, http,
+    CompletionRequest, ModelCatalog, ModelOption, ModelProvider, ModelSpec, ProviderError,
+    ProviderErrorKind, ProviderId, ProviderStream, RateLimitTracker, ReasoningControl, StopReason,
+    StreamEvent, TopEffort, http, image,
     tool_args::{MAX_TOOL_ARGUMENT_BYTES, parse_tool_arguments},
 };
 
@@ -42,6 +43,11 @@ pub struct OpenAiProvider {
     max_tokens_param: MaxTokensParam,
     stream_usage: bool,
     rate_limits: Option<RateLimitTracker>,
+    /// Describes OpenAI's own models; absent for other servers.
+    catalog: Option<ModelCatalog>,
+    /// Whether the server is OpenAI's own API.
+    official: bool,
+    reasoning_effort: Option<bool>,
 }
 
 impl OpenAiProvider {
@@ -82,11 +88,9 @@ impl OpenAiProvider {
             .user_agent(concat!("harness/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| ProviderError::new(ProviderErrorKind::Network, error.to_string()))?;
-        let max_tokens_param = if base_url.contains("://api.openai.com") {
-            MaxTokensParam::MaxCompletionTokens
-        } else {
-            MaxTokensParam::MaxTokens
-        };
+        let official = base_url.contains("://api.openai.com");
+        let max_tokens_param =
+            if official { MaxTokensParam::MaxCompletionTokens } else { MaxTokensParam::MaxTokens };
         Ok(Self {
             client,
             api_key,
@@ -95,7 +99,34 @@ impl OpenAiProvider {
             max_tokens_param,
             stream_usage: true,
             rate_limits: None,
+            catalog: (official || id == "openai").then(ModelCatalog::built_in),
+            official,
+            reasoning_effort: None,
         })
+    }
+
+    /// Sets the catalog that describes the models this server offers under
+    /// OpenAI's names: which reason, on what scale, and which reject a
+    /// sampling temperature. `None` means the server's models are unknown.
+    ///
+    /// The default is the built-in catalog for OpenAI's own endpoint and
+    /// `None` for every other server.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: Option<ModelCatalog>) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
+    /// Forces `reasoning_effort` on or off for models the catalog does not
+    /// describe.
+    ///
+    /// By default the field is sent to such a model only on OpenAI's own
+    /// endpoint, because servers that do not know the field may reject the
+    /// request. Pass `true` for a compatible server that documents it.
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, enabled: bool) -> Self {
+        self.reasoning_effort = Some(enabled);
+        self
     }
 
     pub fn from_env() -> Result<Self, ProviderError> {
@@ -140,6 +171,83 @@ impl OpenAiProvider {
     fn endpoint(&self) -> String {
         format!("{}/chat/completions", self.base_url)
     }
+
+    /// The catalog entry of the requested model, when this server's models
+    /// are described by a catalog.
+    fn model_spec(&self, request: &CompletionRequest) -> Option<&ModelSpec> {
+        self.catalog
+            .as_ref()
+            .and_then(|catalog| catalog.find_for_provider(ProviderId::OpenAi, &request.model))
+    }
+
+    /// The `X-Client-Request-Id` for a request. Only OpenAI documents the
+    /// header, so other servers are not sent it.
+    fn client_request_id(&self, request: &CompletionRequest) -> Option<String> {
+        self.official.then(|| http::client_request_id(&request.metadata)).flatten()
+    }
+
+    fn body_options(&self, request: &CompletionRequest) -> BodyOptions {
+        let spec = self.model_spec(request);
+        let unknown_models_reason = self.reasoning_effort.unwrap_or(self.official);
+        BodyOptions {
+            max_tokens_param: self.max_tokens_param,
+            stream_usage: self.stream_usage,
+            reasoning_effort: reasoning_effort(request, spec, unknown_models_reason),
+            send_temperature: spec.is_none_or(|spec| spec.supports(ModelOption::Temperature)),
+        }
+    }
+}
+
+/// How one request body is phrased for the server and model at hand.
+#[derive(Clone, Copy, Debug)]
+struct BodyOptions {
+    max_tokens_param: MaxTokensParam,
+    stream_usage: bool,
+    /// The `reasoning_effort` value to send, if any.
+    reasoning_effort: Option<&'static str>,
+    /// Whether the model accepts a caller-chosen temperature.
+    send_temperature: bool,
+}
+
+/// The `reasoning_effort` value for a request, or `None` to leave it out.
+///
+/// Chat Completions takes `reasoning_effort` at the top level; the accepted
+/// values depend on the model.
+/// <https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort>
+fn reasoning_effort(
+    request: &CompletionRequest,
+    spec: Option<&ModelSpec>,
+    unknown_models_reason: bool,
+) -> Option<&'static str> {
+    let reasoning = request.reasoning?;
+    let top = match spec.map(|spec| spec.reasoning_control) {
+        Some(ReasoningControl::Effort { top, .. }) => top,
+        // No OpenAI model takes a budget; treat one as the common scale.
+        Some(ReasoningControl::Budget) => TopEffort::High,
+        Some(ReasoningControl::None) => {
+            tracing::debug!(
+                model = %request.model,
+                "model does not support reasoning; the reasoning option is ignored"
+            );
+            return None;
+        }
+        None if unknown_models_reason => TopEffort::High,
+        None => {
+            tracing::debug!(
+                model = %request.model,
+                "reasoning support of this model is unknown; the reasoning option is ignored \
+                 (enable it with OpenAiProvider::with_reasoning_effort)"
+            );
+            return None;
+        }
+    };
+    if reasoning.budget_tokens.is_some() {
+        tracing::debug!(
+            model = %request.model,
+            "OpenAI models are steered by effort; the thinking budget is ignored"
+        );
+    }
+    Some(top.wire_name(reasoning.effort))
 }
 
 #[async_trait]
@@ -156,11 +264,15 @@ impl ModelProvider for OpenAiProvider {
         if cancellation.is_cancelled() {
             return Err(ProviderError::cancelled());
         }
-        let body = request_body(&request, self.max_tokens_param, self.stream_usage)?;
+        image::validate(&request, &image::OPENAI, self.model_spec(&request))?;
+        let body = request_body(&request, self.body_options(&request))?;
         let mut builder =
             self.client.post(self.endpoint()).header(header::ACCEPT, "text/event-stream");
         if let Some(api_key) = &self.api_key {
             builder = builder.bearer_auth(api_key.expose_secret());
+        }
+        if let Some(request_id) = self.client_request_id(&request) {
+            builder = builder.header(http::OPENAI_CLIENT_REQUEST_ID, request_id);
         }
         let send = builder.json(&body).send();
         let response = tokio::select! {
@@ -178,35 +290,77 @@ impl ModelProvider for OpenAiProvider {
         let status = response.status();
         if !status.is_success() {
             let retry_after = http::retry_after(response.headers());
+            let request_id = http::response_request_id(response.headers());
             let body = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
                 body = http::read_error_body(response) => body,
             };
-            return Err(api_error(&self.id, status, &body, retry_after));
+            let mut error = api_error(&self.id, status, &body, retry_after);
+            if let Some(request_id) = request_id {
+                error.message.push_str(&format!(" (request {request_id})"));
+            }
+            return Err(error);
         }
         Ok(Box::pin(openai_stream(response.bytes_stream(), cancellation, self.id.clone())))
     }
 }
 
-fn request_body(
-    request: &CompletionRequest,
-    max_tokens_param: MaxTokensParam,
-    stream_usage: bool,
-) -> Result<Value, ProviderError> {
-    let messages = request.messages.iter().map(message_json).collect::<Result<Vec<_>, _>>()?;
+fn request_body(request: &CompletionRequest, options: BodyOptions) -> Result<Value, ProviderError> {
+    let mut messages = Vec::with_capacity(request.messages.len());
+    // A `tool` message carries text only. Images a tool returned follow the
+    // run of tool messages in one user message, after every result of the
+    // assistant turn, so the tool messages stay adjacent to their calls.
+    let mut tool_images = Vec::new();
+    for message in &request.messages {
+        if message.role != Role::Tool && !tool_images.is_empty() {
+            messages.push(json!({"role": "user", "content": std::mem::take(&mut tool_images)}));
+        }
+        messages.push(message_json(message)?);
+        if message.role == Role::Tool && image::has_images(message) {
+            tool_images.push(json!({
+                "type": "text",
+                "text": format!(
+                    "Image output of tool `{}` (call {}):",
+                    message.name.as_deref().unwrap_or("unknown"),
+                    message.tool_call_id.as_ref().map_or("unknown", |id| id.0.as_str()),
+                ),
+            }));
+            tool_images.extend(
+                message
+                    .content
+                    .iter()
+                    .filter(|part| matches!(part, ContentPart::Image { .. }))
+                    .map(content_json),
+            );
+        }
+    }
+    if !tool_images.is_empty() {
+        messages.push(json!({"role": "user", "content": tool_images}));
+    }
     let tools = request.tools.iter().map(tool_json).collect::<Vec<_>>();
     let mut body = json!({
         "model": request.model,
         "messages": messages,
         "stream": true,
     });
-    body[max_tokens_param.field()] = json!(request.max_output_tokens);
-    if stream_usage {
+    body[options.max_tokens_param.field()] = json!(request.max_output_tokens);
+    if options.stream_usage {
         body["stream_options"] = json!({ "include_usage": true });
     }
+    if let Some(effort) = options.reasoning_effort {
+        body["reasoning_effort"] = json!(effort);
+    }
     if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
+        if options.send_temperature {
+            body["temperature"] = json!(temperature);
+        } else {
+            tracing::debug!(
+                model = %request.model,
+                temperature,
+                "model does not accept a sampling temperature; it is not sent"
+            );
+        }
     }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
@@ -232,6 +386,10 @@ fn message_json(message: &Message) -> Result<Value, ProviderError> {
     {
         // An assistant turn that only calls tools has no content at all.
         Value::Null
+    } else if message.role == Role::Tool && has_image && message.text().trim().is_empty() {
+        // Servers reject an empty tool result; the image itself follows in a
+        // user message.
+        json!("The tool returned an image; it is attached in the next message.")
     } else {
         // Plain strings are accepted by every compatible server; content-part
         // arrays are not.
@@ -264,9 +422,12 @@ fn message_json(message: &Message) -> Result<Value, ProviderError> {
 fn content_json(part: &ContentPart) -> Value {
     match part {
         ContentPart::Text { text } => json!({"type":"text","text":text}),
+        // <https://developers.openai.com/api/docs/guides/images-vision>
         ContentPart::Image { media_type, data } => json!({
             "type": "image_url",
-            "image_url": { "url": format!("data:{media_type};base64,{data}") }
+            "image_url": {
+                "url": format!("data:{};base64,{data}", image::media_type(media_type, data))
+            }
         }),
     }
 }
@@ -530,7 +691,12 @@ impl PendingToolCall {
 }
 
 /// Converts provider usage into Harness usage, whose categories are disjoint:
-/// `input_tokens` excludes the tokens also counted as cache reads.
+/// `input_tokens` excludes the tokens also counted as cache reads or writes.
+///
+/// OpenAI's `prompt_tokens` is the whole prompt. `prompt_tokens_details`
+/// breaks out `cached_tokens` and, on models that bill cache writes,
+/// `cache_write_tokens`; the two do not overlap.
+/// <https://developers.openai.com/api/docs/guides/prompt-caching>
 fn parse_usage(value: &Value) -> Usage {
     let prompt_tokens = value.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
     let cache_read_tokens = value
@@ -540,11 +706,16 @@ fn parse_usage(value: &Value) -> Usage {
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .min(prompt_tokens);
+    let cache_write_tokens = value
+        .pointer("/prompt_tokens_details/cache_write_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(prompt_tokens - cache_read_tokens);
     Usage {
-        input_tokens: prompt_tokens - cache_read_tokens,
+        input_tokens: prompt_tokens - cache_read_tokens - cache_write_tokens,
         output_tokens: value.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
         cache_read_tokens,
-        cache_write_tokens: 0,
+        cache_write_tokens,
     }
 }
 
@@ -613,6 +784,285 @@ fn api_error(
 }
 
 #[cfg(test)]
+mod request_id_tests {
+    use super::*;
+
+    #[test]
+    fn only_openais_own_endpoint_gets_a_client_request_id() {
+        let mut request = CompletionRequest::new("gpt-5.5", vec![Message::user("hi")]);
+        request.metadata = json!({"run_id": "run-1", "step": 2});
+        let openai =
+            OpenAiProvider::compatible("openai", None, "https://api.openai.com/v1").unwrap();
+        assert_eq!(openai.client_request_id(&request).as_deref(), Some("harness-run-1-2"));
+        let groq =
+            OpenAiProvider::compatible("groq", None, "https://api.groq.com/openai/v1").unwrap();
+        assert_eq!(groq.client_request_id(&request), None);
+
+        request.metadata = Value::Null;
+        assert_eq!(openai.client_request_id(&request), None);
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::image::test_images::{JPEG, PNG};
+
+    fn image(media_type: &str, data: &str) -> ContentPart {
+        ContentPart::Image { media_type: media_type.into(), data: data.into() }
+    }
+
+    fn options() -> BodyOptions {
+        BodyOptions {
+            max_tokens_param: MaxTokensParam::MaxTokens,
+            stream_usage: false,
+            reasoning_effort: None,
+            send_temperature: true,
+        }
+    }
+
+    fn call(id: &str) -> ToolCall {
+        ToolCall { id: id.into(), name: "screenshot".into(), arguments: json!({}) }
+    }
+
+    #[test]
+    fn user_images_are_data_urls_and_tool_images_follow_the_tool_messages() {
+        let mut user = Message::user("Compare these");
+        user.content.push(image("image/jpg", JPEG));
+        let mut first = Message::tool("call_1".into(), "screenshot", "left window");
+        first.content.push(image("image/png", PNG));
+        let mut second = Message::tool("call_2".into(), "screenshot", "");
+        second.content.push(image("image/png", PNG));
+        let request = CompletionRequest::new(
+            "gpt-4.1",
+            vec![
+                user,
+                Message::assistant("").with_tool_calls(vec![call("call_1"), call("call_2")]),
+                first,
+                second,
+                Message::user("Which is wider?"),
+            ],
+        );
+        let png_url = format!("data:image/png;base64,{PNG}");
+        let body = request_body(&request, options()).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Compare these"},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{JPEG}")}},
+                ]},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}},
+                ]},
+                // Both tool messages stay adjacent to the assistant turn.
+                {"role": "tool", "content": "left window", "tool_call_id": "call_1"},
+                {
+                    "role": "tool",
+                    "content": "The tool returned an image; it is attached in the next message.",
+                    "tool_call_id": "call_2",
+                },
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Image output of tool `screenshot` (call call_1):"},
+                    {"type": "image_url", "image_url": {"url": png_url}},
+                    {"type": "text", "text": "Image output of tool `screenshot` (call call_2):"},
+                    {"type": "image_url", "image_url": {"url": png_url}},
+                ]},
+                {"role": "user", "content": "Which is wider?"},
+            ])
+        );
+    }
+
+    #[test]
+    fn tool_images_at_the_end_of_the_conversation_are_still_sent() {
+        let mut tool = Message::tool("call_1".into(), "screenshot", "done");
+        tool.content.push(image("image/png", PNG));
+        let request = CompletionRequest::new(
+            "gpt-4.1",
+            vec![Message::assistant("").with_tool_calls(vec![call("call_1")]), tool],
+        );
+        let body = request_body(&request, options()).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["content"][1]["type"], "image_url");
+    }
+
+    #[tokio::test]
+    async fn invalid_images_and_text_only_models_fail_before_the_network() {
+        use crate::{ModelCapabilities, ModelLimits};
+        // Nothing listens on this address; a request would be a network error.
+        let provider = OpenAiProvider::compatible("openai", None, "http://127.0.0.1:9").unwrap();
+        let complete = |provider: OpenAiProvider, model: &'static str, part: ContentPart| async move {
+            let mut user = Message::user("look");
+            user.content.push(part);
+            let request = CompletionRequest::new(model, vec![user]);
+            provider.complete(request, CancellationToken::new()).await.err().unwrap()
+        };
+        let text_only = ModelSpec::new(
+            "gpt-text",
+            ProviderId::OpenAi,
+            "gpt-text",
+            ModelCapabilities {
+                tools: true,
+                vision: false,
+                reasoning: false,
+                streaming_usage: true,
+            },
+            ModelLimits { context_tokens: 8_192, max_output_tokens: 1_024 },
+        );
+        let catalog = ModelCatalog::built_in().with_models([text_only]);
+
+        let error =
+            complete(provider.with_catalog(Some(catalog)), "gpt-text", image("image/png", PNG))
+                .await;
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(error.message.contains("does not accept image input"), "{error}");
+
+        let provider = OpenAiProvider::compatible("openai", None, "http://127.0.0.1:9").unwrap();
+        let error = complete(provider, "gpt-4.1", image("image/heic", "AAAA")).await;
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(error.message.contains("OpenAI does not accept `image/heic`"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use crate::{ReasoningConfig, ReasoningEffort};
+
+    fn provider(id: &str, base_url: &str) -> OpenAiProvider {
+        OpenAiProvider::compatible(id, None, base_url).unwrap()
+    }
+
+    fn body(provider: &OpenAiProvider, model: &str, effort: Option<ReasoningEffort>) -> Value {
+        let mut request = CompletionRequest::new(model, vec![Message::user("hi")]);
+        request.reasoning = effort.map(Into::into);
+        request.max_output_tokens = 256;
+        request.temperature = Some(0.25);
+        request_body(&request, provider.body_options(&request)).unwrap()
+    }
+
+    #[test]
+    fn reasoning_models_get_reasoning_effort_and_no_temperature() {
+        let openai = provider("openai", "https://api.openai.com/v1");
+        assert_eq!(
+            body(&openai, "gpt-5.5", Some(ReasoningEffort::Medium)),
+            json!({
+                "model": "gpt-5.5",
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "max_completion_tokens": 256,
+                "reasoning_effort": "medium",
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+        );
+    }
+
+    #[test]
+    fn max_effort_is_clamped_to_each_models_scale() {
+        let openai = provider("openai", "https://api.openai.com/v1");
+        for (model, wire) in [
+            ("gpt-6.3-astra", "max"),
+            ("gpt-5.6-sol", "max"),
+            ("gpt-5.4-mini", "xhigh"),
+            ("gpt-5.1", "high"),
+            // Newer than the catalog: the scale every model has.
+            ("gpt-7", "high"),
+        ] {
+            let body = body(&openai, model, Some(ReasoningEffort::Max));
+            assert_eq!(body["reasoning_effort"], wire, "{model}");
+        }
+        assert_eq!(body(&openai, "gpt-5.5", Some(ReasoningEffort::Low))["reasoning_effort"], "low");
+    }
+
+    #[test]
+    fn models_without_reasoning_ignore_the_option_and_keep_temperature() {
+        let openai = provider("openai", "https://api.openai.com/v1");
+        let body = body(&openai, "gpt-4.1", Some(ReasoningEffort::High));
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["temperature"], 0.25);
+        // No reasoning requested: nothing is sent, even to a reasoning model.
+        assert!(self::body(&openai, "gpt-5.5", None).get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn other_servers_get_the_field_only_when_enabled() {
+        let groq = provider("groq", "https://api.groq.com/openai/v1");
+        let ignored = body(&groq, "qwen-qwq-32b", Some(ReasoningEffort::High));
+        assert!(ignored.get("reasoning_effort").is_none());
+        // Nothing is known about the model, so the temperature is passed on.
+        assert_eq!(ignored["temperature"], 0.25);
+        // An OpenAI model name on another server is not looked up in the catalog.
+        assert!(
+            body(&groq, "gpt-5.5", Some(ReasoningEffort::High)).get("reasoning_effort").is_none()
+        );
+
+        let enabled = groq.with_reasoning_effort(true);
+        assert_eq!(
+            body(&enabled, "qwen-qwq-32b", Some(ReasoningEffort::Max))["reasoning_effort"],
+            "high"
+        );
+
+        let disabled = provider("openai", "https://api.openai.com/v1")
+            .with_catalog(None)
+            .with_reasoning_effort(false);
+        assert!(
+            body(&disabled, "gpt-5.5", Some(ReasoningEffort::High))
+                .get("reasoning_effort")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_budget_is_ignored_in_favour_of_the_effort() {
+        let openai = provider("openai", "https://api.openai.com/v1");
+        let mut request = CompletionRequest::new("gpt-5.5", vec![Message::user("hi")]);
+        request.reasoning = Some(ReasoningConfig::new(ReasoningEffort::High).with_budget_tokens(1));
+        let body = request_body(&request, openai.body_options(&request)).unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
+        assert!(body.to_string().find("budget").is_none());
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn cache_reads_and_writes_are_subtracted_from_the_prompt() {
+        let usage = parse_usage(&json!({
+            "prompt_tokens": 12_000,
+            "completion_tokens": 40,
+            "prompt_tokens_details": {"cached_tokens": 4_000, "cache_write_tokens": 7_000},
+        }));
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 1_000,
+                output_tokens: 40,
+                cache_read_tokens: 4_000,
+                cache_write_tokens: 7_000,
+            }
+        );
+        assert_eq!(usage.prompt_tokens(), 12_000);
+    }
+
+    #[test]
+    fn inconsistent_cache_counts_never_underflow() {
+        let usage = parse_usage(&json!({
+            "prompt_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 90, "cache_write_tokens": 50},
+        }));
+        assert_eq!(usage.cache_read_tokens, 90);
+        assert_eq!(usage.cache_write_tokens, 10);
+        assert_eq!(usage.input_tokens, 0);
+        assert_eq!(parse_usage(&json!({})), Usage::default());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use harness_core::{Message, ToolCall, ToolSpec};
     use secrecy::SecretString;
@@ -677,7 +1127,13 @@ mod tests {
             description: "Read a file".into(),
             input_schema: json!({"type": "object"}),
         }];
-        let body = request_body(&request, MaxTokensParam::MaxCompletionTokens, true).unwrap();
+        let options = BodyOptions {
+            max_tokens_param: MaxTokensParam::MaxCompletionTokens,
+            stream_usage: true,
+            reasoning_effort: None,
+            send_temperature: true,
+        };
+        let body = request_body(&request, options).unwrap();
         assert_eq!(
             body,
             json!({
@@ -705,7 +1161,12 @@ mod tests {
             })
         );
 
-        let body = request_body(&request, MaxTokensParam::MaxTokens, false).unwrap();
+        let options = BodyOptions {
+            max_tokens_param: MaxTokensParam::MaxTokens,
+            stream_usage: false,
+            ..options
+        };
+        let body = request_body(&request, options).unwrap();
         assert_eq!(body["max_tokens"], 512);
         assert!(body.get("max_completion_tokens").is_none());
         assert!(body.get("stream_options").is_none());

@@ -9,7 +9,7 @@ use std::{collections::BTreeSet, fmt};
 use harness_core::{ContentPart, ModelPricing};
 use thiserror::Error;
 
-use crate::CompletionRequest;
+use crate::{CompletionRequest, ReasoningEffort};
 
 /// Stable model identifier used by Harness configuration and persisted state.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -131,6 +131,49 @@ impl fmt::Display for ModelOption {
     }
 }
 
+/// The highest named reasoning level a model accepts.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum TopEffort {
+    High,
+    XHigh,
+    Max,
+}
+
+impl TopEffort {
+    /// The wire name of `effort` on a model whose scale ends at this level.
+    ///
+    /// `low`, `medium` and `high` are spelled the same by Anthropic, OpenAI
+    /// and Gemini. [`ReasoningEffort::Max`] becomes the top of the model's
+    /// own scale, so it never names a level the model rejects.
+    #[must_use]
+    pub const fn wire_name(self, effort: ReasoningEffort) -> &'static str {
+        match (effort, self) {
+            (ReasoningEffort::Low, _) => "low",
+            (ReasoningEffort::Medium, _) => "medium",
+            (ReasoningEffort::High, _) | (ReasoningEffort::Max, Self::High) => "high",
+            (ReasoningEffort::Max, Self::XHigh) => "xhigh",
+            (ReasoningEffort::Max, Self::Max) => "max",
+        }
+    }
+}
+
+/// How a model's reasoning is steered through its provider's API.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReasoningControl {
+    /// The model does not reason, or offers no control over it.
+    None,
+    /// A named level: Anthropic `output_config.effort` with adaptive
+    /// thinking, OpenAI `reasoning.effort`, Gemini `thinkingLevel`.
+    Effort {
+        top: TopEffort,
+        /// Whether the model reasons when the request does not ask for it.
+        on_by_default: bool,
+    },
+    /// A thinking-token budget: Anthropic `thinking.budget_tokens`, Gemini
+    /// `thinkingBudget`.
+    Budget,
+}
+
 /// A catalog model and its provider-specific deployment metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelSpec {
@@ -148,6 +191,8 @@ pub struct ModelSpec {
     pub pricing: Option<ModelPricing>,
     /// Other names the provider accepts for this model, such as dated snapshots.
     pub aliases: Vec<WireModelId>,
+    /// How reasoning is requested from this model.
+    pub reasoning_control: ReasoningControl,
 }
 
 impl ModelSpec {
@@ -168,7 +213,25 @@ impl ModelSpec {
             unsupported_options: Vec::new(),
             pricing: None,
             aliases: Vec::new(),
+            // A reasoning model whose scale is unknown is assumed to accept
+            // the three levels every provider has.
+            reasoning_control: if capabilities.reasoning {
+                ReasoningControl::Effort { top: TopEffort::High, on_by_default: true }
+            } else {
+                ReasoningControl::None
+            },
         }
+    }
+
+    /// States how reasoning is requested from this model.
+    ///
+    /// The `reasoning` capability flag follows: it is set unless `control` is
+    /// [`ReasoningControl::None`].
+    #[must_use]
+    pub fn with_reasoning_control(mut self, control: ReasoningControl) -> Self {
+        self.capabilities.reasoning = control != ReasoningControl::None;
+        self.reasoning_control = control;
+        self
     }
 
     #[must_use]
@@ -381,6 +444,17 @@ impl ModelCatalog {
         self.find(model).ok().and_then(|model| model.pricing)
     }
 
+    /// Finds one provider's model by catalog ID, wire ID or alias.
+    ///
+    /// Adapters use it to decide how to phrase a request for the model they
+    /// were asked for. Unlike [`Self::find`] the name is never split on `/`,
+    /// because wire IDs may contain one.
+    #[must_use]
+    pub fn find_for_provider(&self, provider: ProviderId, name: &str) -> Option<&ModelSpec> {
+        let name = name.trim();
+        self.for_provider(provider).find(|model| model.is_named(name))
+    }
+
     /// The models served by one provider.
     pub fn for_provider(&self, provider: ProviderId) -> impl Iterator<Item = &ModelSpec> {
         self.models.iter().filter(move |model| model.provider == provider)
@@ -464,14 +538,21 @@ fn model(
     ModelSpec::new(id, provider, id, capabilities, limits).with_pricing(pricing)
 }
 
+/// A reasoning model steered by a named level.
+fn effort(spec: ModelSpec, top: TopEffort, on_by_default: bool) -> ModelSpec {
+    spec.with_reasoning_control(ReasoningControl::Effort { top, on_by_default })
+}
+
 /// A model that rejects a caller-chosen sampling temperature.
 fn fixed_sampling(spec: ModelSpec) -> ModelSpec {
     spec.with_unsupported_options([ModelOption::Temperature])
 }
 
-// Limits and list prices as published by each provider on 2026-12-13. Prices
-// are for the base tier: Anthropic cache writes at the five-minute rate, and
-// the lowest prompt-size tier where a provider charges more for long prompts.
+// Limits and list prices as published by each provider. Prices are for the
+// base tier: cache writes at the shortest lifetime (five minutes on Anthropic,
+// thirty on OpenAI), and the lowest prompt-size tier where a provider charges
+// more for long prompts. Each provider's function names the pages its entries
+// were last checked against and the date.
 fn built_in_models() -> Vec<ModelSpec> {
     let mut models = anthropic_models();
     models.extend(openai_models());
@@ -479,83 +560,43 @@ fn built_in_models() -> Vec<ModelSpec> {
     models
 }
 
+// Verified 2026-12-14 against:
+//   https://platform.claude.com/docs/en/about-claude/models/overview
+//   https://platform.claude.com/docs/en/about-claude/pricing
+//   https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting
+//     (thinking mode and default per model)
+//   https://platform.claude.com/docs/en/build-with-claude/thinking#sampling-parameters
+//     (which models reject a non-default temperature)
+// Not listed: the Mythos models (verified organizations only) and Claude Opus
+// 4.5 (deprecated, retires 2027-01-22).
 fn anthropic_models() -> Vec<ModelSpec> {
     use ProviderId::Anthropic;
     let large = limits(1_000_000, 128_000);
+    // Every model from Claude Opus 4.6 on takes adaptive thinking steered by
+    // `output_config.effort`, whose scale ends at `max`. The models from 4.7
+    // on also reject a non-default sampling temperature.
+    let adaptive = |id: &str, pricing: ModelPricing, on_by_default: bool| {
+        effort(model(Anthropic, id, FULL, large, pricing), TopEffort::Max, on_by_default)
+    };
+    let current = |id: &str, pricing: ModelPricing, on_by_default: bool| {
+        fixed_sampling(adaptive(id, pricing, on_by_default))
+    };
     vec![
-        fixed_sampling(model(
-            Anthropic,
-            "claude-fable-5-2",
-            FULL,
-            large,
-            usd_millis(8_000, 40_000, 200, 10_000),
-        )),
-        fixed_sampling(model(
-            Anthropic,
-            "claude-fable-5-1",
-            FULL,
-            large,
-            usd_millis(10_000, 50_000, 250, 12_500),
-        )),
-        fixed_sampling(model(
-            Anthropic,
-            "claude-fable-5",
-            FULL,
-            large,
-            usd_millis(10_000, 50_000, 1_000, 12_500),
-        )),
-        fixed_sampling(model(
-            Anthropic,
-            "claude-opus-5-5",
-            FULL,
-            large,
-            usd_millis(4_000, 20_000, 200, 5_000),
-        )),
-        fixed_sampling(model(
-            Anthropic,
-            "claude-opus-5",
-            FULL,
-            large,
-            usd_millis(5_000, 25_000, 500, 6_250),
-        )),
-        fixed_sampling(model(
-            Anthropic,
-            "claude-opus-4-8",
-            FULL,
-            large,
-            usd_millis(5_000, 25_000, 500, 6_250),
-        )),
-        fixed_sampling(model(
-            Anthropic,
-            "claude-opus-4-7",
-            FULL,
-            large,
-            usd_millis(5_000, 25_000, 500, 6_250),
-        )),
-        model(Anthropic, "claude-opus-4-6", FULL, large, usd_millis(5_000, 25_000, 500, 6_250)),
-        fixed_sampling(model(
-            Anthropic,
-            "claude-sonnet-5-5",
-            FULL,
-            large,
-            usd_millis(2_000, 10_000, 100, 2_500),
-        )),
-        fixed_sampling(model(
-            Anthropic,
-            "claude-sonnet-5",
-            FULL,
-            large,
-            usd_millis(2_000, 10_000, 200, 2_500),
-        )),
-        model(Anthropic, "claude-sonnet-4-6", FULL, large, usd_millis(3_000, 15_000, 300, 3_750)),
+        current("claude-fable-5-2", usd_millis(8_000, 40_000, 200, 10_000), true),
+        current("claude-fable-5-1", usd_millis(10_000, 50_000, 250, 12_500), true),
+        current("claude-fable-5", usd_millis(10_000, 50_000, 1_000, 12_500), true),
+        current("claude-opus-5-5", usd_millis(4_000, 20_000, 200, 5_000), true),
+        current("claude-opus-5", usd_millis(5_000, 25_000, 500, 6_250), true),
+        // Thinking is off on Opus 4.8, 4.7 and the 4.6 models unless requested.
+        current("claude-opus-4-8", usd_millis(5_000, 25_000, 500, 6_250), false),
+        current("claude-opus-4-7", usd_millis(5_000, 25_000, 500, 6_250), false),
+        adaptive("claude-opus-4-6", usd_millis(5_000, 25_000, 500, 6_250), false),
+        current("claude-sonnet-5-5", usd_millis(2_000, 10_000, 100, 2_500), true),
+        current("claude-sonnet-5", usd_millis(2_000, 10_000, 200, 2_500), true),
+        adaptive("claude-sonnet-4-6", usd_millis(3_000, 15_000, 300, 3_750), false),
         // Priced for prompts up to 100K tokens; longer prompts cost more.
-        fixed_sampling(model(
-            Anthropic,
-            "claude-haiku-5-5",
-            FULL,
-            large,
-            usd_millis(100, 500, 10, 125),
-        )),
+        current("claude-haiku-5-5", usd_millis(100, 500, 10, 125), true),
+        // The last model steered by `thinking.budget_tokens`.
         model(
             Anthropic,
             "claude-haiku-4-5",
@@ -563,130 +604,139 @@ fn anthropic_models() -> Vec<ModelSpec> {
             limits(200_000, 64_000),
             usd_millis(1_000, 5_000, 100, 1_250),
         )
+        .with_reasoning_control(ReasoningControl::Budget)
         .with_aliases(["claude-haiku-4-5-20251001"]),
     ]
 }
 
+// Verified 2026-12-14 against the per-model pages under
+//   https://developers.openai.com/api/docs/models/<model>
+// (context window, max output, prices, supported `reasoning.effort` values)
+// and https://developers.openai.com/api/docs/guides/reasoning.
+// From GPT-5.6 on, cache writes are billed at 1.25x the input rate and are
+// reported in `usage.input_tokens_details.cache_write_tokens`; earlier models
+// publish no cache-write price, so theirs equals the input price.
+// The pages do not say which models reject `temperature`; the reasoning
+// models are marked as rejecting it, as OpenAI's reasoning models have since
+// o1. That marking is carried over, not re-verified.
+// Chat Completions limits: GPT-6 Astra and GPT-6.1 Sol do no function calling
+// there, and GPT-6 Sol and GPT-6 Luna only with `reasoning_effort: "none"`.
+// Use the `openai-responses` provider for tool use on GPT-6 models.
 fn openai_models() -> Vec<ModelSpec> {
     use ProviderId::OpenAi;
     let large = limits(1_050_000, 128_000);
     let medium = limits(400_000, 128_000);
+    let reasoning = |id: &str,
+                     limits: ModelLimits,
+                     pricing: ModelPricing,
+                     top: TopEffort,
+                     on_by_default: bool| {
+        fixed_sampling(effort(model(OpenAi, id, FULL, limits, pricing), top, on_by_default))
+    };
+    let plain = |id: &str, limits: ModelLimits, pricing: ModelPricing| {
+        model(OpenAi, id, NO_REASONING, limits, pricing)
+    };
     vec![
-        fixed_sampling(model(
-            OpenAi,
+        reasoning(
             "gpt-6.3-astra",
-            FULL,
             large,
-            usd_millis(8_000, 40_000, 400, 8_000),
-        )),
-        fixed_sampling(model(
-            OpenAi,
+            usd_millis(8_000, 40_000, 400, 10_000),
+            TopEffort::Max,
+            true,
+        ),
+        reasoning(
             "gpt-6.2-sol",
-            FULL,
             large,
-            usd_millis(2_000, 10_000, 100, 2_000),
-        )),
-        fixed_sampling(model(
-            OpenAi,
+            usd_millis(2_000, 10_000, 100, 2_500),
+            TopEffort::Max,
+            true,
+        ),
+        reasoning(
             "gpt-6.1-terra",
-            FULL,
             large,
-            usd_millis(1_000, 5_000, 50, 1_000),
-        )),
-        fixed_sampling(model(OpenAi, "gpt-6-luna", FULL, large, usd_millis(100, 500, 10, 100))),
-        fixed_sampling(model(
-            OpenAi,
+            usd_millis(1_000, 5_000, 50, 1_250),
+            TopEffort::Max,
+            true,
+        ),
+        reasoning("gpt-6-luna", large, usd_millis(100, 500, 10, 125), TopEffort::Max, true),
+        reasoning(
             "gpt-5.6-sol",
-            FULL,
             large,
-            usd_millis(5_000, 30_000, 500, 5_000),
-        )),
+            usd_millis(5_000, 30_000, 500, 6_250),
+            TopEffort::Max,
+            true,
+        ),
         // Priced for prompts under 272K tokens; longer prompts cost more.
-        fixed_sampling(model(
-            OpenAi,
-            "gpt-5.5",
-            FULL,
-            large,
-            usd_millis(5_000, 30_000, 500, 5_000),
-        )),
-        fixed_sampling(model(
-            OpenAi,
-            "gpt-5.4",
-            FULL,
-            large,
-            usd_millis(2_500, 15_000, 250, 2_500),
-        )),
-        fixed_sampling(model(
-            OpenAi,
-            "gpt-5.4-mini",
-            FULL,
-            medium,
-            usd_millis(750, 4_500, 75, 750),
-        )),
-        fixed_sampling(model(
-            OpenAi,
+        reasoning("gpt-5.5", large, usd_millis(5_000, 30_000, 500, 5_000), TopEffort::XHigh, true),
+        // GPT-5.4 and earlier default to no reasoning.
+        reasoning("gpt-5.4", large, usd_millis(2_500, 15_000, 250, 2_500), TopEffort::XHigh, false),
+        reasoning("gpt-5.4-mini", medium, usd_millis(750, 4_500, 75, 750), TopEffort::XHigh, false),
+        reasoning(
             "gpt-5.2",
-            FULL,
             medium,
             usd_millis(1_750, 14_000, 175, 1_750),
-        )),
-        fixed_sampling(model(
-            OpenAi,
-            "gpt-5.1",
-            FULL,
-            medium,
-            usd_millis(1_250, 10_000, 125, 1_250),
-        )),
-        model(
-            OpenAi,
-            "gpt-4.1",
-            NO_REASONING,
-            limits(1_047_576, 32_768),
-            usd_millis(2_000, 8_000, 500, 2_000),
+            TopEffort::XHigh,
+            false,
         ),
-        model(
-            OpenAi,
-            "gpt-4.1-mini",
-            NO_REASONING,
-            limits(1_047_576, 32_768),
-            usd_millis(400, 1_600, 100, 400),
-        ),
-        model(
-            OpenAi,
-            "gpt-4o",
-            NO_REASONING,
-            limits(128_000, 16_384),
-            usd_millis(2_500, 10_000, 1_250, 2_500),
-        ),
-        model(
-            OpenAi,
-            "gpt-4o-mini",
-            NO_REASONING,
-            limits(128_000, 16_384),
-            usd_millis(150, 600, 75, 150),
-        ),
+        reasoning("gpt-5.1", medium, usd_millis(1_250, 10_000, 125, 1_250), TopEffort::High, false),
+        plain("gpt-4.1", limits(1_047_576, 32_768), usd_millis(2_000, 8_000, 500, 2_000)),
+        plain("gpt-4.1-mini", limits(1_047_576, 32_768), usd_millis(400, 1_600, 100, 400)),
+        plain("gpt-4o", limits(128_000, 16_384), usd_millis(2_500, 10_000, 1_250, 2_500)),
+        plain("gpt-4o-mini", limits(128_000, 16_384), usd_millis(150, 600, 75, 150)),
     ]
 }
 
+// Verified 2026-12-14 against:
+//   https://aistudio.google.com/docs/models/<model> (token limits)
+//   https://aistudio.google.com/docs/pricing (prices)
+//   https://aistudio.google.com/docs/thinking?generate-content=true
+//     (supported `thinkingLevel` values per model)
+// The cache-write price equals the input price: Gemini bills implicit cache
+// misses as ordinary input.
 fn gemini_models() -> Vec<ModelSpec> {
     use ProviderId::Gemini;
-    let gemini_4 = limits(1_000_000, 64_000);
+    // Gemini 4 shares one 1,048,576-token window between input and output and
+    // returns at most 65,536 tokens per request without long decode.
+    let gemini_4 = limits(1_048_576, 65_536);
     let gemini_3 = limits(1_048_576, 65_536);
+    // Gemini 3 and 4 think by default and are steered by `thinkingLevel`.
+    let thinking = |id: &str, limits: ModelLimits, pricing: ModelPricing, top: TopEffort| {
+        effort(model(Gemini, id, FULL, limits, pricing), top, true)
+    };
     vec![
-        model(Gemini, "gemini-4-carbon", FULL, gemini_4, usd_millis(4_000, 20_000, 200, 4_000)),
-        model(Gemini, "gemini-4-neon", FULL, gemini_4, usd_millis(3_000, 15_000, 150, 3_000)),
-        model(Gemini, "gemini-4-hydrogen", FULL, gemini_4, usd_millis(1_500, 7_500, 75, 1_500)),
+        thinking(
+            "gemini-4-carbon",
+            gemini_4,
+            usd_millis(4_000, 20_000, 200, 4_000),
+            TopEffort::High,
+        ),
+        thinking(
+            "gemini-4-neon",
+            gemini_4,
+            usd_millis(3_000, 15_000, 150, 3_000),
+            TopEffort::XHigh,
+        ),
+        thinking(
+            "gemini-4-hydrogen",
+            gemini_4,
+            usd_millis(1_500, 7_500, 75, 1_500),
+            TopEffort::XHigh,
+        ),
         // The published price doubles on 2027-01-01.
-        model(Gemini, "gemini-3.8-flash", FULL, gemini_3, usd_millis(750, 3_750, 75, 750)),
+        thinking("gemini-3.8-flash", gemini_3, usd_millis(750, 3_750, 75, 750), TopEffort::High),
         // Priced for prompts up to 200K tokens; longer prompts cost more.
-        model(
-            Gemini,
+        thinking(
             "gemini-3.1-pro-preview",
-            FULL,
             gemini_3,
             usd_millis(2_000, 12_000, 200, 2_000),
+            TopEffort::High,
         ),
-        model(Gemini, "gemini-3-flash-preview", FULL, gemini_3, usd_millis(500, 3_000, 50, 500)),
+        thinking(
+            "gemini-3-flash-preview",
+            gemini_3,
+            usd_millis(500, 3_000, 50, 500),
+            TopEffort::High,
+        ),
     ]
 }
 
@@ -804,6 +854,16 @@ mod tests {
             ModelLimits { context_tokens: 1_050_000, max_output_tokens: 128_000 }
         );
         assert_eq!(gpt.pricing.unwrap().cache_read_micros_per_million, 10_000_000);
+        // Cache writes cost 1.25x input from GPT-5.6 on.
+        assert_eq!(gpt.pricing.unwrap().cache_write_micros_per_million, 250_000_000);
+        assert_eq!(catalog.pricing("gpt-6-luna"), Some(usd_millis(100, 500, 10, 125)));
+        assert_eq!(catalog.pricing("gpt-5.5"), Some(usd_millis(5_000, 30_000, 500, 5_000)));
+
+        let gemini = catalog.find("gemini-4-hydrogen").unwrap();
+        assert_eq!(
+            gemini.limits,
+            ModelLimits { context_tokens: 1_048_576, max_output_tokens: 65_536 }
+        );
 
         let legacy = catalog.find("gpt-4.1").unwrap();
         assert_eq!(
@@ -820,6 +880,85 @@ mod tests {
             ModelLimits { context_tokens: 1_048_576, max_output_tokens: 65_536 }
         );
         assert_eq!(gemini.pricing.unwrap().input_micros_per_million, 75_000_000);
+    }
+
+    #[test]
+    fn reasoning_control_names_the_api_and_the_top_of_each_scale() {
+        let catalog = ModelCatalog::built_in();
+        let control = |name: &str| catalog.find(name).unwrap().reasoning_control;
+        let effort = |top, on_by_default| ReasoningControl::Effort { top, on_by_default };
+
+        assert_eq!(control("claude-opus-5-5"), effort(TopEffort::Max, true));
+        assert_eq!(control("claude-opus-4-8"), effort(TopEffort::Max, false));
+        assert_eq!(control("claude-haiku-4-5"), ReasoningControl::Budget);
+        assert_eq!(control("gpt-6.3-astra"), effort(TopEffort::Max, true));
+        assert_eq!(control("gpt-5.5"), effort(TopEffort::XHigh, true));
+        assert_eq!(control("gpt-5.1"), effort(TopEffort::High, false));
+        assert_eq!(control("gpt-4.1"), ReasoningControl::None);
+        assert_eq!(control("gemini-4-carbon"), effort(TopEffort::High, true));
+        assert_eq!(control("gemini-4-neon"), effort(TopEffort::XHigh, true));
+
+        // The capability flag and the control never disagree.
+        for model in catalog.iter() {
+            assert_eq!(
+                model.capabilities.reasoning,
+                model.reasoning_control != ReasoningControl::None,
+                "{}",
+                model.id
+            );
+            assert_eq!(model.supports(ModelOption::Reasoning), model.capabilities.reasoning);
+        }
+    }
+
+    #[test]
+    fn max_effort_is_clamped_to_the_top_of_the_scale() {
+        use ReasoningEffort::{High, Low, Max, Medium};
+        for top in [TopEffort::High, TopEffort::XHigh, TopEffort::Max] {
+            assert_eq!(top.wire_name(Low), "low");
+            assert_eq!(top.wire_name(Medium), "medium");
+            assert_eq!(top.wire_name(High), "high");
+        }
+        assert_eq!(TopEffort::High.wire_name(Max), "high");
+        assert_eq!(TopEffort::XHigh.wire_name(Max), "xhigh");
+        assert_eq!(TopEffort::Max.wire_name(Max), "max");
+    }
+
+    #[test]
+    fn reasoning_control_keeps_the_capability_flag_in_step() {
+        let spec = test_spec();
+        assert_eq!(spec.reasoning_control, ReasoningControl::None);
+        let budget = spec.clone().with_reasoning_control(ReasoningControl::Budget);
+        assert!(budget.capabilities.reasoning);
+        assert!(budget.supports(ModelOption::Reasoning));
+        let off = budget.with_reasoning_control(ReasoningControl::None);
+        assert!(!off.capabilities.reasoning);
+
+        let assumed = ModelSpec::new("r", ProviderId::OpenAi, "r", FULL, limits(1, 1));
+        assert_eq!(
+            assumed.reasoning_control,
+            ReasoningControl::Effort { top: TopEffort::High, on_by_default: true }
+        );
+    }
+
+    #[test]
+    fn find_for_provider_matches_ids_and_aliases_without_splitting_on_slashes() {
+        let catalog = ModelCatalog::built_in().with_models([ModelSpec::new(
+            "router",
+            ProviderId::OpenAi,
+            "vendor/model-x",
+            NO_REASONING,
+            limits(8, 4),
+        )]);
+        let find = |provider, name| {
+            catalog.find_for_provider(provider, name).map(|model: &ModelSpec| model.id.to_string())
+        };
+        assert_eq!(
+            find(ProviderId::Anthropic, " claude-haiku-4-5-20251001 ").unwrap(),
+            "claude-haiku-4-5"
+        );
+        assert_eq!(find(ProviderId::OpenAi, "vendor/model-x").unwrap(), "router");
+        assert_eq!(find(ProviderId::OpenAi, "claude-opus-5-5"), None);
+        assert_eq!(find(ProviderId::Gemini, "gemini-9"), None);
     }
 
     #[test]
@@ -844,7 +983,7 @@ mod tests {
         assert_eq!(catalog.context_window(" anthropic/claude-haiku-4-5 "), Some(200_000));
         assert_eq!(catalog.context_window("claude-haiku-4-5-20251001"), Some(200_000));
         assert_eq!(catalog.context_window("openai/gpt-4o"), Some(128_000));
-        assert_eq!(catalog.context_window("gemini/gemini-4-neon"), Some(1_000_000));
+        assert_eq!(catalog.context_window("gemini/gemini-4-neon"), Some(1_048_576));
         assert_eq!(catalog.max_output_tokens("gpt-4o"), Some(16_384));
         // The wrong provider prefix does not match another provider's model.
         assert_eq!(catalog.context_window("openai/claude-opus-5-5"), None);

@@ -491,6 +491,7 @@ impl Agent {
                     max_output_tokens: self.config.max_output_tokens,
                     temperature: self.config.temperature,
                     metadata: json!({"run_id": run_id.to_string(), "step": step}),
+                    ..CompletionRequest::default()
                 };
                 // What the provider says this request cost, which it may do
                 // before a reply that then never completes.

@@ -10,10 +10,26 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream,
-    RateLimitTracker, StopReason, StreamEvent, http,
+    CompletionRequest, ModelCatalog, ModelOption, ModelProvider, ModelSpec, ProviderError,
+    ProviderErrorKind, ProviderId, ProviderStateSink, ProviderStream, RateLimitTracker,
+    ReasoningControl, StopReason, StreamEvent, TopEffort, http, image, provider_state,
     tool_args::{MAX_TOOL_ARGUMENT_BYTES, parse_tool_arguments},
 };
+
+/// Lets a model on manual extended thinking reason between tool calls.
+/// Adaptive thinking interleaves without it.
+/// <https://platform.claude.com/docs/en/build-with-claude/extended-thinking#interleaved-thinking>
+const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
+
+/// Key of this adapter's entry in a message's provider state.
+const STATE_API: &str = "anthropic";
+
+/// Smallest `thinking.budget_tokens` the API accepts.
+const MIN_THINKING_BUDGET: u32 = 1_024;
+
+/// Output tokens kept free for the visible answer when a thinking budget has
+/// to fit under `max_tokens`.
+const MIN_ANSWER_TOKENS: u32 = 1_024;
 
 /// How the adapter marks the request prefix for Anthropic prompt caching.
 ///
@@ -43,12 +59,50 @@ impl PromptCaching {
     }
 }
 
+/// What the API should do with a thinking block that fails the
+/// history-editing ("prefix") check.
+///
+/// Current Claude models sign each thinking block against the conversation
+/// that produced it: the system prompt, the tool set and every earlier
+/// message. Sending a block back after any of those changed (a pruned tool
+/// result, an edited system prompt, client-side compaction that keeps recent
+/// turns) fails the check.
+/// <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ThinkingMismatch {
+    /// Send no preference. Depending on the model and account, a failing
+    /// request is rejected with a 400 or the block is let through.
+    #[default]
+    Unset,
+    /// Always reject the request, so that a transcript edit is noticed.
+    Error,
+    /// Drop the failing block and every thinking block after it, and answer
+    /// the request without that reasoning. Choose this for a harness that
+    /// rewrites history.
+    DropBlock,
+}
+
+impl ThinkingMismatch {
+    const fn wire_name(self) -> Option<&'static str> {
+        match self {
+            Self::Unset => None,
+            Self::Error => Some("error"),
+            Self::DropBlock => Some("drop_block"),
+        }
+    }
+}
+
+/// Beta that allows `thinking.block_binding` in a request.
+const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
 pub struct AnthropicProvider {
     client: Client,
     api_key: SecretString,
     base_url: String,
     caching: PromptCaching,
     rate_limits: Option<RateLimitTracker>,
+    catalog: ModelCatalog,
+    thinking_mismatch: ThinkingMismatch,
 }
 
 impl AnthropicProvider {
@@ -64,7 +118,30 @@ impl AnthropicProvider {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             caching: PromptCaching::default(),
             rate_limits: None,
+            catalog: ModelCatalog::built_in(),
+            thinking_mismatch: ThinkingMismatch::default(),
         })
+    }
+
+    /// Chooses what happens to replayed thinking blocks whose conversation
+    /// was edited; the default is [`ThinkingMismatch::Unset`].
+    ///
+    /// Any other value sends the `thinking-binding-controls-2026-08-01` beta
+    /// header with requests to models that think adaptively. Endpoints that
+    /// do not know the beta reject it, so leave this unset for those.
+    #[must_use]
+    pub fn with_thinking_mismatch(mut self, behavior: ThinkingMismatch) -> Self {
+        self.thinking_mismatch = behavior;
+        self
+    }
+
+    /// Replaces the catalog consulted for each model's thinking mode, sampling
+    /// restrictions and vision support. The default is the built-in catalog.
+    /// A model the catalog does not know is treated as a current one.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.catalog = catalog;
+        self
     }
 
     /// Selects the prompt-caching mode; the default is [`PromptCaching::FiveMinutes`].
@@ -109,15 +186,17 @@ impl ModelProvider for AnthropicProvider {
         if cancellation.is_cancelled() {
             return Err(ProviderError::cancelled());
         }
-        let body = request_body(&request, self.caching)?;
-        let send = self
+        let prepared = prepare(&request, self.caching, &self.catalog, self.thinking_mismatch)?;
+        let mut builder = self
             .client
             .post(self.endpoint())
             .header("x-api-key", self.api_key.expose_secret())
             .header("anthropic-version", "2023-06-01")
-            .header(header::ACCEPT, "text/event-stream")
-            .json(&body)
-            .send();
+            .header(header::ACCEPT, "text/event-stream");
+        if !prepared.betas.is_empty() {
+            builder = builder.header("anthropic-beta", prepared.betas.join(","));
+        }
+        let send = builder.json(&prepared.body).send();
         let response = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
@@ -140,14 +219,98 @@ impl ModelProvider for AnthropicProvider {
             };
             return Err(api_error(status, &body, retry_after));
         }
-        Ok(Box::pin(anthropic_stream(response.bytes_stream(), cancellation)))
+        let capture = request.provider_state.map(|sink| StateCapture::new(sink, &request.model));
+        Ok(Box::pin(anthropic_stream(response.bytes_stream(), cancellation, capture)))
     }
 }
 
+/// A request body and the `anthropic-beta` values it depends on.
+#[derive(Debug)]
+struct Prepared {
+    body: Value,
+    betas: Vec<&'static str>,
+}
+
+/// How the request asks the model to think.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Thinking {
+    /// Send no `thinking` field; the model's default applies.
+    Unchanged,
+    /// Adaptive thinking steered by `output_config.effort`.
+    Adaptive { effort: &'static str },
+    /// Manual extended thinking with a token budget.
+    Manual { budget_tokens: u32 },
+}
+
+/// Chooses the thinking mode the model accepts for the requested reasoning.
+///
+/// Per-model rules:
+/// <https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting>.
+/// Models from Claude Opus 4.6 on take `{type: "adaptive"}` with an effort;
+/// from 4.7 on they reject `budget_tokens` with a 400. Claude Haiku 4.5 takes
+/// only `{type: "enabled", budget_tokens}`, and rejects `adaptive`.
+fn thinking_for(request: &CompletionRequest, spec: Option<&ModelSpec>) -> Thinking {
+    let Some(reasoning) = request.reasoning else { return Thinking::Unchanged };
+    // A model newer than the catalog is assumed to work like the current ones.
+    let control = spec
+        .map_or(ReasoningControl::Effort { top: TopEffort::Max, on_by_default: true }, |spec| {
+            spec.reasoning_control
+        });
+    match control {
+        ReasoningControl::None => {
+            tracing::debug!(
+                model = %request.model,
+                "model does not support reasoning; the reasoning option is ignored"
+            );
+            Thinking::Unchanged
+        }
+        ReasoningControl::Effort { top, .. } => {
+            if reasoning.budget_tokens.is_some() {
+                tracing::debug!(
+                    model = %request.model,
+                    "model is steered by effort and rejects a thinking budget; the budget is ignored"
+                );
+            }
+            Thinking::Adaptive { effort: top.wire_name(reasoning.effort) }
+        }
+        ReasoningControl::Budget => {
+            // The budget counts toward `max_tokens` and must be smaller than
+            // it, so leave room for the answer.
+            let room = request.max_output_tokens.saturating_sub(MIN_ANSWER_TOKENS);
+            let budget_tokens = reasoning.budget().max(MIN_THINKING_BUDGET).min(room);
+            if budget_tokens < MIN_THINKING_BUDGET {
+                tracing::debug!(
+                    model = %request.model,
+                    max_output_tokens = request.max_output_tokens,
+                    "max_output_tokens leaves no room for the minimum thinking budget; \
+                     the reasoning option is ignored"
+                );
+                return Thinking::Unchanged;
+            }
+            Thinking::Manual { budget_tokens }
+        }
+    }
+}
+
+#[cfg(test)]
 fn request_body(
     request: &CompletionRequest,
     caching: PromptCaching,
 ) -> Result<Value, ProviderError> {
+    prepare(request, caching, &ModelCatalog::built_in(), ThinkingMismatch::Unset)
+        .map(|prepared| prepared.body)
+}
+
+fn prepare(
+    request: &CompletionRequest,
+    caching: PromptCaching,
+    catalog: &ModelCatalog,
+    mismatch: ThinkingMismatch,
+) -> Result<Prepared, ProviderError> {
+    let spec = catalog.find_for_provider(ProviderId::Anthropic, &request.model);
+    image::validate(request, &image::ANTHROPIC, spec)?;
+    let thinking = thinking_for(request, spec);
+    let mut betas = Vec::new();
     let mut system = Vec::new();
     let mut messages: Vec<(&'static str, Vec<Value>)> = Vec::new();
     for message in &request.messages {
@@ -181,7 +344,13 @@ fn request_body(
         if let Some(block) = system.last_mut() {
             block["cache_control"] = cache_control.clone();
         }
-        if let Some(block) = messages.last_mut().and_then(|(_, blocks)| blocks.last_mut()) {
+        // Thinking blocks cannot carry `cache_control`; they are cached as
+        // part of the prefix that ends at a later block.
+        // <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>
+        if let Some(block) = messages
+            .last_mut()
+            .and_then(|(_, blocks)| blocks.iter_mut().rev().find(|block| !is_thinking_block(block)))
+        {
             block["cache_control"] = cache_control;
         }
     }
@@ -199,13 +368,62 @@ fn request_body(
     if !system.is_empty() {
         body["system"] = Value::Array(system);
     }
+    match thinking {
+        Thinking::Unchanged => {}
+        Thinking::Adaptive { effort } => {
+            // Current models omit thinking text unless a summary is asked for;
+            // without it no reasoning would be streamed at all.
+            body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+            body["output_config"] = json!({"effort": effort});
+        }
+        Thinking::Manual { budget_tokens } => {
+            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget_tokens});
+            if !tools.is_empty() {
+                betas.push(INTERLEAVED_THINKING_BETA);
+            }
+        }
+    }
+    if let Some(behavior) = mismatch.wire_name() {
+        // `block_binding` lives in the `thinking` object and is accepted only
+        // with adaptive thinking. Where the request does not ask for
+        // reasoning, the object may be added only if the model thinks
+        // adaptively by default, or it would switch thinking on.
+        let adaptive_by_default = matches!(
+            spec.map(|spec| spec.reasoning_control),
+            Some(ReasoningControl::Effort { on_by_default: true, .. })
+        );
+        let adaptive = match thinking {
+            Thinking::Adaptive { .. } => true,
+            Thinking::Unchanged => adaptive_by_default,
+            Thinking::Manual { .. } => false,
+        };
+        if adaptive {
+            if body.get("thinking").is_none() {
+                body["thinking"] = json!({"type": "adaptive"});
+            }
+            body["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": behavior});
+            betas.push(THINKING_BINDING_BETA);
+        }
+    }
     if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
+        // Models from Claude Opus 4.7 on reject a non-default temperature on
+        // every request, and older ones reject it while thinking is on.
+        // <https://platform.claude.com/docs/en/build-with-claude/thinking#sampling-parameters>
+        let fixed = spec.is_some_and(|spec| !spec.supports(ModelOption::Temperature));
+        if fixed || matches!(thinking, Thinking::Manual { .. }) {
+            tracing::debug!(
+                model = %request.model,
+                temperature,
+                "model does not accept a sampling temperature here; it is not sent"
+            );
+        } else {
+            body["temperature"] = json!(temperature);
+        }
     }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
-    Ok(body)
+    Ok(Prepared { body, betas })
 }
 
 /// Converts one non-system message into its wire role and content blocks.
@@ -217,6 +435,9 @@ fn message_blocks(message: &Message) -> Result<(&'static str, Vec<Value>), Provi
         )),
         Role::User => Ok(("user", message.content.iter().filter_map(content_json).collect())),
         Role::Assistant => {
+            if let Some(content) = replayed_assistant_blocks(message) {
+                return Ok(("assistant", content));
+            }
             let mut content = Vec::new();
             let text = message.text();
             if !text.trim().is_empty() {
@@ -254,14 +475,88 @@ fn message_blocks(message: &Message) -> Result<(&'static str, Vec<Value>), Provi
     }
 }
 
+fn block_type(block: &Value) -> Option<&str> {
+    block.get("type").and_then(Value::as_str)
+}
+
+fn is_thinking_block(block: &Value) -> bool {
+    matches!(block_type(block), Some("thinking" | "redacted_thinking"))
+}
+
+/// Rebuilds an assistant turn in the block order the model produced, with its
+/// thinking blocks, from the state [`StateCapture`] recorded.
+///
+/// The API requires the thinking blocks of a tool-use turn to come back
+/// complete, unmodified and in their original positions.
+/// <https://platform.claude.com/docs/en/build-with-claude/thinking#preserving-thinking-blocks>
+///
+/// Text and tool calls are taken from the message, which stays the source of
+/// truth; the state contributes the thinking blocks and the order. If the
+/// message no longer matches what the state describes (its text was edited,
+/// a tool call was removed), the order cannot be trusted and `None` sends the
+/// turn without thinking blocks.
+fn replayed_assistant_blocks(message: &Message) -> Option<Vec<Value>> {
+    let blocks = provider_state::for_api(message, STATE_API)?.get("content")?.as_array()?;
+    let mut calls = message.tool_calls.iter();
+    let mut text = String::new();
+    let mut content = Vec::with_capacity(blocks.len());
+    let mut consistent = true;
+    for block in blocks {
+        match block_type(block) {
+            Some("thinking") if block.get("signature").is_some_and(Value::is_string) => {
+                content.push(block.clone());
+            }
+            Some("redacted_thinking") if block.get("data").is_some_and(Value::is_string) => {
+                content.push(block.clone());
+            }
+            Some("text") => {
+                let part = block.get("text").and_then(Value::as_str).unwrap_or_default();
+                text.push_str(part);
+                // The API rejects text blocks without visible characters.
+                if !part.trim().is_empty() {
+                    content.push(json!({"type": "text", "text": part}));
+                }
+            }
+            Some("tool_use") => match calls.next() {
+                Some(call)
+                    if block.get("id").and_then(Value::as_str) == Some(call.id.0.as_str()) =>
+                {
+                    content.push(json!({
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.name,
+                        "input": call.arguments,
+                    }));
+                }
+                _ => consistent = false,
+            },
+            _ => consistent = false,
+        }
+    }
+    if !consistent || calls.next().is_some() || text != message.text() {
+        tracing::debug!(
+            message = %message.id,
+            "assistant message no longer matches its recorded thinking state; \
+             sending it without thinking blocks"
+        );
+        return None;
+    }
+    Some(content)
+}
+
 /// Serializes a content part, dropping empty text blocks the API rejects.
 fn content_json(part: &ContentPart) -> Option<Value> {
     match part {
         ContentPart::Text { text } if text.is_empty() => None,
         ContentPart::Text { text } => Some(json!({"type":"text","text":text})),
+        // <https://platform.claude.com/docs/en/build-with-claude/vision>
         ContentPart::Image { media_type, data } => Some(json!({
             "type": "image",
-            "source": {"type":"base64","media_type":media_type,"data":data},
+            "source": {
+                "type": "base64",
+                "media_type": image::media_type(media_type, data),
+                "data": data,
+            },
         })),
     }
 }
@@ -281,6 +576,7 @@ fn tool_json(tool: &ToolSpec) -> Value {
 fn anthropic_stream<S, B, E>(
     bytes: S,
     cancellation: CancellationToken,
+    mut capture: Option<StateCapture>,
 ) -> impl Stream<Item = Result<StreamEvent, ProviderError>> + Send
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
@@ -344,6 +640,9 @@ where
                 }
                 "content_block_start" => {
                     let block = value.get("content_block").unwrap_or(&Value::Null);
+                    if let (Some(capture), Some(index)) = (capture.as_mut(), block_index(&value)) {
+                        capture.start(index, block);
+                    }
                     if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                         let Some(index) = block_index(&value) else {
                             yield Err(ProviderError::new(ProviderErrorKind::Protocol, "content block has no valid index"));
@@ -365,6 +664,9 @@ where
                 }
                 "content_block_delta" => {
                     let delta = value.get("delta").unwrap_or(&Value::Null);
+                    if let (Some(capture), Some(index)) = (capture.as_mut(), block_index(&value)) {
+                        capture.delta(index, delta);
+                    }
                     match delta.get("type").and_then(Value::as_str) {
                         Some("text_delta") => {
                             if let Some(text) = delta.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
@@ -455,10 +757,123 @@ where
             yield Ok(StreamEvent::Usage(usage));
         }
         match stop {
-            Stop::Reason(reason) => yield Ok(StreamEvent::Done(reason)),
+            Stop::Reason(reason) => {
+                // Only a turn that completed has state worth sending back.
+                if let Some(capture) = capture.take() {
+                    capture.finish();
+                }
+                yield Ok(StreamEvent::Done(reason));
+            }
             Stop::Refusal(message) => {
                 yield Err(ProviderError::new(ProviderErrorKind::InvalidRequest, message));
             }
+        }
+    }
+}
+
+/// Records the content blocks of the streamed turn so that its thinking
+/// blocks can be sent back unmodified.
+///
+/// A `thinking` block arrives as `thinking_delta` events followed by one
+/// `signature_delta`; with the default `display: "omitted"` the text is empty
+/// and the signature alone carries the reasoning. A `redacted_thinking` block
+/// arrives whole in `content_block_start`.
+/// <https://platform.claude.com/docs/en/build-with-claude/thinking#streaming-thinking>
+struct StateCapture {
+    sink: ProviderStateSink,
+    model: String,
+    blocks: BTreeMap<usize, CapturedBlock>,
+}
+
+enum CapturedBlock {
+    Thinking { thinking: String, signature: String },
+    Redacted(Value),
+    Text(String),
+    ToolUse { id: String },
+}
+
+impl StateCapture {
+    fn new(sink: ProviderStateSink, model: &str) -> Self {
+        Self { sink, model: model.to_owned(), blocks: BTreeMap::new() }
+    }
+
+    fn start(&mut self, index: usize, block: &Value) {
+        let field =
+            |name: &str| block.get(name).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let captured = match block_type(block) {
+            Some("thinking") => CapturedBlock::Thinking {
+                thinking: field("thinking"),
+                signature: field("signature"),
+            },
+            Some("redacted_thinking") => CapturedBlock::Redacted(block.clone()),
+            Some("text") => CapturedBlock::Text(field("text")),
+            Some("tool_use") => CapturedBlock::ToolUse { id: field("id") },
+            // Blocks this adapter does not send back (server tools) are not
+            // part of the state.
+            _ => return,
+        };
+        self.blocks.insert(index, captured);
+    }
+
+    fn delta(&mut self, index: usize, delta: &Value) {
+        let field = |name: &str| delta.get(name).and_then(Value::as_str).unwrap_or_default();
+        match delta.get("type").and_then(Value::as_str) {
+            Some("text_delta") => {
+                // Tolerate a server that sends text without opening a block.
+                let block =
+                    self.blocks.entry(index).or_insert_with(|| CapturedBlock::Text(String::new()));
+                if let CapturedBlock::Text(text) = block {
+                    text.push_str(field("text"));
+                }
+            }
+            Some("thinking_delta") => {
+                if let Some(CapturedBlock::Thinking { thinking, .. }) = self.blocks.get_mut(&index)
+                {
+                    thinking.push_str(field("thinking"));
+                }
+            }
+            Some("signature_delta") => {
+                if let Some(CapturedBlock::Thinking { signature, .. }) = self.blocks.get_mut(&index)
+                {
+                    signature.push_str(field("signature"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Writes the state to the sink when the turn contained thinking.
+    fn finish(self) {
+        let mut has_thinking = false;
+        let mut content = Vec::with_capacity(self.blocks.len());
+        for block in self.blocks.into_values() {
+            content.push(match block {
+                CapturedBlock::Thinking { thinking, signature } => {
+                    if signature.is_empty() {
+                        // Without its signature the block would be rejected,
+                        // and dropping one block out of a sequence is not
+                        // allowed either: keep no state for this turn.
+                        tracing::debug!("thinking block arrived without a signature; not recorded");
+                        return;
+                    }
+                    has_thinking = true;
+                    json!({"type": "thinking", "thinking": thinking, "signature": signature})
+                }
+                CapturedBlock::Redacted(block) => {
+                    has_thinking = true;
+                    block
+                }
+                CapturedBlock::Text(text) => json!({"type": "text", "text": text}),
+                // The call itself lives in the message; the state only marks
+                // its position among the other blocks.
+                CapturedBlock::ToolUse { id } => json!({"type": "tool_use", "id": id}),
+            });
+        }
+        if has_thinking {
+            self.sink.set(provider_state::wrap(
+                STATE_API,
+                json!({"model": self.model, "content": content}),
+            ));
         }
     }
 }
@@ -637,6 +1052,732 @@ fn stream_error(value: &Value) -> ProviderError {
         kind,
         format!("Anthropic stream error: {}", error_text(error_type, message, request_id)),
     )
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::image::test_images::{JPEG, PNG};
+
+    fn image(media_type: &str, data: &str) -> ContentPart {
+        ContentPart::Image { media_type: media_type.into(), data: data.into() }
+    }
+
+    #[test]
+    fn user_and_tool_result_images_become_base64_source_blocks() {
+        let mut user = Message::user("What is this?");
+        user.content.push(image("image/png", PNG));
+        let mut tool = Message::tool("toolu_1".into(), "screenshot", "captured");
+        // Mislabelled by the tool: the bytes are a JPEG.
+        tool.content.push(image("image/png", JPEG));
+        let call =
+            ToolCall { id: "toolu_1".into(), name: "screenshot".into(), arguments: json!({}) };
+        let request = CompletionRequest::new(
+            "claude-opus-5-5",
+            vec![user, Message::assistant("").with_tool_calls(vec![call]), tool],
+        );
+        let body = request_body(&request, PromptCaching::Disabled).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "What is this?"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}},
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "screenshot", "input": {}},
+                ]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "is_error": false,
+                    "content": [
+                        {"type": "text", "text": "captured"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": JPEG}},
+                    ],
+                }]},
+            ])
+        );
+    }
+
+    #[test]
+    fn bad_images_fail_before_any_request_is_made() {
+        let with = |part: ContentPart| {
+            let mut user = Message::user("look");
+            user.content.push(part);
+            request_body(
+                &CompletionRequest::new("claude-opus-5-5", vec![user]),
+                PromptCaching::Disabled,
+            )
+        };
+        let unsupported = with(image("image/bmp", "AAAA")).unwrap_err();
+        assert_eq!(unsupported.kind, ProviderErrorKind::InvalidRequest);
+        assert!(
+            unsupported.message.contains("Anthropic does not accept `image/bmp`"),
+            "{unsupported}"
+        );
+
+        let malformed = with(image("image/png", "not base64!")).unwrap_err();
+        assert!(malformed.message.contains("base64 data"), "{malformed}");
+
+        let oversized = with(image("image/png", &"A".repeat(11 * 1024 * 1024))).unwrap_err();
+        assert!(oversized.message.contains("10.0 MB per image"), "{oversized}");
+    }
+
+    #[test]
+    fn a_model_without_vision_is_refused() {
+        use crate::{ModelCapabilities, ModelLimits};
+        let text_only = ModelSpec::new(
+            "claude-text",
+            ProviderId::Anthropic,
+            "claude-text",
+            ModelCapabilities {
+                tools: true,
+                vision: false,
+                reasoning: false,
+                streaming_usage: true,
+            },
+            ModelLimits { context_tokens: 100_000, max_output_tokens: 4_096 },
+        );
+        let catalog = ModelCatalog::built_in().with_models([text_only]);
+        let mut user = Message::user("look");
+        user.content.push(image("image/png", PNG));
+        let request = CompletionRequest::new("claude-text", vec![user]);
+        let error = prepare(&request, PromptCaching::Disabled, &catalog, ThinkingMismatch::Unset)
+            .unwrap_err();
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        assert!(error.message.contains("`claude-text` does not accept image input"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    const CACHED_TOOL_TURN: &str = include_str!("../tests/fixtures/anthropic/cached_tool_turn.sse");
+
+    fn event(value: Value) -> String {
+        format!("data: {value}\n\n")
+    }
+
+    /// Replays an SSE transcript and returns its events and captured state.
+    async fn capture(sse: &str) -> (Vec<Result<StreamEvent, ProviderError>>, Option<Value>) {
+        let sink = ProviderStateSink::new();
+        let chunks = vec![Ok::<_, std::convert::Infallible>(sse.as_bytes().to_vec())];
+        let events = anthropic_stream(
+            futures::stream::iter(chunks),
+            CancellationToken::new(),
+            Some(StateCapture::new(sink.clone(), "claude-test")),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        (events, sink.take())
+    }
+
+    fn start(index: usize, block: Value) -> Value {
+        json!({"type": "content_block_start", "index": index, "content_block": block})
+    }
+
+    fn delta(index: usize, delta: Value) -> Value {
+        json!({"type": "content_block_delta", "index": index, "delta": delta})
+    }
+
+    fn finished(events: Vec<Value>, stop_reason: &str) -> String {
+        events
+            .into_iter()
+            .chain([
+                json!({"type": "message_delta", "delta": {"stop_reason": stop_reason}}),
+                json!({"type": "message_stop"}),
+            ])
+            .map(event)
+            .collect()
+    }
+
+    fn tool_turn_state() -> Value {
+        json!({"anthropic": {
+            "model": "claude-test",
+            "content": [
+                {"type": "thinking", "thinking": "Need the file.", "signature": "c2lnbmF0dXJl"},
+                {"type": "text", "text": "I'll read the file."},
+                {"type": "tool_use", "id": "toolu_01A"},
+            ],
+        }})
+    }
+
+    fn tool_turn_message() -> Message {
+        Message::assistant("I'll read the file.")
+            .with_tool_calls(vec![ToolCall {
+                id: "toolu_01A".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "src/main.rs"}),
+            }])
+            .with_provider_state(tool_turn_state())
+    }
+
+    #[tokio::test]
+    async fn a_thinking_turn_leaves_its_blocks_in_the_sink() {
+        let (events, state) = capture(CACHED_TOOL_TURN).await;
+        assert_eq!(
+            events.last().unwrap().as_ref().unwrap(),
+            &StreamEvent::Done(StopReason::ToolUse)
+        );
+        assert_eq!(state, Some(tool_turn_state()));
+    }
+
+    #[test]
+    fn a_tool_turn_is_sent_back_with_its_thinking_block_first() {
+        let request = CompletionRequest::new(
+            "claude-test",
+            vec![
+                Message::user("Fix the bug"),
+                tool_turn_message(),
+                Message::tool("toolu_01A".into(), "read_file", "fn main() {}"),
+            ],
+        );
+        let body = request_body(&request, PromptCaching::FiveMinutes).unwrap();
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "user", "content": [{"type": "text", "text": "Fix the bug"}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Need the file.", "signature": "c2lnbmF0dXJl"},
+                    {"type": "text", "text": "I'll read the file."},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_01A",
+                        "name": "read_file",
+                        "input": {"path": "src/main.rs"},
+                    },
+                ]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_01A",
+                    "content": "fn main() {}",
+                    "is_error": false,
+                    "cache_control": {"type": "ephemeral"},
+                }]},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn interleaved_redacted_and_omitted_blocks_keep_their_order_and_content() {
+        let sse = finished(
+            vec![
+                // Omitted display: empty text, the signature carries the reasoning.
+                start(0, json!({"type": "thinking", "thinking": "", "signature": ""})),
+                delta(0, json!({"type": "thinking_delta", "thinking": ""})),
+                delta(0, json!({"type": "signature_delta", "signature": "sig-a"})),
+                start(1, json!({"type": "tool_use", "id": "toolu_1", "name": "list", "input": {}})),
+                start(2, json!({"type": "redacted_thinking", "data": "opaque"})),
+                start(3, json!({"type": "text", "text": ""})),
+                delta(3, json!({"type": "text_delta", "text": "Then "})),
+                delta(3, json!({"type": "text_delta", "text": "this."})),
+                start(4, json!({"type": "tool_use", "id": "toolu_2", "name": "read", "input": {}})),
+                delta(4, json!({"type": "input_json_delta", "partial_json": "{\"p\":1}"})),
+                // A server-tool block is not ours to send back.
+                start(5, json!({"type": "server_tool_use", "id": "srv_1", "name": "web_search"})),
+            ],
+            "tool_use",
+        );
+        let (events, state) = capture(&sse).await;
+        assert!(events.iter().all(Result::is_ok));
+        let state = state.unwrap();
+        assert_eq!(
+            state["anthropic"]["content"],
+            json!([
+                {"type": "thinking", "thinking": "", "signature": "sig-a"},
+                {"type": "tool_use", "id": "toolu_1"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "text", "text": "Then this."},
+                {"type": "tool_use", "id": "toolu_2"},
+            ])
+        );
+
+        let message = Message::assistant("Then this.")
+            .with_tool_calls(vec![
+                ToolCall { id: "toolu_1".into(), name: "list".into(), arguments: json!({}) },
+                ToolCall { id: "toolu_2".into(), name: "read".into(), arguments: json!({"p": 1}) },
+            ])
+            .with_provider_state(state);
+        let (role, blocks) = message_blocks(&message).unwrap();
+        assert_eq!(role, "assistant");
+        assert_eq!(
+            json!(blocks),
+            json!([
+                {"type": "thinking", "thinking": "", "signature": "sig-a"},
+                {"type": "tool_use", "id": "toolu_1", "name": "list", "input": {}},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "text", "text": "Then this."},
+                {"type": "tool_use", "id": "toolu_2", "name": "read", "input": {"p": 1}},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn turns_without_thinking_or_without_an_ending_leave_no_state() {
+        let plain = finished(
+            vec![
+                start(0, json!({"type": "text", "text": ""})),
+                delta(0, json!({"type": "text_delta", "text": "hello"})),
+            ],
+            "end_turn",
+        );
+        assert_eq!(capture(&plain).await.1, None);
+
+        let thinking = vec![
+            start(0, json!({"type": "thinking", "thinking": "", "signature": ""})),
+            delta(0, json!({"type": "signature_delta", "signature": "sig"})),
+        ];
+        // Cut off before message_stop.
+        let truncated: String = thinking.iter().cloned().map(event).collect();
+        let (events, state) = capture(&truncated).await;
+        assert!(events.last().unwrap().is_err());
+        assert_eq!(state, None);
+
+        // A refusal ends in an error, and its blocks must not be reused.
+        let (events, state) = capture(&finished(thinking.clone(), "refusal")).await;
+        assert!(events.last().unwrap().is_err());
+        assert_eq!(state, None);
+
+        // The same blocks in a completed turn are recorded.
+        assert!(capture(&finished(thinking, "end_turn")).await.1.is_some());
+
+        // A thinking block that never got its signature cannot be replayed.
+        let unsigned = finished(
+            vec![
+                start(0, json!({"type": "thinking", "thinking": "", "signature": ""})),
+                delta(0, json!({"type": "thinking_delta", "thinking": "hm"})),
+                start(1, json!({"type": "redacted_thinking", "data": "opaque"})),
+            ],
+            "end_turn",
+        );
+        assert_eq!(capture(&unsigned).await.1, None);
+    }
+
+    #[test]
+    fn a_message_that_no_longer_matches_its_state_is_sent_without_thinking() {
+        let without_thinking = json!([
+            {"type": "text", "text": "I'll read the file."},
+            {"type": "tool_use", "id": "toolu_01A", "name": "read_file", "input": {"path": "src/main.rs"}},
+        ]);
+        let blocks = |message: &Message| json!(message_blocks(message).unwrap().1);
+
+        let mut edited = tool_turn_message();
+        edited.content = vec![ContentPart::text("I'll read the file. [truncated]")];
+        assert_eq!(blocks(&edited)[0]["type"], "text");
+        assert!(blocks(&edited).as_array().unwrap().iter().all(|block| !is_thinking_block(block)));
+
+        let mut dropped_call = tool_turn_message();
+        dropped_call.tool_calls.clear();
+        assert_eq!(blocks(&dropped_call), json!([{"type": "text", "text": "I'll read the file."}]));
+
+        let mut extra_call = tool_turn_message();
+        extra_call.tool_calls.push(ToolCall::new("other", json!({})));
+        assert_eq!(blocks(&extra_call).as_array().unwrap().len(), 3);
+        assert!(!is_thinking_block(&blocks(&extra_call)[0]));
+
+        let mut other_id = tool_turn_message();
+        other_id.tool_calls[0].id = "toolu_other".into();
+        assert!(!is_thinking_block(&blocks(&other_id)[0]));
+
+        for broken in [
+            json!({"anthropic": {"content": [{"type": "mystery"}]}}),
+            json!({"anthropic": {"content": [{"type": "thinking", "thinking": "no signature"}]}}),
+            json!({"anthropic": {"content": "not an array"}}),
+            json!({"anthropic": null}),
+            json!({"openai_responses": {"output": []}}),
+            json!("garbage"),
+        ] {
+            let mut message = tool_turn_message();
+            message.set_provider_state(broken.clone());
+            assert_eq!(blocks(&message), without_thinking, "{broken}");
+        }
+    }
+
+    #[test]
+    fn whitespace_only_text_from_the_state_is_not_sent() {
+        let message = Message::assistant("\n")
+            .with_tool_calls(vec![ToolCall {
+                id: "toolu_1".into(),
+                name: "list".into(),
+                arguments: json!({}),
+            }])
+            .with_provider_state(json!({"anthropic": {"content": [
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+                {"type": "text", "text": "\n"},
+                {"type": "tool_use", "id": "toolu_1"},
+            ]}}));
+        let blocks = json!(message_blocks(&message).unwrap().1);
+        assert_eq!(
+            blocks,
+            json!([
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+                {"type": "tool_use", "id": "toolu_1", "name": "list", "input": {}},
+            ])
+        );
+    }
+
+    #[test]
+    fn the_cache_breakpoint_never_lands_on_a_thinking_block() {
+        let trailing_thinking = Message::assistant("Done.").with_provider_state(json!({
+            "anthropic": {"content": [
+                {"type": "text", "text": "Done."},
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+            ]},
+        }));
+        let request =
+            CompletionRequest::new("claude-test", vec![Message::user("go"), trailing_thinking]);
+        let body = request_body(&request, PromptCaching::FiveMinutes).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type": "text", "text": "Done.", "cache_control": {"type": "ephemeral"}},
+                {"type": "thinking", "thinking": "", "signature": "sig"},
+            ])
+        );
+
+        // A message of thinking blocks only gets no marker at all.
+        let only_thinking = Message::assistant("").with_provider_state(json!({
+            "anthropic": {"content": [{"type": "redacted_thinking", "data": "x"}]},
+        }));
+        let request =
+            CompletionRequest::new("claude-test", vec![Message::user("go"), only_thinking]);
+        let body = request_body(&request, PromptCaching::FiveMinutes).unwrap();
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([{"type": "redacted_thinking", "data": "x"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn state_travels_from_the_wire_through_the_sink_into_the_next_request() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 8192];
+            let _ = socket.read(&mut request).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{CACHED_TOOL_TURN}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let provider =
+            AnthropicProvider::new(SecretString::from("secret"), format!("http://{address}"))
+                .unwrap();
+        let sink = ProviderStateSink::new();
+        let request = CompletionRequest::new("claude-test", vec![Message::user("Fix the bug")])
+            .with_provider_state(sink.clone());
+        let events = provider
+            .complete(request, CancellationToken::new())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        server.await.unwrap();
+
+        // Build the assistant message the way an agent loop does.
+        let mut text = String::new();
+        let mut calls = Vec::new();
+        for event in events {
+            match event.unwrap() {
+                StreamEvent::TextDelta(delta) => text.push_str(&delta),
+                StreamEvent::ToolCall(call) => calls.push(call),
+                _ => {}
+            }
+        }
+        let mut assistant = Message::assistant(text).with_tool_calls(calls);
+        assert!(sink.attach(&mut assistant));
+
+        let (_, blocks) = message_blocks(&assistant).unwrap();
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["signature"], "c2lnbmF0dXJl");
+        assert_eq!(blocks[1]["text"], "I'll read the file.");
+        assert_eq!(blocks[2]["id"], "toolu_01A");
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use crate::{ReasoningConfig, ReasoningEffort};
+
+    fn request(model: &str, effort: ReasoningEffort) -> CompletionRequest {
+        let mut request =
+            CompletionRequest::new(model, vec![Message::user("hi")]).with_reasoning(effort);
+        request.max_output_tokens = 20_000;
+        request
+    }
+
+    fn prepared(request: &CompletionRequest) -> Prepared {
+        prepare(
+            request,
+            PromptCaching::Disabled,
+            &ModelCatalog::built_in(),
+            ThinkingMismatch::Unset,
+        )
+        .unwrap()
+    }
+
+    fn tool() -> ToolSpec {
+        ToolSpec {
+            name: "read_file".into(),
+            description: "Reads a file".into(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    #[test]
+    fn adaptive_models_get_adaptive_thinking_and_an_effort() {
+        let prepared = prepared(&request("claude-opus-5-5", ReasoningEffort::High));
+        assert_eq!(
+            prepared.body,
+            json!({
+                "model": "claude-opus-5-5",
+                "max_tokens": 20_000,
+                "stream": true,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                "thinking": {"type": "adaptive", "display": "summarized"},
+                "output_config": {"effort": "high"},
+            })
+        );
+        assert!(prepared.betas.is_empty());
+    }
+
+    #[test]
+    fn every_effort_maps_to_its_wire_name_and_max_is_max() {
+        for (effort, wire) in [
+            (ReasoningEffort::Low, "low"),
+            (ReasoningEffort::Medium, "medium"),
+            (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Max, "max"),
+        ] {
+            for model in ["claude-fable-5-2", "claude-sonnet-4-6", "claude-haiku-5-5"] {
+                let body = prepared(&request(model, effort)).body;
+                assert_eq!(body["output_config"], json!({"effort": wire}), "{model}");
+                assert_eq!(body["thinking"]["type"], "adaptive", "{model}");
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_models_ignore_an_explicit_budget() {
+        let mut request = request("claude-sonnet-5-5", ReasoningEffort::Medium);
+        request.reasoning =
+            Some(ReasoningConfig::new(ReasoningEffort::Medium).with_budget_tokens(9_000));
+        let body = prepared(&request).body;
+        assert_eq!(body["thinking"], json!({"type": "adaptive", "display": "summarized"}));
+        assert_eq!(body["output_config"], json!({"effort": "medium"}));
+    }
+
+    #[test]
+    fn budget_models_get_manual_thinking_below_max_tokens() {
+        let prepared = prepared(&request("claude-haiku-4-5", ReasoningEffort::Medium));
+        assert_eq!(
+            prepared.body,
+            json!({
+                "model": "claude-haiku-4-5",
+                "max_tokens": 20_000,
+                "stream": true,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                "thinking": {"type": "enabled", "budget_tokens": 8_192},
+            })
+        );
+        assert!(prepared.body.get("output_config").is_none());
+        // No tools, so nothing to interleave with.
+        assert!(prepared.betas.is_empty());
+    }
+
+    #[test]
+    fn manual_budget_is_explicit_clamped_or_dropped() {
+        let budget = |max_tokens: u32, config: ReasoningConfig| {
+            let mut request = request("claude-haiku-4-5-20251001", config.effort);
+            request.reasoning = Some(config);
+            request.max_output_tokens = max_tokens;
+            prepared(&request).body.get("thinking").cloned()
+        };
+        let high = ReasoningConfig::new(ReasoningEffort::High);
+        assert_eq!(
+            budget(64_000, high.with_budget_tokens(30_000)),
+            Some(json!({"type": "enabled", "budget_tokens": 30_000}))
+        );
+        // An explicit budget under the API minimum is raised to it.
+        assert_eq!(
+            budget(64_000, high.with_budget_tokens(10)),
+            Some(json!({"type": "enabled", "budget_tokens": 1_024}))
+        );
+        // The budget must stay below max_tokens with room for the answer.
+        assert_eq!(budget(4_096, high), Some(json!({"type": "enabled", "budget_tokens": 3_072})));
+        assert_eq!(budget(2_048, high), Some(json!({"type": "enabled", "budget_tokens": 1_024})));
+        // No room for the minimum budget: thinking is not requested.
+        assert_eq!(budget(2_047, high), None);
+        assert_eq!(budget(0, high), None);
+    }
+
+    #[test]
+    fn manual_thinking_with_tools_asks_for_interleaved_thinking() {
+        let mut request = request("claude-haiku-4-5", ReasoningEffort::Low);
+        request.tools = vec![tool()];
+        assert_eq!(prepared(&request).betas, vec![INTERLEAVED_THINKING_BETA]);
+
+        // Adaptive thinking interleaves by itself.
+        let mut request = self::request("claude-opus-5-5", ReasoningEffort::Low);
+        request.tools = vec![tool()];
+        assert!(prepared(&request).betas.is_empty());
+    }
+
+    #[test]
+    fn temperature_is_dropped_where_the_model_rejects_it() {
+        let temperature = |model: &str, reasoning: Option<ReasoningEffort>| {
+            let mut request = CompletionRequest::new(model, vec![Message::user("hi")]);
+            request.reasoning = reasoning.map(Into::into);
+            request.temperature = Some(0.5);
+            prepared(&request).body.get("temperature").cloned()
+        };
+        // Rejected on every request from Opus 4.7 on.
+        assert_eq!(temperature("claude-opus-5-5", None), None);
+        assert_eq!(temperature("claude-opus-4-7", Some(ReasoningEffort::Low)), None);
+        // Allowed on the 4.6 models, with or without adaptive thinking.
+        assert_eq!(temperature("claude-sonnet-4-6", None), Some(json!(0.5)));
+        assert_eq!(temperature("claude-sonnet-4-6", Some(ReasoningEffort::Low)), Some(json!(0.5)));
+        // Allowed on Haiku 4.5 until manual thinking is on.
+        assert_eq!(temperature("claude-haiku-4-5", None), Some(json!(0.5)));
+        assert_eq!(temperature("claude-haiku-4-5", Some(ReasoningEffort::Low)), None);
+        // A model the catalog does not know gets what the caller asked for.
+        assert_eq!(temperature("claude-next", None), Some(json!(0.5)));
+    }
+
+    #[test]
+    fn unknown_models_are_treated_as_adaptive_and_no_reasoning_sends_nothing() {
+        let body = prepared(&request("claude-next-9", ReasoningEffort::Max)).body;
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"], json!({"effort": "max"}));
+
+        let plain = CompletionRequest::new("claude-opus-5-5", vec![Message::user("hi")]);
+        let body = prepared(&plain).body;
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("output_config").is_none());
+    }
+
+    #[test]
+    fn a_model_without_reasoning_ignores_the_option() {
+        use crate::{ModelCapabilities, ModelLimits};
+        let plain = ModelSpec::new(
+            "claude-plain",
+            ProviderId::Anthropic,
+            "claude-plain",
+            ModelCapabilities {
+                tools: true,
+                vision: true,
+                reasoning: false,
+                streaming_usage: true,
+            },
+            ModelLimits { context_tokens: 200_000, max_output_tokens: 8_192 },
+        );
+        let catalog = ModelCatalog::built_in().with_models([plain]);
+        let request = request("claude-plain", ReasoningEffort::High);
+        let prepared =
+            prepare(&request, PromptCaching::Disabled, &catalog, ThinkingMismatch::Unset).unwrap();
+        assert!(prepared.body.get("thinking").is_none());
+        assert!(prepared.body.get("output_config").is_none());
+        assert!(prepared.betas.is_empty());
+    }
+
+    #[test]
+    fn mismatch_behavior_is_sent_only_where_thinking_is_adaptive() {
+        let prepared = |model: &str, effort: Option<ReasoningEffort>, mismatch| {
+            let mut request = CompletionRequest::new(model, vec![Message::user("hi")]);
+            request.reasoning = effort.map(Into::into);
+            prepare(&request, PromptCaching::Disabled, &ModelCatalog::built_in(), mismatch).unwrap()
+        };
+        let drop = ThinkingMismatch::DropBlock;
+
+        // Requested reasoning: the binding joins the adaptive thinking object.
+        let asked = prepared("claude-opus-5-5", Some(ReasoningEffort::Low), drop);
+        assert_eq!(
+            asked.body["thinking"],
+            json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            })
+        );
+        assert_eq!(asked.betas, vec![THINKING_BINDING_BETA]);
+
+        // No reasoning requested, model thinks by default: adaptive is what
+        // omitting the field means, so stating it changes nothing else.
+        let default_on = prepared("claude-fable-5-2", None, ThinkingMismatch::Error);
+        assert_eq!(
+            default_on.body["thinking"],
+            json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "error"}})
+        );
+        assert!(default_on.body.get("output_config").is_none());
+        assert_eq!(default_on.betas, vec![THINKING_BINDING_BETA]);
+
+        // Thinking is off by default: adding the object would switch it on.
+        for model in ["claude-opus-4-8", "claude-sonnet-4-6", "claude-next-unknown"] {
+            let off = prepared(model, None, drop);
+            assert!(off.body.get("thinking").is_none(), "{model}");
+            assert!(off.betas.is_empty(), "{model}");
+        }
+        // Manual thinking does not take the object.
+        let manual = prepared("claude-haiku-4-5", Some(ReasoningEffort::Low), drop);
+        assert_eq!(manual.body["thinking"], json!({"type": "enabled", "budget_tokens": 2_048}));
+        assert!(manual.betas.is_empty());
+        // Unset sends nothing.
+        let unset = prepared("claude-opus-5-5", None, ThinkingMismatch::Unset);
+        assert!(unset.body.get("thinking").is_none());
+        assert!(unset.betas.is_empty());
+    }
+
+    #[tokio::test]
+    async fn beta_header_reaches_the_wire() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            // Read until the JSON body has arrived in full.
+            loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                received.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&received);
+                if read == 0 || text.contains("\"stream\":true") {
+                    break;
+                }
+            }
+            let body =
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"stop"}}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&received).to_ascii_lowercase()
+        });
+        let provider =
+            AnthropicProvider::new(SecretString::from("secret"), format!("http://{address}"))
+                .unwrap();
+        let mut request = request("claude-haiku-4-5", ReasoningEffort::Low);
+        request.tools = vec![tool()];
+        let error = provider.complete(request, CancellationToken::new()).await.err().unwrap();
+        assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
+        let received = server.await.unwrap();
+        assert!(received.contains("anthropic-beta: interleaved-thinking-2025-05-14"), "{received}");
+        assert!(received.contains("\"budget_tokens\":2048"), "{received}");
+    }
 }
 
 #[cfg(test)]
@@ -867,7 +2008,9 @@ mod tests {
             .chunks(chunk)
             .map(|bytes| Ok::<_, std::convert::Infallible>(bytes.to_vec()))
             .collect::<Vec<_>>();
-        anthropic_stream(futures::stream::iter(chunks), CancellationToken::new()).collect().await
+        anthropic_stream(futures::stream::iter(chunks), CancellationToken::new(), None)
+            .collect()
+            .await
     }
 
     async fn replay(sse: &str) -> Vec<Result<StreamEvent, ProviderError>> {
@@ -1057,9 +2200,10 @@ mod tests {
         }));
         let chunks: Vec<Result<Vec<u8>, &str>> =
             vec![Ok(first.into_bytes()), Err("connection reset by peer")];
-        let events = anthropic_stream(futures::stream::iter(chunks), CancellationToken::new())
-            .collect::<Vec<_>>()
-            .await;
+        let events =
+            anthropic_stream(futures::stream::iter(chunks), CancellationToken::new(), None)
+                .collect::<Vec<_>>()
+                .await;
         assert_eq!(events[0].as_ref().unwrap(), &StreamEvent::TextDelta("partial".into()));
         let error = events[1].as_ref().unwrap_err();
         assert_eq!(error.kind, ProviderErrorKind::Network);
