@@ -173,6 +173,21 @@ async fn deleted_sessions_disappear_from_every_route() {
 }
 
 #[tokio::test]
+async fn deleting_removes_the_session_from_the_store() {
+    let fixture = Fixture::new(Arc::new(ScriptedProvider::default()));
+    let session = fixture.create_session().await;
+    let keep = fixture.create_session().await;
+    let uri = format!("/v1/sessions/{}", session.id);
+
+    assert_eq!(fixture.send(request("DELETE", &uri)).await.status(), StatusCode::NO_CONTENT);
+
+    // Gone from storage, not merely hidden by this server process.
+    assert!(fixture.store.load(session.id).await.is_err(), "the store still holds the session");
+    let listed: Vec<_> = fixture.store.list().await.unwrap().into_iter().map(|s| s.id).collect();
+    assert_eq!(listed, [keep.id]);
+}
+
+#[tokio::test]
 async fn a_session_with_an_active_run_cannot_be_deleted() {
     let provider = PendingProvider::new();
     let fixture = Fixture::new(provider.clone());
