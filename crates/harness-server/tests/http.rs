@@ -670,3 +670,27 @@ async fn standard_and_admission_routes_have_independent_time_limits() {
     post_json(&fixture.app, &cancel, json!({})).await;
     wait_for_cancellation(&*fixture.store, session.id).await;
 }
+
+#[tokio::test]
+async fn a_run_rejected_before_it_starts_reports_why_and_frees_the_session() {
+    let provider = Arc::new(ScriptedProvider::new([text_response("ok", Default::default())]));
+    let fixture = Fixture::new(provider);
+    let mut session = fixture.create_session().await;
+    let runs = format!("/v1/sessions/{}/runs", session.id);
+
+    // A snapshot left "running" by a crashed process: the runtime refuses to run it.
+    session.status = harness_core::SessionStatus::Running;
+    fixture.store.save(&session).await.unwrap();
+    let (status, error) = post_json(&fixture.app, &runs, json!({"prompt": "go"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["code"], "invalid_session_state");
+    assert_eq!(fixture.store.events(session.id).await.unwrap().len(), 1, "no run was recorded");
+
+    // The failed attempt did not leave the session marked busy in the server.
+    session.status = harness_core::SessionStatus::Idle;
+    fixture.store.save(&session).await.unwrap();
+    let (status, run) = post_json(&fixture.app, &runs, json!({"prompt": "go"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+    let finished = wait_for_run(&fixture.app, &session, run["run_id"].as_str().unwrap()).await;
+    assert_eq!(finished["status"], "completed");
+}
