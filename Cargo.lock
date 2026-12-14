@@ -979,6 +979,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-sandbox"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "harness-server"
 version = "0.1.0"
 dependencies = [

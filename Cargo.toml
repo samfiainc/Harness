@@ -10,6 +10,7 @@ members = [
     "crates/harness-lsp",
     "crates/harness-provider",
     "crates/harness-runtime",
+    "crates/harness-sandbox",
     "crates/harness-server",
     "crates/harness-tools",
     "crates/harness-tui",
