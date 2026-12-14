@@ -97,10 +97,13 @@ pub struct ContainerDescriptor {
 impl ContainerDescriptor {
     pub fn validate(&self) -> Result<(), EvalError> {
         if self.image.trim().is_empty()
+            || self.image.starts_with('-')
             || self.image.chars().any(char::is_whitespace)
             || self.image.contains('\0')
         {
-            return Err(invalid("container image must be nonblank and contain no whitespace"));
+            return Err(invalid(
+                "container image must be nonblank, contain no whitespace, and not start with '-'",
+            ));
         }
         self.command.validate()?;
         if let Some(cwd) = &self.command.cwd {
@@ -309,5 +312,12 @@ mod tests {
         descriptor.command.timeout_secs = 0;
         assert!(descriptor.validate().is_err());
         assert!(container().to_docker_command("../bad").is_err());
+    }
+
+    #[test]
+    fn image_cannot_be_reinterpreted_as_a_docker_option() {
+        let mut descriptor = container();
+        descriptor.image = "--privileged".into();
+        assert!(descriptor.to_docker_command("swe-attempt-1").is_err());
     }
 }
