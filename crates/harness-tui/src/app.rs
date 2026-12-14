@@ -1144,7 +1144,7 @@ pub async fn run(agent: Agent, session: Session, options: TuiOptions) -> Result<
     let guard = TerminalGuard::enter(mouse)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
         .context("initialize terminal backend")?;
-    terminal.clear().context("clear terminal")?;
+    terminal::repaint(&mut terminal).context("clear terminal")?;
     let outcome =
         event_loop(&mut shell, &mut terminal, &guard, &mut runtime_events, &mut background_rx)
             .await;
@@ -1267,13 +1267,13 @@ async fn event_loop(
         frames.request();
         match flow {
             Flow::Continue => {}
-            Flow::Repaint => terminal.clear().context("clear terminal")?,
+            Flow::Repaint => terminal::repaint(terminal).context("clear terminal")?,
             Flow::Quit => return Ok(()),
             Flow::Suspend => {
                 guard.pause();
                 let suspended = terminal::suspend_process().await;
                 guard.resume()?;
-                terminal.clear().context("clear terminal")?;
+                terminal::repaint(terminal).context("clear terminal")?;
                 if !suspended {
                     shell
                         .state
