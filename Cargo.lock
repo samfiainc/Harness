@@ -858,6 +858,7 @@ dependencies = [
  "harness-provider",
  "harness-runtime",
  "harness-tools",
+ "harness-tui",
  "serde",
  "serde_json",
  "tempfile",
@@ -1111,7 +1112,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "clap",
  "crossterm",
  "futures",
  "harness-core",
