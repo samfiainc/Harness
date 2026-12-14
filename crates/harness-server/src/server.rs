@@ -94,6 +94,7 @@ impl Server {
             .route("/v1/sessions", post(create_session).get(list_sessions))
             .route("/v1/sessions/{session_id}", get(show_session))
             .route("/v1/sessions/{session_id}/admissions", post(admit))
+            .route("/v1/sessions/{session_id}/events", get(crate::events::stream_events))
             .fallback(not_found)
             .layer(
                 ServiceBuilder::new()
@@ -247,12 +248,16 @@ async fn admit(
     let cancel_on_drop = CancelOnDrop(cancellation);
     let agent = server.agent.clone();
     let prompt = request.prompt;
-    let run = tokio::spawn(async move { agent.run(&mut session, prompt, run_cancellation).await });
+    let run = tokio::spawn(async move {
+        // Keep admission ownership until the runtime reaches its durable terminal
+        // state, even if the HTTP handler is dropped after a request timeout.
+        let _session_guard = session_guard;
+        let _admission_permit = admission_permit;
+        agent.run(&mut session, prompt, run_cancellation).await
+    });
     let report = run
         .await
         .map_err(|error| ApiError::internal(format!("admission task failed: {error}")))??;
-    drop(admission_permit);
-    drop(session_guard);
     drop(cancel_on_drop);
     Ok(Json(AdmissionResponse::new(session_id, report)))
 }

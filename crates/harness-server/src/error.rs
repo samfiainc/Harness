@@ -5,7 +5,7 @@ use axum::{
 };
 use harness_runtime::{RuntimeError, StoreError};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// An HTTP error with a stable machine-readable code and a human-readable message.
 #[derive(Clone, Debug)]
@@ -100,6 +100,22 @@ impl IntoResponse for ApiError {
         };
         (self.status, Json(body)).into_response()
     }
+}
+
+pub(crate) fn resync_required(
+    session_id: harness_core::SessionId,
+    latest_sequence: u64,
+) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "resync_required",
+        "the replay cursor is outside the available event history",
+    )
+    .with_details(json!({
+        "session_id": session_id,
+        "latest_sequence": latest_sequence,
+        "resume_from": latest_sequence,
+    }))
 }
 
 #[derive(Serialize)]
