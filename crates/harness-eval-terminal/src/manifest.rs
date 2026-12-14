@@ -11,8 +11,8 @@ pub const MANIFEST_FILE: &str = "task.yaml";
 
 /// Terminal-Bench's task.yaml fields used to schedule an attempt and its verifier.
 ///
-/// Unknown fields are intentionally retained as forward-compatible YAML extensions by Serde's
-/// default behavior. Both timeouts are required so a missing value cannot create an unbounded run.
+/// Unknown fields are ignored so newer metadata does not prevent loading. Both timeouts are
+/// required so a missing value cannot create an unbounded run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskManifest {
     pub instruction: String,
@@ -68,7 +68,8 @@ impl TaskManifest {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TerminalBenchTask {
     pub id: String,
     pub root: PathBuf,
@@ -131,8 +132,8 @@ fn validate_timeout(path: &Path, field: &str, seconds: f64) -> Result<(), EvalEr
 }
 
 fn duration(seconds: f64) -> Duration {
-    // Manifest loading validates this conversion before either accessor is exposed.
-    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX)
+    // Loaded manifests are valid; a manually constructed invalid value fails closed.
+    Duration::try_from_secs_f64(seconds).unwrap_or(Duration::ZERO)
 }
 
 fn invalid(path: &Path, message: impl Into<String>) -> EvalError {

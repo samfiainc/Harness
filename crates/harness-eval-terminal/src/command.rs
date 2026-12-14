@@ -32,7 +32,11 @@ impl CommandPlan {
             args: Vec::new(),
             cwd: cwd.into(),
             env: BTreeMap::new(),
-            timeout_ms: timeout.as_millis().min(u128::from(u64::MAX)) as u64,
+            timeout_ms: if timeout.is_zero() {
+                0
+            } else {
+                timeout.as_millis().clamp(1, u128::from(u64::MAX)) as u64
+            },
             max_output_bytes_per_stream: DEFAULT_OUTPUT_LIMIT_BYTES,
         }
     }
