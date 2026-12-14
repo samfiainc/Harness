@@ -617,7 +617,8 @@ impl ProviderRegistry {
             ProviderApi::OpenAiResponses => Arc::new(
                 OpenAiResponsesProvider::new(key.ok_or_else(missing_key)?, base_url)
                     .map_err(failed)?
-                    .with_rate_limits(tracker),
+                    .with_rate_limits(tracker)
+                    .with_catalog(self.catalog.clone()),
             ),
             ProviderApi::Gemini => Arc::new(
                 GeminiProvider::new(key.ok_or_else(missing_key)?, base_url).map_err(failed)?,

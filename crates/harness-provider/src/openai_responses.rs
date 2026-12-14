@@ -19,8 +19,9 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CompletionRequest, ModelProvider, ProviderError, ProviderErrorKind, ProviderStream,
-    RateLimitTracker, StopReason, StreamEvent, http,
+    CompletionRequest, ModelCatalog, ModelOption, ModelProvider, ProviderError, ProviderErrorKind,
+    ProviderId, ProviderStream, RateLimitTracker, ReasoningControl, StopReason, StreamEvent,
+    TopEffort, http,
 };
 
 pub struct OpenAiResponsesProvider {
@@ -28,6 +29,7 @@ pub struct OpenAiResponsesProvider {
     api_key: SecretString,
     base_url: String,
     rate_limits: Option<RateLimitTracker>,
+    catalog: ModelCatalog,
 }
 
 impl OpenAiResponsesProvider {
@@ -42,7 +44,17 @@ impl OpenAiResponsesProvider {
             api_key,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             rate_limits: None,
+            catalog: ModelCatalog::built_in(),
         })
+    }
+
+    /// Replaces the catalog consulted for each model's reasoning scale and
+    /// sampling restrictions. The default is the built-in catalog. A model
+    /// the catalog does not know is treated as a reasoning model.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: ModelCatalog) -> Self {
+        self.catalog = catalog;
+        self
     }
 
     pub fn from_env() -> Result<Self, ProviderError> {
@@ -80,7 +92,7 @@ impl ModelProvider for OpenAiResponsesProvider {
         if cancellation.is_cancelled() {
             return Err(ProviderError::cancelled());
         }
-        let body = request_body(&request)?;
+        let body = request_body(&request, &self.catalog)?;
         let response = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(ProviderError::cancelled()),
@@ -114,7 +126,11 @@ impl ModelProvider for OpenAiResponsesProvider {
     }
 }
 
-fn request_body(request: &CompletionRequest) -> Result<Value, ProviderError> {
+fn request_body(
+    request: &CompletionRequest,
+    catalog: &ModelCatalog,
+) -> Result<Value, ProviderError> {
+    let spec = catalog.find_for_provider(ProviderId::OpenAi, &request.model);
     let mut input = Vec::new();
     for message in &request.messages {
         append_message(&mut input, message)?;
@@ -126,8 +142,46 @@ fn request_body(request: &CompletionRequest) -> Result<Value, ProviderError> {
         "stream": true,
         "include": ["reasoning.encrypted_content"],
     });
+    if let Some(reasoning) = request.reasoning {
+        // `reasoning.effort` values are model-dependent; `summary: "auto"`
+        // asks for the most detailed summary the model offers, which is what
+        // the adapter streams as reasoning text.
+        // <https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort>
+        // <https://developers.openai.com/api/docs/guides/reasoning#reasoning-summaries>
+        let top = match spec.map(|spec| spec.reasoning_control) {
+            Some(ReasoningControl::Effort { top, .. }) => Some(top),
+            Some(ReasoningControl::None) => None,
+            // No OpenAI model takes a budget, and a model newer than the
+            // catalog is assumed to reason: both get the common scale.
+            Some(ReasoningControl::Budget) | None => Some(TopEffort::High),
+        };
+        match top {
+            Some(top) => {
+                if reasoning.budget_tokens.is_some() {
+                    tracing::debug!(
+                        model = %request.model,
+                        "OpenAI models are steered by effort; the thinking budget is ignored"
+                    );
+                }
+                body["reasoning"] =
+                    json!({"effort": top.wire_name(reasoning.effort), "summary": "auto"});
+            }
+            None => tracing::debug!(
+                model = %request.model,
+                "model does not support reasoning; the reasoning option is ignored"
+            ),
+        }
+    }
     if let Some(temperature) = request.temperature {
-        body["temperature"] = json!(temperature);
+        if spec.is_none_or(|spec| spec.supports(ModelOption::Temperature)) {
+            body["temperature"] = json!(temperature);
+        } else {
+            tracing::debug!(
+                model = %request.model,
+                temperature,
+                "model does not accept a sampling temperature; it is not sent"
+            );
+        }
     }
     if !request.tools.is_empty() {
         body["tools"] = request.tools.iter().map(tool_json).collect();
@@ -651,6 +705,65 @@ fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> P
 }
 
 #[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use crate::{ReasoningConfig, ReasoningEffort};
+
+    fn body(model: &str, reasoning: Option<ReasoningConfig>) -> Value {
+        let mut request = CompletionRequest::new(model, vec![Message::user("hi")]);
+        request.reasoning = reasoning;
+        request.max_output_tokens = 300;
+        request.temperature = Some(0.5);
+        request_body(&request, &ModelCatalog::built_in()).unwrap()
+    }
+
+    #[test]
+    fn reasoning_models_get_an_effort_and_a_summary() {
+        assert_eq!(
+            body("gpt-6.2-sol", Some(ReasoningEffort::High.into())),
+            json!({
+                "model": "gpt-6.2-sol",
+                "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+                "max_output_tokens": 300,
+                "stream": true,
+                "include": ["reasoning.encrypted_content"],
+                "reasoning": {"effort": "high", "summary": "auto"},
+            })
+        );
+    }
+
+    #[test]
+    fn max_effort_is_clamped_and_budgets_are_ignored() {
+        let max = Some(ReasoningConfig::new(ReasoningEffort::Max).with_budget_tokens(50_000));
+        for (model, wire) in
+            [("gpt-6.3-astra", "max"), ("gpt-5.5", "xhigh"), ("gpt-5.1", "high"), ("gpt-9", "high")]
+        {
+            assert_eq!(
+                body(model, max)["reasoning"],
+                json!({"effort": wire, "summary": "auto"}),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn models_without_reasoning_ignore_the_option() {
+        let body = body("gpt-4.1", Some(ReasoningEffort::High.into()));
+        assert!(body.get("reasoning").is_none());
+        assert_eq!(body["temperature"], 0.5);
+    }
+
+    #[test]
+    fn no_option_sends_no_reasoning_and_fixed_sampling_models_get_no_temperature() {
+        let body = body("gpt-6.2-sol", None);
+        assert!(body.get("reasoning").is_none());
+        assert!(body.get("temperature").is_none());
+        // Unknown models get what the caller asked for.
+        assert_eq!(self::body("gpt-9", None)["temperature"], 0.5);
+    }
+}
+
+#[cfg(test)]
 mod usage_tests {
     use super::*;
 
@@ -724,7 +837,7 @@ mod tests {
             ..CompletionRequest::default()
         };
 
-        let body = request_body(&request).unwrap();
+        let body = request_body(&request, &ModelCatalog::built_in()).unwrap();
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(body["metadata"], json!({"run_id": "run-1", "step": "2"}));
         assert_eq!(body["input"][0]["role"], "system");
@@ -747,7 +860,9 @@ mod tests {
         message.metadata = json!({
             "openai_responses": {"reasoning_items": [{"type": "message"}]}
         });
-        let error = request_body(&CompletionRequest::new("test", vec![message])).unwrap_err();
+        let error =
+            request_body(&CompletionRequest::new("test", vec![message]), &ModelCatalog::built_in())
+                .unwrap_err();
         assert_eq!(error.kind, ProviderErrorKind::InvalidRequest);
     }
 
