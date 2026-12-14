@@ -429,7 +429,8 @@ impl RecoveryMarkerStore {
             file.write_all(&bytes).await.map_err(|error| RecoveryError::io(&temporary, error))?;
             file.sync_all().await.map_err(|error| RecoveryError::io(&temporary, error))?;
             drop(file);
-            fs::rename(&temporary, &path).await.map_err(|error| RecoveryError::io(&path, error))?;
+            harness_core::replace_file(&temporary, &path)
+                .map_err(|error| RecoveryError::io(&path, error))?;
             sync_directory(&directory).await
         }
         .await;
@@ -488,9 +489,16 @@ impl RecoveryMarkerStore {
     }
 }
 
+#[cfg(unix)]
 async fn sync_directory(path: &Path) -> Result<(), RecoveryError> {
     let directory = fs::File::open(path).await.map_err(|error| RecoveryError::io(path, error))?;
     directory.sync_all().await.map_err(|error| RecoveryError::io(path, error))
+}
+
+/// Windows cannot open a directory as a file, and has no way to flush one.
+#[cfg(not(unix))]
+async fn sync_directory(_path: &Path) -> Result<(), RecoveryError> {
+    Ok(())
 }
 
 #[cfg(test)]
