@@ -201,7 +201,7 @@ async fn invalid_or_unavailable_cursors_have_structured_errors() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let error: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(error["error"]["code"], "invalid_cursor");
+    assert_eq!(error["code"], "invalid_cursor");
 
     let response = fixture
         .app
@@ -212,9 +212,9 @@ async fn invalid_or_unavailable_cursors_have_structured_errors() {
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let error: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(error["error"]["code"], "resync_required");
-    assert_eq!(error["error"]["details"]["latest_sequence"], 1);
-    assert_eq!(error["error"]["details"]["resume_from"], 1);
+    assert_eq!(error["code"], "resync_required");
+    assert_eq!(error["details"]["latest_sequence"], 1);
+    assert_eq!(error["details"]["resume_from"], 1);
 
     let response = fixture
         .app
@@ -227,5 +227,5 @@ async fn invalid_or_unavailable_cursors_have_structured_errors() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let error: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(error["error"]["code"], "session_not_found");
+    assert_eq!(error["code"], "session_not_found");
 }

@@ -220,8 +220,7 @@ async fn admit(
     let session_id = parse_session_id(&session_id)?;
     let Json(request) = request.map_err(json_rejection)?;
     if request.prompt.trim().is_empty() {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
+        return Err(ApiError::unprocessable(
             "invalid_prompt",
             "prompt must contain non-whitespace characters",
         ));

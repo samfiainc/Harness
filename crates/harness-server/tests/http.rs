@@ -182,7 +182,7 @@ async fn errors_have_stable_json_envelopes() {
         .unwrap();
     let (status, error) = response_json(response).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(error["error"]["code"], "invalid_json");
+    assert_eq!(error["code"], "invalid_json");
 
     let response = fixture
         .app
@@ -194,7 +194,7 @@ async fn errors_have_stable_json_envelopes() {
         .unwrap();
     let (status, error) = response_json(response).await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    assert_eq!(error["error"]["code"], "unsupported_media_type");
+    assert_eq!(error["code"], "unsupported_media_type");
 
     let response = fixture
         .app
@@ -204,7 +204,7 @@ async fn errors_have_stable_json_envelopes() {
         .unwrap();
     let (status, error) = response_json(response).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(error["error"]["code"], "invalid_session_id");
+    assert_eq!(error["code"], "invalid_session_id");
 
     let response = fixture
         .app
@@ -213,7 +213,7 @@ async fn errors_have_stable_json_envelopes() {
         .unwrap();
     let (status, error) = response_json(response).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(error["error"]["code"], "route_not_found");
+    assert_eq!(error["code"], "route_not_found");
 }
 
 #[tokio::test]
@@ -235,7 +235,7 @@ async fn body_size_and_prompt_validation_are_enforced() {
         .unwrap();
     let (status, error) = response_json(response).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(error["error"]["code"], "payload_too_large");
+    assert_eq!(error["code"], "payload_too_large");
 
     let session = fixture.create_session().await;
     let response = fixture
@@ -249,7 +249,7 @@ async fn body_size_and_prompt_validation_are_enforced() {
         .unwrap();
     let (status, error) = response_json(response).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(error["error"]["code"], "invalid_prompt");
+    assert_eq!(error["code"], "invalid_prompt");
 }
 
 struct PendingProvider {
@@ -307,7 +307,7 @@ async fn admission_rejects_busy_sessions_and_excess_concurrency() {
         .unwrap();
     let (status, error) = response_json(response).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(error["error"]["code"], "session_busy");
+    assert_eq!(error["code"], "session_busy");
 
     let response = fixture
         .app
@@ -320,7 +320,7 @@ async fn admission_rejects_busy_sessions_and_excess_concurrency() {
         .unwrap();
     let (status, error) = response_json(response).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(error["error"]["code"], "admission_limit_exceeded");
+    assert_eq!(error["code"], "admission_limit_exceeded");
 
     pending.abort();
     wait_for_cancellation(&*fixture.store, first.id).await;
@@ -346,7 +346,7 @@ async fn timed_out_admission_is_cancelled_durably() {
         .unwrap();
     let (status, error) = response_json(response).await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-    assert_eq!(error["error"]["code"], "request_timeout");
+    assert_eq!(error["code"], "request_timeout");
     wait_for_cancellation(&*fixture.store, session.id).await;
 }
 
