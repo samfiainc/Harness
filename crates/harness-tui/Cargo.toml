@@ -9,6 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+harness-context = { path = "../harness-context" }
 harness-core = { path = "../harness-core" }
 harness-runtime = { path = "../harness-runtime" }
 harness-tools = { path = "../harness-tools" }

@@ -1175,6 +1175,7 @@ dependencies = [
  "async-trait",
  "crossterm",
  "futures",
+ "harness-context",
  "harness-core",
  "harness-provider",
  "harness-runtime",

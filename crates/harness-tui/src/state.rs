@@ -33,8 +33,8 @@ const MAX_NOTICE_BYTES: usize = 16 * 1024;
 pub const MAX_TODOS: usize = 200;
 /// Bytes kept of one task's text.
 const MAX_TODO_BYTES: usize = 512;
-/// Rough characters-per-token ratio used for the context estimate.
-const CHARS_PER_TOKEN: u64 = 4;
+/// What the runtime's compaction warning starts with.
+const COMPACTION_WARNING: &str = "context compacted:";
 /// Period of one spinner frame.
 pub(crate) const ANIMATION_FRAME: Duration = Duration::from_millis(80);
 
@@ -134,6 +134,21 @@ pub enum TranscriptEntry {
     Diff {
         title: String,
         diff: String,
+    },
+    /// The point where earlier conversation was replaced by a summary in what the
+    /// model sees. Drawn as a divider; expanding it shows the summary.
+    Compaction {
+        /// The summary the model now works from (empty when the runtime only reported
+        /// that a compaction happened).
+        summary: String,
+        /// What the compaction did, e.g. how many messages it summarised.
+        detail: String,
+        expanded: bool,
+    },
+    /// Text a hook injected into the conversation as a user message.
+    HookNote {
+        text: String,
+        expanded: bool,
     },
 }
 
@@ -376,7 +391,13 @@ pub struct AppState {
     cost: RunCost,
     pricing: Option<ModelPricing>,
     context_window: Option<u64>,
-    context_chars: u64,
+    /// Tokens in the model's view when it was last measured exactly (see
+    /// [`AppState::set_context_view_tokens`]), and the event sequence that was current.
+    context_base: Option<(u64, u64)>,
+    /// Estimated tokens of messages that arrived after the base was measured.
+    context_live: u64,
+    /// The compaction divider still waiting for the runtime's description of it.
+    pending_compaction: Option<usize>,
     last_finish: Option<FinishReason>,
     run_state: RunState,
     run_started_at: Option<Duration>,
@@ -425,7 +446,9 @@ impl AppState {
             cost: RunCost::new(),
             pricing: None,
             context_window: None,
-            context_chars: 0,
+            context_base: None,
+            context_live: 0,
+            pending_compaction: None,
             last_finish: None,
             run_state: RunState::Idle,
             run_started_at: None,
@@ -499,7 +522,7 @@ impl AppState {
         self.reset_transcript();
         self.usage = Usage::default();
         self.cost = RunCost::new();
-        self.context_chars = 0;
+        self.context_live = 0;
         self.last_finish = None;
         self.run_state = RunState::Idle;
         self.run_started_at = None;
@@ -527,6 +550,7 @@ impl AppState {
         self.revisions.clear();
         self.tool_index.clear();
         self.message_index.clear();
+        self.pending_compaction = None;
         self.epoch += 1;
     }
 
@@ -551,6 +575,9 @@ impl AppState {
             return false;
         }
         self.last_sequence = event.sequence;
+        // Everything up to the measured base is already counted in it.
+        let counts_toward_context =
+            self.context_base.is_none_or(|(_, sequence)| event.sequence > sequence);
         match event.kind {
             EventKind::SessionCreated { title, workspace, model } => {
                 self.title = title;
@@ -585,7 +612,7 @@ impl AppState {
                 self.finish_run();
                 self.last_finish = Some(FinishReason::Cancelled);
             }
-            EventKind::Message(message) => self.apply_message(message),
+            EventKind::Message(message) => self.apply_message(message, counts_toward_context),
             EventKind::TextDelta { message_id, delta } => {
                 let index = self.assistant_entry(message_id);
                 if let Some(TranscriptEntry::Message { text, streaming, .. }) =
@@ -607,7 +634,6 @@ impl AppState {
                 self.touch(index);
             }
             EventKind::ToolCallStarted(call) => {
-                self.context_chars += call.arguments.to_string().len() as u64;
                 let status = ToolStatus {
                     id: call.id.clone(),
                     name: call.name,
@@ -632,7 +658,6 @@ impl AppState {
                 }
             }
             EventKind::ToolCallFinished(result) => {
-                self.context_chars += result.output.len() as u64;
                 let index = match self.tool_index.get(&result.call_id).copied() {
                     Some(index) => index,
                     None => {
@@ -691,7 +716,16 @@ impl AppState {
                     self.push_notice(NoticeLevel::Info, format!("denied {name}"));
                 }
             }
-            EventKind::Warning { message } => self.push_notice(NoticeLevel::Warning, message),
+            EventKind::Warning { message } => match message.strip_prefix(COMPACTION_WARNING) {
+                Some(detail) => {
+                    self.apply_compaction_notice(
+                        detail.trim(),
+                        event.sequence,
+                        counts_toward_context,
+                    );
+                }
+                None => self.push_notice(NoticeLevel::Warning, message),
+            },
             EventKind::Error { message, .. } => self.push_notice(NoticeLevel::Error, message),
             EventKind::Checkpoint { label } => {
                 self.push_notice(NoticeLevel::Info, format!("checkpoint: {label}"));
@@ -700,9 +734,58 @@ impl AppState {
         true
     }
 
-    fn apply_message(&mut self, message: Message) {
+    /// The runtime reported a compaction: describe it on the divider its summary
+    /// message created (or on a new one, when no summary was persisted) and restart the
+    /// context estimate from the size the runtime reported.
+    fn apply_compaction_notice(&mut self, detail: &str, sequence: u64, counts: bool) {
+        let (detail, _) = bounded(detail.to_owned(), MAX_NOTICE_BYTES);
+        if counts && let Some(tokens) = tokens_after_compaction(&detail) {
+            self.context_base = Some((tokens, sequence));
+            self.context_live = 0;
+        }
+        let pending = self.pending_compaction.take();
+        match pending.and_then(|index| self.transcript.get_mut(index).map(|entry| (index, entry))) {
+            Some((index, TranscriptEntry::Compaction { detail: shown, .. })) => {
+                *shown = detail;
+                self.touch(index);
+            }
+            _ => {
+                self.push_entry(TranscriptEntry::Compaction {
+                    summary: String::new(),
+                    detail,
+                    expanded: false,
+                });
+            }
+        }
+    }
+
+    fn apply_message(&mut self, message: Message, counts_toward_context: bool) {
+        if harness_runtime::is_compaction_marker(&message) {
+            // The summary replaces earlier messages in the model's view; the transcript
+            // above it stays. It is not a prompt the user typed.
+            let summary = harness_context::parse_summary_message(&message)
+                .map_or_else(|| message.text(), |summary| summary.body);
+            let (summary, _) = bounded(summary, MAX_TOOL_OUTPUT_BYTES);
+            let index = self.push_entry(TranscriptEntry::Compaction {
+                summary,
+                detail: String::new(),
+                expanded: false,
+            });
+            self.pending_compaction = Some(index);
+            return;
+        }
+        if counts_toward_context {
+            self.context_live =
+                self.context_live.saturating_add(harness_context::estimate_message(&message));
+        }
         let text = message.text();
-        self.context_chars += text.len() as u64;
+        if message.role == Role::User
+            && message.metadata.get("source").and_then(Value::as_str) == Some("hook")
+        {
+            let (text, _) = bounded(text, MAX_TOOL_OUTPUT_BYTES);
+            self.push_entry(TranscriptEntry::HookNote { text, expanded: false });
+            return;
+        }
         match message.role {
             // Tool results are shown on their tool card.
             Role::Tool => {}
@@ -1141,13 +1224,18 @@ impl AppState {
         self.expand_tools = !self.expand_tools;
     }
 
-    /// Toggles one tool card between preview and full output. Returns whether `index`
-    /// names a tool card.
+    /// Toggles one expandable entry (a tool card, a compaction divider, a hook note)
+    /// between its preview and its full content. Returns whether `index` names one.
     pub fn toggle_entry(&mut self, index: usize) -> bool {
-        let Some(TranscriptEntry::Tool(tool)) = self.transcript.get_mut(index) else {
-            return false;
+        let expanded = match self.transcript.get_mut(index) {
+            Some(TranscriptEntry::Tool(tool)) => &mut tool.expanded,
+            Some(
+                TranscriptEntry::Compaction { expanded, .. }
+                | TranscriptEntry::HookNote { expanded, .. },
+            ) => expanded,
+            _ => return false,
         };
-        tool.expanded = !tool.expanded;
+        *expanded = !*expanded;
         self.touch(index);
         true
     }
@@ -1240,10 +1328,27 @@ impl AppState {
         self.pricing
     }
 
-    /// Estimated tokens currently in the conversation (about four characters each).
+    /// Records the size of what is actually sent to the model: the estimated tokens of
+    /// the model's view of the session (after pruning and compaction), measured by the
+    /// shell whenever it holds the session. Messages that arrive later are added to it.
+    pub fn set_context_view_tokens(&mut self, tokens: u64) {
+        self.context_base = Some((tokens, self.last_sequence));
+        self.context_live = 0;
+    }
+
+    /// Estimated tokens in the model's context: the last measured view plus what has
+    /// arrived since. Before any measurement it falls back to an estimate over every
+    /// message in the transcript, which overstates a compacted session.
     #[must_use]
-    pub const fn context_tokens(&self) -> u64 {
-        self.context_chars / CHARS_PER_TOKEN
+    pub fn context_tokens(&self) -> u64 {
+        self.context_base.map_or(0, |(tokens, _)| tokens).saturating_add(self.context_live)
+    }
+
+    /// Whether [`AppState::context_tokens`] starts from a measured model view rather
+    /// than from the transcript-wide fallback.
+    #[must_use]
+    pub const fn context_is_measured(&self) -> bool {
+        self.context_base.is_some()
     }
 
     /// Estimated share of the model's context window in use, when the window is known.
@@ -1310,6 +1415,15 @@ impl AppState {
     pub const fn expands_tools(&self) -> bool {
         self.expand_tools
     }
+}
+
+/// The size the runtime reports a compaction shrank the context to, from its warning
+/// text (`… (about 90000 → 12000 tokens)`).
+fn tokens_after_compaction(detail: &str) -> Option<u64> {
+    let (_, after) = detail.rsplit_once('→')?;
+    let digits: String =
+        after.trim_start().chars().take_while(|character| character.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 /// Truncates `text` to at most `limit` bytes on a character boundary.
@@ -1816,22 +1930,188 @@ mod tests {
         state.set_context_window(Some(1_000));
         assert_eq!(state.context_percent(), Some(0));
         let usage = Usage { input_tokens: 1_000_000, output_tokens: 500_000, ..Usage::default() };
-        state.apply(event(&session, 1, EventKind::Message(Message::user("x".repeat(2_000)))));
+        let prompt = Message::user("word ".repeat(400));
+        let prompt_tokens = harness_context::estimate_message(&prompt);
+        assert!((300..700).contains(&prompt_tokens), "{prompt_tokens}");
+        state.apply(event(&session, 1, EventKind::Message(prompt)));
         state.apply(event(
             &session,
             2,
             EventKind::RunFinished { reason: FinishReason::Completed, usage },
         ));
-        assert_eq!(state.context_tokens(), 500);
-        assert_eq!(state.context_percent(), Some(50));
+        assert_eq!(state.context_tokens(), prompt_tokens, "a run's usage is not prompt size");
+        assert_eq!(state.context_percent(), Some((prompt_tokens / 10) as u8));
+        assert!(!state.context_is_measured());
         assert_eq!(state.cost().total_micros(), None, "unpriced usage has no total");
 
         state.set_pricing(Some(ModelPricing::new(2_000_000, 10_000_000, 0, 0)));
         assert_eq!(state.cost().total_micros(), Some(7_000_000));
-        state.apply(event(&session, 3, EventKind::Message(Message::user("y".repeat(40_000)))));
+        state.apply(event(&session, 3, EventKind::Message(Message::user("y ".repeat(40_000)))));
         assert_eq!(state.context_percent(), Some(100), "the estimate is capped");
         state.set_context_window(Some(0));
         assert_eq!(state.context_percent(), None);
+    }
+
+    fn compaction_marker(summary: &str) -> Message {
+        let mut marker = harness_context::summary_message(summary, 1, "model");
+        marker.metadata[harness_runtime::COMPACTION_METADATA_KEY] = json!({"kept_from": null});
+        marker
+    }
+
+    #[test]
+    fn a_measured_model_view_replaces_the_transcript_estimate() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        let first = Message::user("a long prompt ".repeat(200));
+        let reply = Message::assistant("a long answer ".repeat(200));
+        let (first_tokens, reply_tokens) =
+            (harness_context::estimate_message(&first), harness_context::estimate_message(&reply));
+        let events = vec![
+            event(&session, 1, EventKind::Message(first)),
+            event(&session, 2, EventKind::Message(reply.clone())),
+        ];
+        for event in events.clone() {
+            state.apply(event);
+        }
+        assert_eq!(state.context_tokens(), first_tokens + reply_tokens);
+
+        // The shell measured the model view (say, after a compaction): that is the base.
+        state.set_context_view_tokens(120);
+        assert!(state.context_is_measured());
+        assert_eq!(state.context_tokens(), 120);
+        let next = Message::user("and one more thing");
+        let next_tokens = harness_context::estimate_message(&next);
+        let later = event(&session, 3, EventKind::Message(next));
+        state.apply(later.clone());
+        assert_eq!(state.context_tokens(), 120 + next_tokens, "later messages add to it");
+
+        // A lag replay re-applies every event without counting the measured ones twice.
+        let mut all = events;
+        all.push(later);
+        state.replay(all);
+        assert_eq!(state.context_tokens(), 120 + next_tokens);
+
+        // Tool calls and results are counted once, from their messages.
+        let call = ToolCall::new("read_file", json!({"path": "src/lib.rs"}));
+        let assistant = Message::assistant("").with_tool_calls(vec![call.clone()]);
+        let result = Message::tool(call.id.clone(), "read_file", "contents ".repeat(100));
+        let expected = state.context_tokens()
+            + harness_context::estimate_message(&assistant)
+            + harness_context::estimate_message(&result);
+        state.apply(event(&session, 4, EventKind::Message(assistant)));
+        state.apply(event(&session, 5, EventKind::ToolCallStarted(call.clone())));
+        state.apply(event(
+            &session,
+            6,
+            EventKind::ToolCallFinished(ToolResult::success(call.id, "contents ".repeat(100))),
+        ));
+        state.apply(event(&session, 7, EventKind::Message(result)));
+        assert_eq!(state.context_tokens(), expected);
+    }
+
+    #[test]
+    fn a_compaction_becomes_a_divider_and_restarts_the_context_estimate() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        state.apply(event(&session, 1, EventKind::Message(Message::user("x ".repeat(5_000)))));
+        let before = state.context_tokens();
+        state.apply(event(
+            &session,
+            2,
+            EventKind::Message(compaction_marker("## 1. User goals\nShip the parser fix.")),
+        ));
+        assert_eq!(state.context_tokens(), before, "the summary is not added on top");
+        let warning =
+            "context compacted: 42 earlier messages summarised (about 90000 → 1200 tokens)";
+        let compacted = event(&session, 3, EventKind::Warning { message: warning.into() });
+        state.apply(compacted.clone());
+
+        assert_eq!(state.transcript().len(), 2, "one divider, no user message, no notice");
+        assert_eq!(
+            state.transcript()[1],
+            TranscriptEntry::Compaction {
+                summary: "## 1. User goals\nShip the parser fix.".into(),
+                detail: "42 earlier messages summarised (about 90000 → 1200 tokens)".into(),
+                expanded: false,
+            }
+        );
+        assert!(notices(&state).is_empty());
+        assert_eq!(state.context_tokens(), 1_200, "the estimate restarts from the reported size");
+        assert!(state.context_is_measured());
+
+        let revision = state.entry_revision(1);
+        assert!(state.toggle_entry(1));
+        assert!(matches!(
+            state.transcript()[1],
+            TranscriptEntry::Compaction { expanded: true, .. }
+        ));
+        assert!(state.entry_revision(1) > revision);
+
+        // A warning with no persisted summary still gets a divider; a second warning
+        // never overwrites an earlier divider.
+        state.apply(event(
+            &session,
+            4,
+            EventKind::Warning {
+                message: "context compacted: 3 earlier messages summarised".into(),
+            },
+        ));
+        assert_eq!(
+            state.transcript()[2],
+            TranscriptEntry::Compaction {
+                summary: String::new(),
+                detail: "3 earlier messages summarised".into(),
+                expanded: false,
+            }
+        );
+        assert_eq!(state.context_tokens(), 1_200, "an unparseable size changes nothing");
+
+        // A newer exact measurement wins over the reported size, also across a replay.
+        state.set_context_view_tokens(900);
+        state.replay(vec![compacted]);
+        assert_eq!(state.context_tokens(), 900);
+        assert_eq!(tokens_after_compaction("(about 5 → 77 tokens)"), Some(77));
+        assert_eq!(tokens_after_compaction("no numbers"), None);
+    }
+
+    #[test]
+    fn hook_messages_are_notes_and_other_warnings_are_notices() {
+        let session = session();
+        let mut state = AppState::new(&session);
+        let mut injected = Message::user("Remember: run cargo fmt before finishing.");
+        injected.metadata = json!({"source": "hook"});
+        state.apply(event(&session, 1, EventKind::Message(injected)));
+        let mut other = Message::user("typed by the user");
+        other.metadata = json!({"source": "editor"});
+        state.apply(event(&session, 2, EventKind::Message(other)));
+        state.apply(event(&session, 3, EventKind::Warning { message: "rate limited".into() }));
+        // The prefix must match exactly; similar text is an ordinary warning.
+        state.apply(event(
+            &session,
+            4,
+            EventKind::Warning { message: "the context compacted: is not a prefix".into() },
+        ));
+
+        assert_eq!(
+            state.transcript()[0],
+            TranscriptEntry::HookNote {
+                text: "Remember: run cargo fmt before finishing.".into(),
+                expanded: false
+            }
+        );
+        assert!(matches!(
+            &state.transcript()[1],
+            TranscriptEntry::Message { role: Role::User, text, .. } if text == "typed by the user"
+        ));
+        assert_eq!(
+            notices(&state),
+            [
+                (NoticeLevel::Warning, "rate limited"),
+                (NoticeLevel::Warning, "the context compacted: is not a prefix")
+            ]
+        );
+        assert!(state.toggle_entry(0), "a long hook note can be expanded");
+        assert!(state.context_tokens() > 0, "hook text is sent to the model, so it counts");
     }
 
     #[test]

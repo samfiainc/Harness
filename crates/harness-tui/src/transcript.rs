@@ -68,6 +68,10 @@ pub(crate) fn render_entry(
         TranscriptEntry::Tool(tool) => render_tool(tool, context),
         TranscriptEntry::Notice { level, text } => render_notice(*level, text, context),
         TranscriptEntry::Diff { title, diff } => render_diff_entry(title, diff, context),
+        TranscriptEntry::Compaction { summary, detail, expanded } => {
+            render_compaction(summary, detail, *expanded, context)
+        }
+        TranscriptEntry::HookNote { text, expanded } => render_hook_note(text, *expanded, context),
     }
 }
 
@@ -257,6 +261,72 @@ fn render_notice(
     };
     let body = vec![Span::styled(text::sanitize(message).into_owned(), style)];
     wrap_spans(&body, context.width, &[Span::styled(icon, style)], &[Span::raw("  ")])
+}
+
+/// A slim divider marking where earlier conversation was replaced by a summary in the
+/// model's view. Expanded, it shows the summary the model now works from.
+fn render_compaction(
+    summary: &str,
+    detail: &str,
+    expanded: bool,
+    context: &RenderContext<'_>,
+) -> Vec<Line<'static>> {
+    let theme = context.theme;
+    let expanded = expanded || context.expand_tools;
+    let has_summary = !summary.trim().is_empty();
+    let mut label = String::from("context compacted");
+    let detail = text::sanitize(detail).replace('\n', " ");
+    if !detail.trim().is_empty() {
+        label.push_str(" · ");
+        label.push_str(detail.trim());
+    }
+    if has_summary && !expanded {
+        label.push_str(" · click to read");
+    }
+    // "── label ──…" filled to the width; the label gives way before the rule does.
+    let label = text::truncate(&label, context.width.saturating_sub(6));
+    let mut spans = vec![Span::styled("── ", theme.rule), Span::styled(label, theme.dim)];
+    let used = text::spans_width(&spans);
+    if context.width > used + 1 {
+        spans.push(Span::styled(format!(" {}", "─".repeat(context.width - used - 1)), theme.rule));
+    }
+    if text::spans_width(&spans) > context.width {
+        spans = vec![Span::styled("─".repeat(context.width), theme.rule)];
+    }
+    let mut lines = vec![Line::from(spans)];
+    if expanded && has_summary {
+        let inner = context.width.saturating_sub(2).max(1);
+        let body =
+            markdown::render(summary, theme, MarkdownOptions { width: inner, streaming: false });
+        let hidden = body.len().saturating_sub(MAX_EXPANDED_LINES);
+        let bar = Span::styled("│ ", theme.thinking);
+        lines.extend(with_gutter(
+            body.into_iter().take(MAX_EXPANDED_LINES).collect(),
+            bar.clone(),
+            &bar,
+        ));
+        lines.extend(hidden_hint(hidden, false, false, context));
+    }
+    lines
+}
+
+/// Text a hook injected into the conversation: a dim note, not a prompt the user typed.
+fn render_hook_note(note: &str, expanded: bool, context: &RenderContext<'_>) -> Vec<Line<'static>> {
+    let theme = context.theme;
+    let expanded = expanded || context.expand_tools;
+    let label = [Span::styled("⚑ hook ", theme.dim.patch(theme.strong))];
+    let indent = [Span::raw("  ")];
+    let body = [Span::styled(text::sanitize(note.trim()).into_owned(), theme.dim)];
+    let wrapped = if context.width > 12 {
+        wrap_spans(&body, context.width, &label, &[Span::raw("       ")])
+    } else {
+        wrap_spans(&body, context.width, &[Span::styled("⚑ ", theme.dim)], &indent)
+    };
+    let limit = if expanded { MAX_EXPANDED_LINES } else { PREVIEW_LINES };
+    let hidden = wrapped.len().saturating_sub(limit);
+    let mut lines: Vec<Line<'static>> = wrapped.into_iter().take(limit).collect();
+    lines.extend(hidden_hint(hidden, false, !expanded, context));
+    lines
 }
 
 fn diff_style(kind: DiffKind, theme: &Theme) -> Style {
@@ -1248,6 +1318,67 @@ mod tests {
         let text = rendered(&diff, &RenderContext { width: 50, ..context });
         assert_eq!(text[0], "± uncommitted changes  +1 −1");
         assert_eq!(text[4].trim_end(), "    -old");
+    }
+
+    #[test]
+    fn a_compaction_is_a_slim_divider_that_expands_to_its_summary() {
+        let theme = Theme::default();
+        let entry = |expanded| TranscriptEntry::Compaction {
+            summary: "## 1. User goals\n\nShip the **parser** fix.".into(),
+            detail: "42 earlier messages summarised (about 90000 → 1200 tokens)".into(),
+            expanded,
+        };
+        let collapsed = render_entry(&entry(false), &context(&theme, 100));
+        let text: Vec<String> = collapsed.iter().map(line_text).collect();
+        assert_eq!(text.len(), 1, "the summary is not shown as a huge message");
+        assert!(
+            text[0].starts_with(
+                "── context compacted · 42 earlier messages summarised (about 90000 → 1200 tokens) · click to read ─"
+            ),
+            "{text:?}"
+        );
+        assert_eq!(text::display_width(&text[0]), 100, "the rule spans the width");
+        assert!(collapsed[0].spans.iter().all(|span| span.style != theme.text));
+
+        let expanded = rendered(&entry(true), &context(&theme, 60));
+        assert!(!expanded[0].contains("click to read"));
+        assert_eq!(expanded[1..], ["│ 1. User goals", "│ ", "│ Ship the parser fix."]);
+        let global = RenderContext { expand_tools: true, ..context(&theme, 60) };
+        assert_eq!(rendered(&entry(false), &global).len(), 4);
+
+        // Without a summary there is nothing to expand, and the label yields to width.
+        let bare = TranscriptEntry::Compaction {
+            summary: String::new(),
+            detail: String::new(),
+            expanded: true,
+        };
+        assert_eq!(rendered(&bare, &context(&theme, 24)), ["── context compacted ───"]);
+        for width in 1..40 {
+            for line in render_entry(&entry(true), &context(&theme, width)) {
+                assert!(text::spans_width(&line.spans) <= width.max(3), "{width}");
+            }
+        }
+    }
+
+    #[test]
+    fn hook_notes_are_dim_labelled_and_previewed() {
+        let theme = Theme::default();
+        let note = |text: &str, expanded| TranscriptEntry::HookNote { text: text.into(), expanded };
+        let lines = render_entry(&note("Run cargo fmt \u{1b}[31mnow", false), &context(&theme, 40));
+        assert_eq!(line_text(&lines[0]), "⚑ hook Run cargo fmt [31mnow");
+        assert_eq!(lines[0].spans[1].style, theme.dim, "not styled as a user prompt");
+
+        let long: String = (1..=10).map(|n| format!("rule {n}\n")).collect();
+        let collapsed = rendered(&note(&long, false), &context(&theme, 60));
+        assert_eq!(collapsed.len(), PREVIEW_LINES + 1);
+        assert_eq!(collapsed[1], "       rule 2");
+        assert_eq!(collapsed[4], "    … +6 lines (ctrl+o or click to expand)");
+        assert_eq!(rendered(&note(&long, true), &context(&theme, 60)).len(), 10);
+        for width in 1..30 {
+            for line in render_entry(&note(&long, true), &context(&theme, width)) {
+                assert!(text::spans_width(&line.spans) <= width.max(3), "{width}");
+            }
+        }
     }
 
     #[test]

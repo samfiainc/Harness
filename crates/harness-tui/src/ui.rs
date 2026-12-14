@@ -474,6 +474,11 @@ pub(crate) fn cost_report(state: &AppState) -> String {
         )),
         None => report.push_str(&format!("\nContext: about {} tokens", state.context_tokens())),
     }
+    report.push_str(if state.context_is_measured() {
+        ", measured from what is sent to the model"
+    } else {
+        ", estimated from the whole transcript"
+    });
     report
 }
 
@@ -1029,6 +1034,7 @@ mod tests {
             2,
             EventKind::RunFinished { reason: FinishReason::Completed, usage },
         ));
+        state.set_context_view_tokens(200);
         type_text(&mut state, "go");
         state.submit();
         state.tick(Duration::from_secs(75));
@@ -1251,7 +1257,13 @@ mod tests {
         let report = cost_report(&state);
         assert!(report.contains("input 1000000 · output 100000"));
         assert!(report.contains("Estimated cost: $0.0450"), "{report}");
-        assert!(report.contains("of the window"));
+        assert!(report.contains("of the window), estimated from the whole transcript"), "{report}");
+        state.set_context_view_tokens(50_000);
+        let report = cost_report(&state);
+        assert!(
+            report.contains("about 50000 tokens (~25% of the window), measured from what is sent"),
+            "{report}"
+        );
         assert!(screen(&mut state, 80, 10)[9].ends_with("$0.0450"));
     }
 }
