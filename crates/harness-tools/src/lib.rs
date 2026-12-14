@@ -5,6 +5,7 @@
 mod edit_file;
 mod error;
 mod fs;
+mod git;
 mod list_files;
 mod read_file;
 mod registry;
@@ -17,6 +18,7 @@ mod write_file;
 
 pub use edit_file::EditFile;
 pub use error::ToolError;
+pub use git::{GitDiff, GitStatus};
 pub use list_files::ListFiles;
 pub use read_file::ReadFile;
 pub use registry::ToolRegistry;
@@ -37,5 +39,7 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(RunCommand).expect("run_command registration");
     registry.register(SearchContent).expect("search_content registration");
     registry.register(RepositoryMap).expect("repository_map registration");
+    registry.register(GitStatus).expect("git_status registration");
+    registry.register(GitDiff).expect("git_diff registration");
     registry
 }
