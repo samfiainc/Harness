@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod background;
 mod edit_file;
 mod error;
 mod fs;
@@ -15,6 +16,10 @@ mod tool;
 mod workspace;
 mod write_file;
 
+pub use background::{
+    BackgroundProcessError, BackgroundProcessId, BackgroundProcessRegistry,
+    BackgroundProcessSnapshot, BackgroundProcessStatus,
+};
 pub use edit_file::EditFile;
 pub use error::ToolError;
 pub use list_files::ListFiles;
