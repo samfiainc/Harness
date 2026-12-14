@@ -143,18 +143,20 @@ fn is_executable(path: &Path) -> bool {
     let Ok(metadata) = path.metadata() else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    metadata.is_file() && has_execute_permission(&metadata)
+}
+
+#[cfg(unix)]
+fn has_execute_permission(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+/// Without permission bits, what can run is decided by the file extension, which
+/// [`PathResolver::candidate`] has already applied.
+#[cfg(not(unix))]
+fn has_execute_permission(_metadata: &std::fs::Metadata) -> bool {
+    true
 }
 
 /// File extensions in user configuration: a list (language id taken from

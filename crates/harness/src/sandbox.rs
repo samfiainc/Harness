@@ -80,7 +80,7 @@ mod tests {
     fn levels_map_to_modes_network_and_git_access() {
         let workspace = tempfile::tempdir().unwrap();
         // Policies hold canonical paths (macOS temp dirs live behind a symlink).
-        let root = &workspace.path().canonicalize().unwrap();
+        let root = &dunce::canonicalize(workspace.path()).unwrap();
         assert!(policy(SandboxLevel::Off, root, None, &[]).unwrap().is_none());
 
         let open = policy(SandboxLevel::Workspace, root, None, &[]).unwrap().unwrap();
@@ -114,12 +114,12 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let home = home.path().canonicalize().unwrap();
+        let home = dunce::canonicalize(home.path()).unwrap();
         let mut denied = policy.denied_paths.clone();
         denied.sort();
         assert_eq!(denied, [home.join(".netrc"), home.join(".ssh")]);
         assert_eq!(policy.writable_roots.len(), 2);
-        assert!(policy.writable_roots.contains(&cache.path().canonicalize().unwrap()));
+        assert!(policy.writable_roots.contains(&dunce::canonicalize(cache.path()).unwrap()));
     }
 
     #[test]

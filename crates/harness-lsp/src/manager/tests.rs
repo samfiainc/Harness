@@ -63,7 +63,7 @@ fn fixture_with(
     factory: impl Fn(&str, usize) -> Result<FakeServer, LspError> + Send + Sync + 'static,
 ) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(temp.path()).unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
     let launcher = FakeLauncher::new(factory);
     let manager = LspManager::with_parts(
         &root,
@@ -276,7 +276,7 @@ async fn construction_validates_the_root_and_options() {
         Err(LspError::InvalidOptions(_))
     ));
     let manager = LspManager::new(temp.path(), ServerRegistry::empty(), fast()).unwrap();
-    assert_eq!(manager.workspace_root(), fs::canonicalize(temp.path()).unwrap());
+    assert_eq!(manager.workspace_root(), dunce::canonicalize(temp.path()).unwrap());
     assert!(manager.registry().definitions().is_empty());
     assert_eq!(manager.options().max_servers, 6);
 }

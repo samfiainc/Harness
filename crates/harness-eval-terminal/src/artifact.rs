@@ -132,6 +132,7 @@ impl AttemptStore {
         let root = root.into();
         fs::create_dir_all(&root).await.map_err(|error| EvalError::io(&root, error))?;
         let root = fs::canonicalize(&root).await.map_err(|error| EvalError::io(&root, error))?;
+        let root = dunce::simplified(&root).to_path_buf();
         Ok(Self { root })
     }
 

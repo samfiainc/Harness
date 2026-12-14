@@ -455,7 +455,8 @@ impl McpClient {
         config.request_timeout = server.request_timeout;
         match &server.transport {
             McpTransportConfig::Stdio { command, args, env, cwd } => {
-                let mut process = Command::new(command);
+                // Servers are commonly launched through `npx`, a `.cmd` shim on Windows.
+                let mut process = Command::new(harness_tools::resolve_program(command.as_ref()));
                 process.args(args).env_clear().envs(inherited_environment(&ProcessEnv)).envs(env);
                 if let Some(cwd) = cwd {
                     process.current_dir(cwd);

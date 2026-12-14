@@ -227,7 +227,7 @@ impl LspManager {
             return Err(LspError::InvalidOptions("max_servers must be positive"));
         }
         let requested = workspace_root.as_ref();
-        let workspace_root = std::fs::canonicalize(requested)
+        let workspace_root = dunce::canonicalize(requested)
             .ok()
             .filter(|root| root.is_dir())
             .ok_or_else(|| LspError::InvalidWorkspaceRoot(requested.to_path_buf()))?;

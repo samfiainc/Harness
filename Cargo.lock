@@ -626,6 +626,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -861,6 +867,7 @@ dependencies = [
  "chrono",
  "clap",
  "clap_complete",
+ "dunce",
  "futures",
  "harness-core",
  "harness-ext",
@@ -925,6 +932,7 @@ name = "harness-eval-swe"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dunce",
  "serde",
  "serde_json",
  "sha2",
@@ -937,6 +945,7 @@ name = "harness-eval-terminal"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dunce",
  "libc",
  "serde",
  "serde_json",
@@ -952,6 +961,7 @@ name = "harness-ext"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "dunce",
  "harness-core",
  "harness-tools",
  "regex",
@@ -971,6 +981,7 @@ name = "harness-lsp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "dunce",
  "harness-core",
  "harness-tools",
  "lsp-types",
@@ -990,6 +1001,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "dunce",
  "eventsource-stream",
  "futures",
  "harness-core",
@@ -1052,6 +1064,7 @@ dependencies = [
 name = "harness-sandbox"
 version = "0.1.0"
 dependencies = [
+ "dunce",
  "serde",
  "serde_json",
  "sha2",
@@ -1070,6 +1083,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "dunce",
  "futures",
  "harness-core",
  "harness-provider",
@@ -1097,6 +1111,7 @@ dependencies = [
  "blake3",
  "chrono",
  "criterion",
+ "dunce",
  "harness-core",
  "harness-sandbox",
  "ignore",
@@ -1129,6 +1144,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "crossterm",
+ "dunce",
  "futures",
  "harness-core",
  "harness-provider",

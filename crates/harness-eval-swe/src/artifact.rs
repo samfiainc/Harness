@@ -189,8 +189,8 @@ fn validate_artifact_path(path: &Path) -> Result<(), EvalError> {
 
 fn hash_artifact(root: &Path, relative: &Path) -> Result<(u64, String), EvalError> {
     let path = root.join(relative);
-    let root = fs::canonicalize(root).map_err(|error| EvalError::io(root, error))?;
-    let canonical = fs::canonicalize(&path).map_err(|error| EvalError::io(&path, error))?;
+    let root = dunce::canonicalize(root).map_err(|error| EvalError::io(root, error))?;
+    let canonical = dunce::canonicalize(&path).map_err(|error| EvalError::io(&path, error))?;
     if !canonical.starts_with(&root) {
         return Err(invalid(format!(
             "artifact {} resolves outside the attempt directory",

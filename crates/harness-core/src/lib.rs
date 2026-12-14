@@ -11,6 +11,7 @@ mod effect;
 mod event;
 mod id;
 mod message;
+mod replace;
 mod session;
 mod settings;
 mod tool;
@@ -26,6 +27,7 @@ pub use effect::{
 pub use event::{Event, EventKind, FinishReason};
 pub use id::{EventId, MessageId, RunId, SessionId, TaskId, ToolCallId};
 pub use message::{ContentPart, Message, Role};
+pub use replace::replace_file;
 pub use session::{Session, SessionStatus};
 pub use settings::{
     DEFAULT_PROFILE_NAME, ENVIRONMENT_OVERRIDES, EnvironmentOverride, EnvironmentValue,

@@ -60,7 +60,7 @@ impl Tool for RunCommand {
             validate_working_directory(&context.workspace, args.cwd.as_deref().unwrap_or(""))?;
         let (timeout, kill_grace) =
             plan_timeout(args.timeout_ms, context.timeout, DEFAULT_KILL_GRACE);
-        let mut command = Command::new(&args.command);
+        let mut command = Command::new(crate::resolve_program(args.command.as_ref()));
         command.args(&args.args).current_dir(&cwd);
         EnvPolicy::default().apply(&mut command, context.workspace.root());
 

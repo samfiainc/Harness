@@ -76,6 +76,6 @@ mod test_support {
         ));
         std::fs::create_dir_all(&directory).expect("create temp dir");
         // Workspaces are canonicalised by the runtime; hand back the canonical path.
-        directory.canonicalize().expect("canonical temp dir")
+        dunce::canonicalize(directory).expect("canonical temp dir")
     }
 }

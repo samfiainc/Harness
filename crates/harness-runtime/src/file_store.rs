@@ -56,7 +56,8 @@ impl SessionStore for FileSessionStore {
         file.write_all(&bytes).await.map_err(|error| StoreError::io(&temporary, error))?;
         file.sync_all().await.map_err(|error| StoreError::io(&temporary, error))?;
         drop(file);
-        fs::rename(&temporary, &path).await.map_err(|error| StoreError::io(&path, error))?;
+        harness_core::replace_file(&temporary, &path)
+            .map_err(|error| StoreError::io(&path, error))?;
         Ok(())
     }
 

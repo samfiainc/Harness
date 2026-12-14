@@ -35,6 +35,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.5"
 crossterm = { version = "0.28.1", features = ["event-stream"] }
+# Canonical paths without the `\\?\` verbatim prefix on Windows, which `cmd`, Git and language
+# servers cannot use as a working directory. A no-op elsewhere.
+dunce = "1.0"
 eventsource-stream = "0.2"
 fastrand = "2.5"
 futures = "0.3"

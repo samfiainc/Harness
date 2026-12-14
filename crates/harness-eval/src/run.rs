@@ -413,7 +413,8 @@ impl RunReport {
     }
 }
 
-#[cfg(test)]
+// Every case here scripts its steps with `sh`.
+#[cfg(all(test, unix))]
 mod tests {
     use std::collections::BTreeMap;
 

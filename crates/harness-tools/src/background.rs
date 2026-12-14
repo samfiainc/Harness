@@ -739,10 +739,9 @@ impl OutputBuffer {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
+    #[cfg(unix)]
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
     #[test]
@@ -1043,6 +1042,63 @@ mod tests {
 
         tokio::time::timeout(TEST_TIMEOUT, registry.kill(id)).await.unwrap().unwrap();
         assert!(wait_until_dead(&pid).await, "descendant {pid} survived the kill");
+    }
+
+    /// On Linux `sh` is dash, which forks `sleep` where bash would exec it, so the shell's
+    /// death used to leave a grandchild holding the output pipes and the kill never
+    /// returned. An explicit background job reproduces that process tree with any shell.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_and_cancellation_return_promptly_despite_a_forked_grandchild() {
+        for external_cancellation in [false, true] {
+            let registry = BackgroundProcessRegistry::default();
+            let cancellation = CancellationToken::new();
+            let id = registry
+                .spawn_with_cancellation(
+                    "sh",
+                    ["-c", "sleep 30 & echo $!; wait"],
+                    ".",
+                    cancellation.clone(),
+                )
+                .unwrap();
+            wait_for_unread(&registry, id).await;
+            let sleep_pid = registry.read_new_output(id, 64).unwrap().text.trim().to_owned();
+            assert!(process_alive(&sleep_pid));
+
+            let started = Instant::now();
+            let stopped = async {
+                if external_cancellation {
+                    cancellation.cancel();
+                    registry.wait(id).await
+                } else {
+                    registry.kill(id).await
+                }
+            };
+            let snapshot = tokio::time::timeout(TEST_TIMEOUT, stopped)
+                .await
+                .expect("stopping the process blocked on the grandchild's pipes")
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert!(elapsed < Duration::from_secs(3), "stopping took {elapsed:?}");
+            assert!(!snapshot.status.is_running());
+            assert!(snapshot.cancelled);
+            assert!(wait_until_dead(&sleep_pid).await, "sleep {sleep_pid} survived");
+        }
+    }
+
+    /// The leader ignores `SIGTERM`, so only the escalation to `SIGKILL` can end the group.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_escalates_when_the_group_ignores_the_first_signal() {
+        let registry = BackgroundProcessRegistry::default();
+        let id = spawn_shell(&registry, "trap '' TERM; sleep 30 & echo $!; wait");
+        wait_for_unread(&registry, id).await;
+        let sleep_pid = registry.read_new_output(id, 64).unwrap().text.trim().to_owned();
+
+        let limit = DEFAULT_KILL_GRACE + TEST_TIMEOUT;
+        let snapshot = tokio::time::timeout(limit, registry.kill(id)).await.unwrap().unwrap();
+        assert!(!snapshot.status.is_running());
+        assert!(wait_until_dead(&sleep_pid).await, "sleep {sleep_pid} survived");
     }
 
     #[cfg(unix)]

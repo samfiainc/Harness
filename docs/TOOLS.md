@@ -19,7 +19,7 @@ None of this is an operating-system sandbox. A spawned command keeps the permiss
 
 A per-call `timeout_ms` is capped by the session's tool timeout. The command is stopped slightly before that cap so the partial output can still be returned.
 
-On Windows, `bash` uses `cmd /C` and process trees are stopped with `taskkill /T /F`. This path compiles but is not exercised by the test suite.
+On Windows, `bash` uses `cmd /D /S /C` and process trees are stopped with `taskkill /T /F`. This path compiles but is not exercised by the test suite; [PLATFORMS.md](PLATFORMS.md) lists every difference and known gap.
 
 ## Running commands
 

@@ -262,7 +262,7 @@ fn settings_files_layer_under_flags_and_untrusted_projects_cannot_widen_permissi
     assert!(!sandbox.path("a.txt").exists());
 
     // Once the user trusts the project, its mode applies, and its deny rule still holds.
-    let workspace = std::fs::canonicalize(sandbox.workspace.path()).unwrap();
+    let workspace = dunce::canonicalize(sandbox.workspace.path()).unwrap();
     std::fs::write(
         sandbox.data.path().join("settings.json"),
         json!({"provider": "mock", "trusted_projects": [workspace]}).to_string(),
@@ -325,7 +325,7 @@ fn layered_instructions_and_skills_reach_the_model_and_untrusted_hooks_stay_off(
         return;
     }
     std::fs::remove_file(sandbox.path("out.txt")).unwrap();
-    let workspace = std::fs::canonicalize(sandbox.workspace.path()).unwrap();
+    let workspace = dunce::canonicalize(sandbox.workspace.path()).unwrap();
     std::fs::write(
         sandbox.data.path().join("settings.json"),
         json!({"trusted_projects": [workspace]}).to_string(),

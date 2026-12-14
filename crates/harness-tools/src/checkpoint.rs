@@ -372,7 +372,8 @@ fn relative_path(workspace: &Workspace, path: &Path) -> Result<String, ToolError
     if relative.as_os_str().is_empty() {
         return Err(ToolError::Checkpoint("workspace root is not a file".into()));
     }
-    Ok(relative.display().to_string())
+    // Forward slashes keep a manifest readable by a checkout on any platform.
+    Ok(crate::glob::relative_display(relative))
 }
 
 fn validate_manifest(manifest: &Manifest) -> Result<(), ToolError> {

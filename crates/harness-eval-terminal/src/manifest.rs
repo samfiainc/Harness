@@ -79,7 +79,7 @@ pub struct TerminalBenchTask {
 impl TerminalBenchTask {
     pub fn load(root: impl AsRef<Path>) -> Result<Self, EvalError> {
         let root = root.as_ref();
-        let canonical = std::fs::canonicalize(root).map_err(|error| EvalError::io(root, error))?;
+        let canonical = dunce::canonicalize(root).map_err(|error| EvalError::io(root, error))?;
         if !canonical.is_dir() {
             return Err(EvalError::io(
                 root,

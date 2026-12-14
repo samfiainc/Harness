@@ -176,7 +176,7 @@ mod tests {
         let command = SandboxCommand::new("echo", dir.path()).arg("hi").env("A", "1");
         let wrapped = NoSandbox.wrap(&command, &SandboxPolicy::danger_full_access()).unwrap();
         assert_eq!(wrapped.argv(), ["echo", "hi"]);
-        assert_eq!(wrapped.cwd, dir.path().canonicalize().unwrap());
+        assert_eq!(wrapped.cwd, dunce::canonicalize(dir.path()).unwrap());
         assert_eq!(wrapped.env["A"], "1");
         assert_eq!(wrapped.backend, "none");
         assert!(wrapped.cleanup.paths().is_empty());

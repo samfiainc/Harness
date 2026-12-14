@@ -340,10 +340,14 @@ fn shell(command: &str) -> Command {
     shell
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn shell(command: &str) -> Command {
     let mut shell = Command::new("cmd");
-    shell.arg("/C").arg(command);
+    // `cmd` parses the rest of its command line itself: `/S` makes it strip exactly the
+    // outer pair of quotes added here and run what is between them as written. Ordinary
+    // argument quoting would backslash-escape the hook's own quotes, which `cmd` does not
+    // understand.
+    shell.args(["/D", "/S", "/C"]).raw_arg(format!("\"{command}\""));
     shell
 }
 
@@ -352,7 +356,6 @@ fn shell(command: &str) -> Command {
 /// The drop path is what makes dropping [`HookRunner::run`]'s future safe:
 /// `kill_on_drop` alone would kill only the shell and orphan its children.
 struct ProcessGroup {
-    #[cfg_attr(not(unix), allow(dead_code, reason = "process groups are a Unix concept"))]
     id: Option<u32>,
 }
 
@@ -376,8 +379,19 @@ impl ProcessGroup {
         }
     }
 
-    #[cfg(not(unix))]
-    fn kill(&self) {}
+    /// Windows has no process groups; `taskkill /T` walks the tree below the hook's shell
+    /// instead. That only finds descendants while the shell itself is still running.
+    #[cfg(windows)]
+    fn kill(&self) {
+        if let Some(id) = self.id {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &id.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 }
 
 impl Drop for ProcessGroup {

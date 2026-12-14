@@ -293,10 +293,9 @@ impl LspManager {
     pub(crate) fn resolve_path(&self, path: &Path) -> Result<PathBuf, LspError> {
         let root = &self.inner.workspace_root;
         let joined = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
-        let resolved = std::fs::canonicalize(&joined).unwrap_or_else(|_| {
+        let resolved = dunce::canonicalize(&joined).unwrap_or_else(|_| {
             // The file may have been deleted; resolve its directory instead.
-            match (joined.parent().and_then(|p| std::fs::canonicalize(p).ok()), joined.file_name())
-            {
+            match (joined.parent().and_then(|p| dunce::canonicalize(p).ok()), joined.file_name()) {
                 (Some(parent), Some(name)) => parent.join(name),
                 _ => joined.clone(),
             }

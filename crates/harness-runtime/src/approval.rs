@@ -532,7 +532,8 @@ async fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), ApprovalError>
         file.write_all(contents).await.map_err(|error| ApprovalError::io(&temporary, error))?;
         file.sync_all().await.map_err(|error| ApprovalError::io(&temporary, error))?;
         drop(file);
-        fs::rename(&temporary, path).await.map_err(|error| ApprovalError::io(path, error))?;
+        harness_core::replace_file(&temporary, path)
+            .map_err(|error| ApprovalError::io(path, error))?;
         sync_parent(parent).await
     }
     .await;

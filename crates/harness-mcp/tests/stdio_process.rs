@@ -208,6 +208,6 @@ async fn configured_servers_receive_their_arguments_environment_and_working_dire
     assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
     assert!(text.contains("manifest=unset "), "{text}");
     let reported: PathBuf = text.split("cwd=").nth(1).unwrap().into();
-    assert_eq!(reported.canonicalize().unwrap(), work.canonicalize().unwrap());
+    assert_eq!(dunce::canonicalize(reported).unwrap(), dunce::canonicalize(work).unwrap());
     client.shutdown().await;
 }

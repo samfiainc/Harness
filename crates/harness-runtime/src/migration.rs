@@ -261,7 +261,7 @@ fn replace_with_backup(
 
     let temporary = temporary_path(path);
     let result = write_temporary(path, &temporary, output).and_then(|()| {
-        fs::rename(&temporary, path).map_err(|source| MigrationError::Io {
+        harness_core::replace_file(&temporary, path).map_err(|source| MigrationError::Io {
             action: "replace",
             path: path.to_owned(),
             source,

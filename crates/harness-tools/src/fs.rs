@@ -41,12 +41,42 @@ async fn write_and_replace(
     file.sync_all().await.map_err(|error| ToolError::io(temporary, error))?;
     drop(file);
     if let Some(permissions) = permissions {
-        fs::set_permissions(temporary, permissions)
+        fs::set_permissions(temporary, permissions.clone())
             .await
             .map_err(|error| ToolError::io(temporary, error))?;
+        #[cfg(windows)]
+        if permissions.readonly() {
+            return replace_read_only(temporary, path, permissions).await;
+        }
     }
-    fs::rename(temporary, path).await.map_err(|error| ToolError::io(path, error))?;
+    harness_core::replace_file(temporary, path).map_err(|error| ToolError::io(path, error))?;
     Ok(())
+}
+
+/// Replace a read-only file, which Windows refuses to do while the attribute is set.
+///
+/// On Unix replacing a file needs write access to its directory only, so an edit of a
+/// read-only file succeeds and the new file is read-only too. To behave the same here, the
+/// attribute is lifted from the old file for the moment of the replace; the new file
+/// already carries it, and it is put back on the old one if the replace fails.
+#[cfg(windows)]
+async fn replace_read_only(
+    temporary: &Path,
+    path: &Path,
+    read_only: std::fs::Permissions,
+) -> Result<(), ToolError> {
+    let mut writable = read_only.clone();
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "on Windows this clears one attribute; it widens nothing"
+    )]
+    writable.set_readonly(false);
+    fs::set_permissions(path, writable).await.map_err(|error| ToolError::io(path, error))?;
+    let replaced = harness_core::replace_file(temporary, path);
+    if replaced.is_err() {
+        let _ = fs::set_permissions(path, read_only).await;
+    }
+    replaced.map_err(|error| ToolError::io(path, error))
 }
 
 pub(crate) fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {

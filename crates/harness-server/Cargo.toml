@@ -13,6 +13,7 @@ async-stream.workspace = true
 async-trait.workspace = true
 axum = { workspace = true, features = ["ws"] }
 chrono.workspace = true
+dunce.workspace = true
 futures.workspace = true
 harness-core = { path = "../harness-core" }
 harness-provider = { path = "../harness-provider" }

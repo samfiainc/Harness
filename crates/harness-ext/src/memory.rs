@@ -116,7 +116,7 @@ impl Instructions {
         };
         let mut instructions = Self::default();
 
-        if let Some(user_dir) = user_dir.and_then(|directory| fs::canonicalize(directory).ok()) {
+        if let Some(user_dir) = user_dir.and_then(|directory| dunce::canonicalize(directory).ok()) {
             composer.directory(
                 Scope::User,
                 &user_dir,
@@ -125,7 +125,7 @@ impl Instructions {
                 &mut instructions,
             );
         }
-        match fs::canonicalize(workspace) {
+        match dunce::canonicalize(workspace) {
             Ok(root) => {
                 for directory in directories_to(&root, cwd, &mut composer.diagnostics) {
                     composer.directory(
@@ -183,7 +183,7 @@ impl Instructions {
 /// The workspace root followed by each directory on the path to `cwd`.
 fn directories_to(root: &Path, cwd: &Path, diagnostics: &mut Vec<Diagnostic>) -> Vec<PathBuf> {
     let mut directories = vec![root.to_path_buf()];
-    let cwd = match fs::canonicalize(cwd) {
+    let cwd = match dunce::canonicalize(cwd) {
         Ok(cwd) if cwd.is_dir() => cwd,
         _ => {
             diagnostics.push(Diagnostic::warning(
@@ -269,7 +269,7 @@ impl Composer {
         if fs::symlink_metadata(candidate).is_err() {
             return None;
         }
-        let path = match fs::canonicalize(candidate) {
+        let path = match dunce::canonicalize(candidate) {
             Ok(path) if path.is_file() => path,
             Ok(_) => return None,
             Err(error) => {

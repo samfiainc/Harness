@@ -157,7 +157,7 @@ What the test suite proves, offline and deterministically:
 What has **not** been verified:
 
 - **Live model providers.** Adapters are tested against recorded and hand-written protocol fixtures and local mock servers, not against the real APIs.
-- **Linux and Windows.** Development and test runs so far were on macOS. The bubblewrap backend in particular has only been type-checked.
+- **Linux and Windows.** Development and test runs so far were on macOS. Both are type-checked and linted from macOS, and neither has run the test suite; the bubblewrap backend in particular has only been type-checked. [docs/PLATFORMS.md](docs/PLATFORMS.md) has the per-platform matrix and known gaps.
 - **Real language servers.** The LSP layer is tested against a scripted server speaking real LSP framing.
 
 ## Development
@@ -176,7 +176,7 @@ echo '[{"tool_calls":[{"name":"read_file","arguments":{"path":"README.md"}}]},{"
 HARNESS_MOCK_SCRIPT=/tmp/script.json harness run "read the readme" --provider mock
 ```
 
-See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and its invariants, [TOOLS.md](docs/TOOLS.md) for the tool reference, and [ROADMAP.md](docs/ROADMAP.md) for what is next.
+See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and its invariants, [TOOLS.md](docs/TOOLS.md) for the tool reference, [PLATFORMS.md](docs/PLATFORMS.md) for what is verified on which operating system, and [ROADMAP.md](docs/ROADMAP.md) for what is next.
 
 ## License
 

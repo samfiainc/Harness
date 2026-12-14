@@ -409,7 +409,7 @@ async fn outputs_never_exceed_the_budget_or_leak_absolute_paths() {
         ("src/deep/module.rs", source.as_bytes()),
         ("src/other.rs", b"fn other() {}\n"),
     ]);
-    let absolute = temp.path().canonicalize().unwrap().display().to_string();
+    let absolute = dunce::canonicalize(temp.path()).unwrap().display().to_string();
     let rewritten = source.replace("compute", "calculate");
     let patch = "*** Begin Patch\n*** Update File: src/other.rs\n@@\n-fn other() {}\n+fn another() {}\n*** End Patch\n";
     let calls: Vec<(Box<dyn Tool>, Value)> = vec![
@@ -453,7 +453,7 @@ async fn outputs_never_exceed_the_budget_or_leak_absolute_paths() {
 #[tokio::test]
 async fn errors_name_relative_paths_only() {
     let temp = workspace(&[("dir/file.txt", b"text\n")]);
-    let absolute = temp.path().canonicalize().unwrap().display().to_string();
+    let absolute = dunce::canonicalize(temp.path()).unwrap().display().to_string();
     for (tool, arguments) in [
         ("read_file", json!({"path":"dir/missing.txt"})),
         ("read_file", json!({"path":"dir"})),
