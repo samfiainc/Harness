@@ -8,6 +8,7 @@ mod gemini;
 mod mock;
 mod ollama;
 mod openai;
+mod openai_responses;
 mod provider;
 mod types;
 
@@ -17,5 +18,6 @@ pub use gemini::GeminiProvider;
 pub use mock::{ScriptedProvider, text_response};
 pub use ollama::OllamaProvider;
 pub use openai::OpenAiProvider;
+pub use openai_responses::OpenAiResponsesProvider;
 pub use provider::ModelProvider;
 pub use types::{CompletionRequest, ProviderStream, StopReason, StreamEvent};
