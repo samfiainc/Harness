@@ -412,6 +412,7 @@ impl Agent {
                     max_output_tokens: self.config.max_output_tokens,
                     temperature: self.config.temperature,
                     metadata: json!({"run_id": run_id.to_string(), "step": step}),
+                    ..CompletionRequest::default()
                 };
                 match self.complete(request, session, run_id, cancellation.clone()).await {
                     Ok(completion) => break completion,

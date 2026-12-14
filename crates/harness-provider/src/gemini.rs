@@ -576,6 +576,7 @@ mod tests {
             max_output_tokens: 128,
             temperature: Some(0.2),
             metadata: Value::Null,
+            ..CompletionRequest::default()
         };
         let body = request_body(&request, &BTreeMap::new()).unwrap();
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "be precise");

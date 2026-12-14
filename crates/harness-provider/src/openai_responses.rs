@@ -683,6 +683,7 @@ mod tests {
             max_output_tokens: 123,
             temperature: Some(0.2),
             metadata: json!({"run_id": "run-1", "step": 2}),
+            ..CompletionRequest::default()
         };
 
         let body = request_body(&request).unwrap();

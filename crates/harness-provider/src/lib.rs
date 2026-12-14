@@ -19,7 +19,9 @@ mod ollama;
 mod openai;
 mod openai_responses;
 mod provider;
+mod provider_state;
 mod rate_limit;
+mod reasoning;
 mod registry;
 mod retry;
 mod retrying;
@@ -39,11 +41,15 @@ pub use ollama::OllamaProvider;
 pub use openai::{MaxTokensParam, OpenAiProvider};
 pub use openai_responses::OpenAiResponsesProvider;
 pub use provider::ModelProvider;
+pub use provider_state::{MAX_PROVIDER_STATE_BYTES, ProviderStateSink, strip_provider_state};
 pub use rate_limit::{RateLimitCache, RateLimitSnapshot, RateLimitTracker, RateLimitWindow};
+pub use reasoning::{ReasoningConfig, ReasoningEffort};
 pub use registry::{
     ProviderApi, ProviderDescription, ProviderRegistry, RegistryError, ResolvedModel,
 };
 pub use retry::{RetryNotice, RetryPolicy, RetrySafety};
 pub use retrying::RetryingProvider;
 pub use tool_args::{INVALID_TOOL_ARGUMENTS_KEY, invalid_tool_arguments};
-pub use types::{CompletionRequest, ProviderStream, StopReason, StreamEvent};
+pub use types::{
+    CompletionRequest, DEFAULT_MAX_OUTPUT_TOKENS, ProviderStream, StopReason, StreamEvent,
+};
