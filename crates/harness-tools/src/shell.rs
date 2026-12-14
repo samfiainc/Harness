@@ -63,11 +63,19 @@ pub(crate) struct CapturedText {
     pub(crate) elided_bytes: u64,
     /// Bytes the process wrote in total.
     pub(crate) total_bytes: u64,
+    /// Length of the leading part of `text` that precedes the elision marker.
+    head_len: usize,
 }
 
 impl CapturedText {
     pub(crate) fn truncated(&self) -> bool {
         self.elided_bytes > 0
+    }
+
+    /// The text before the elision marker: everything when nothing was elided. Use this
+    /// when the output is parsed rather than shown.
+    pub(crate) fn head(&self) -> &str {
+        &self.text[..self.head_len]
     }
 }
 
@@ -112,22 +120,25 @@ impl HeadTail {
     pub(crate) fn render(&self) -> CapturedText {
         let elided_bytes = self.elided_bytes();
         let tail = self.tail.iter().copied().collect::<Vec<_>>();
-        let text = if elided_bytes == 0 {
+        let (text, head_len) = if elided_bytes == 0 {
             let mut all = self.head.clone();
             all.extend_from_slice(&tail);
-            String::from_utf8_lossy(&all).into_owned()
+            let text = String::from_utf8_lossy(&all).into_owned();
+            let head_len = text.len();
+            (text, head_len)
         } else {
             let head = complete_utf8_prefix(&self.head);
             let tail = skip_utf8_continuation(&tail);
             let mut text = String::from_utf8_lossy(head).into_owned();
+            let head_len = text.len();
             if !text.is_empty() && !text.ends_with('\n') {
                 text.push('\n');
             }
             text.push_str(&format!("… [{elided_bytes} bytes elided] …\n"));
             text.push_str(&String::from_utf8_lossy(tail));
-            text
+            (text, head_len)
         };
-        CapturedText { text, elided_bytes, total_bytes: self.total }
+        CapturedText { text, elided_bytes, total_bytes: self.total, head_len }
     }
 }
 
@@ -803,6 +814,7 @@ mod tests {
         buffer.push(b"world");
         let rendered = buffer.render();
         assert_eq!(rendered.text, "hello world");
+        assert_eq!(rendered.head(), "hello world");
         assert_eq!(rendered.elided_bytes, 0);
         assert_eq!(rendered.total_bytes, 11);
         assert!(!rendered.truncated());
@@ -816,6 +828,7 @@ mod tests {
         }
         let rendered = buffer.render();
         assert_eq!(rendered.text, "abcd\n… [18 bytes elided] …\nwxyz");
+        assert_eq!(rendered.head(), "abcd");
         assert_eq!(rendered.elided_bytes, 18);
         assert_eq!(rendered.total_bytes, 26);
     }
