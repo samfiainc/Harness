@@ -263,7 +263,7 @@ pub(crate) fn resolve(
     let mut existing = path.to_path_buf();
     let mut missing = Vec::new();
     loop {
-        match std::fs::canonicalize(&existing) {
+        match dunce::canonicalize(&existing) {
             Ok(mut resolved) => {
                 resolved.extend(missing.iter().rev());
                 return Ok(resolved);
@@ -810,7 +810,7 @@ mod tests {
         use super::*;
 
         fn real(dir: &tempfile::TempDir) -> PathBuf {
-            dir.path().canonicalize().unwrap()
+            dunce::canonicalize(dir.path()).unwrap()
         }
 
         #[test]

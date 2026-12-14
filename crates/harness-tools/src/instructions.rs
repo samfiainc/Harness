@@ -72,7 +72,7 @@ fn discover_with_limits(
 ) -> Result<RepositoryInstructions, ToolError> {
     let target = workspace.resolve(target)?;
     let metadata = fs::metadata(&target).map_err(|error| ToolError::io(&target, error))?;
-    let target = fs::canonicalize(&target).map_err(|error| ToolError::io(&target, error))?;
+    let target = dunce::canonicalize(&target).map_err(|error| ToolError::io(&target, error))?;
     if !target.starts_with(workspace.root()) {
         return Err(ToolError::OutsideWorkspace(target));
     }

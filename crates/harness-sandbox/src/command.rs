@@ -82,7 +82,7 @@ impl SandboxCommand {
     /// Validate the command and return its working directory with symlinks resolved.
     pub fn resolved_cwd(&self) -> Result<PathBuf, SandboxError> {
         self.validate()?;
-        let cwd = std::fs::canonicalize(&self.cwd).map_err(|error| {
+        let cwd = dunce::canonicalize(&self.cwd).map_err(|error| {
             SandboxError::InvalidCommand(format!(
                 "working directory `{}` cannot be resolved: {error}",
                 self.cwd.display()
@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn resolved_cwd_requires_an_existing_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().canonicalize().unwrap();
+        let real = dunce::canonicalize(dir.path()).unwrap();
         assert_eq!(SandboxCommand::new("a", dir.path()).resolved_cwd().unwrap(), real);
         let missing = SandboxCommand::new("a", real.join("missing")).resolved_cwd();
         assert!(

@@ -169,7 +169,7 @@ impl Tool for LspDiagnostics {
                 shown => shown,
             };
             // The manager reports canonical paths.
-            let real = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+            let real = dunce::canonicalize(&target).unwrap_or_else(|_| target.clone());
             let diagnostics: Vec<FileDiagnostic> = all
                 .into_iter()
                 .filter(|(path, _)| path.starts_with(&real))

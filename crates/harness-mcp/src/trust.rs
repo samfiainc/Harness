@@ -161,7 +161,7 @@ impl TrustStore {
 /// Identify a workspace by its canonical path so symlinked checkouts share one entry. A path
 /// that cannot be canonicalized (for example because it no longer exists) is used as given.
 fn workspace_key(workspace: &Path) -> String {
-    fs::canonicalize(workspace)
+    dunce::canonicalize(workspace)
         .unwrap_or_else(|_| workspace.to_path_buf())
         .to_string_lossy()
         .into_owned()

@@ -253,7 +253,7 @@ pub async fn rollback(
 }
 
 pub async fn doctor(workspace: &Path, data_dir: &Path, as_json: bool) -> Result<()> {
-    let workspace = std::fs::canonicalize(workspace)
+    let workspace = dunce::canonicalize(workspace)
         .with_context(|| format!("canonicalize workspace {}", workspace.display()))?;
     let data_dir_ready =
         tokio::fs::metadata(data_dir).await.is_ok_and(|metadata| metadata.is_dir());

@@ -98,8 +98,8 @@ pub(crate) fn confine(root: &Path, base: &Path, relative: &str) -> Result<PathBu
             return Err(ConfineError::Outside);
         }
     }
-    let root = fs::canonicalize(root).map_err(ConfineError::Io)?;
-    let candidate = fs::canonicalize(&lexical).map_err(|error| {
+    let root = dunce::canonicalize(root).map_err(ConfineError::Io)?;
+    let candidate = dunce::canonicalize(&lexical).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             ConfineError::NotFound
         } else {

@@ -84,7 +84,7 @@ async fn listing_filters_by_status_and_workspace() {
     assert!(ids(&page).is_empty());
 
     // Both the path as given and its canonical form select the session.
-    for path in [elsewhere.path().to_path_buf(), elsewhere.path().canonicalize().unwrap()] {
+    for path in [elsewhere.path().to_path_buf(), dunce::canonicalize(elsewhere.path()).unwrap()] {
         let uri = format!("/v1/sessions?workspace={}", path.display());
         let (status, page) = fixture.get(&uri).await;
         assert_eq!(status, StatusCode::OK, "{page}");

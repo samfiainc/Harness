@@ -160,7 +160,10 @@ struct WorkspaceFilter {
 impl WorkspaceFilter {
     async fn new(path: &str) -> Self {
         let raw = PathBuf::from(path);
-        let canonical = tokio::fs::canonicalize(&raw).await.ok();
+        let canonical = tokio::fs::canonicalize(&raw)
+            .await
+            .ok()
+            .map(|canonical| dunce::simplified(&canonical).to_path_buf());
         Self { raw, canonical }
     }
 

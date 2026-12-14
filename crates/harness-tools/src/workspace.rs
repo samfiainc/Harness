@@ -1,5 +1,4 @@
 use std::{
-    fs,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -14,7 +13,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, ToolError> {
         let root = root.into();
-        let canonical = fs::canonicalize(&root).map_err(|error| ToolError::io(&root, error))?;
+        let canonical = dunce::canonicalize(&root).map_err(|error| ToolError::io(&root, error))?;
         if !canonical.is_dir() {
             return Err(ToolError::Denied(format!(
                 "workspace is not a directory: {}",
@@ -71,7 +70,7 @@ impl Workspace {
                 .ok_or_else(|| ToolError::OutsideWorkspace(candidate.to_path_buf()))?;
         }
         let canonical =
-            fs::canonicalize(existing).map_err(|error| ToolError::io(existing, error))?;
+            dunce::canonicalize(existing).map_err(|error| ToolError::io(existing, error))?;
         if !canonical.starts_with(self.root()) {
             return Err(ToolError::OutsideWorkspace(candidate.to_path_buf()));
         }
@@ -86,6 +85,8 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use tempfile::tempdir;
 
     use super::*;

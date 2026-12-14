@@ -121,7 +121,7 @@ async fn health_create_list_and_show_use_versioned_json_contracts() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         shown["workspace"],
-        serde_json::to_value(fixture.workspace().canonicalize().unwrap()).unwrap()
+        serde_json::to_value(dunce::canonicalize(fixture.workspace()).unwrap()).unwrap()
     );
     assert_eq!(shown["next_sequence"], 2);
 }

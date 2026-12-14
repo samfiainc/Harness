@@ -37,7 +37,7 @@ impl Fixture {
 
     fn dir(&self) -> PathBuf {
         // Canonical, because hooks compare it with `$PWD`.
-        fs::canonicalize(self.workspace.path()).unwrap()
+        dunce::canonicalize(self.workspace.path()).unwrap()
     }
 
     /// Write an executable-by-`sh` script into the workspace and return the

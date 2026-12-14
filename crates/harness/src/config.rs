@@ -128,7 +128,7 @@ pub fn resolve(
         notes.push("ignoring `trusted_projects` in the project settings file".to_owned());
     }
     let trusted = user.trusted_projects.iter().any(|trusted| {
-        std::fs::canonicalize(trusted).is_ok_and(|trusted| trusted == workspace)
+        dunce::canonicalize(trusted).is_ok_and(|trusted| trusted == workspace)
             || trusted == workspace
     });
     if !trusted {

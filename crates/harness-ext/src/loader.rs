@@ -1,9 +1,6 @@
 //! Shared plumbing for loaders of markdown definition files.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use crate::{
     Diagnostic, Scope,
@@ -41,7 +38,7 @@ impl SearchRoot {
     /// diagnostic and returns false when it may not.
     pub fn admits(&self, path: &Path, diagnostics: &mut Vec<Diagnostic>) -> bool {
         let Some(root) = &self.confine_to else { return true };
-        let inside = match (fs::canonicalize(root), fs::canonicalize(path)) {
+        let inside = match (dunce::canonicalize(root), dunce::canonicalize(path)) {
             (Ok(root), Ok(path)) => path.starts_with(root),
             _ => false,
         };
@@ -125,6 +122,8 @@ pub(crate) fn is_valid_name(name: &str, max: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

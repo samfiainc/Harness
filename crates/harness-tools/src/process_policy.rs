@@ -6,7 +6,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -153,7 +152,7 @@ pub fn validate_working_directory(
     let cwd = cwd.as_ref();
     let candidate = workspace.resolve(cwd)?;
     let canonical =
-        fs::canonicalize(&candidate).map_err(|error| ToolError::io(&candidate, error))?;
+        dunce::canonicalize(&candidate).map_err(|error| ToolError::io(&candidate, error))?;
     if !canonical.starts_with(workspace.root()) {
         return Err(ToolError::OutsideWorkspace(cwd.to_path_buf()));
     }
@@ -3105,6 +3104,8 @@ fn classify_git(args: &Args<'_>, verdict: &mut Verdict) {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

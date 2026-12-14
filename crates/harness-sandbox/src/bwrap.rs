@@ -619,7 +619,7 @@ mod tests {
     #[test]
     fn wrap_appends_the_command_after_a_separator() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let backend = Bubblewrap::with_launcher("/opt/bwrap");
         let command = SandboxCommand::new("cargo", &root).args(["test", "--", "--nocapture"]);
         let wrapped = backend.wrap(&command, &SandboxPolicy::workspace_write(&root)).unwrap();

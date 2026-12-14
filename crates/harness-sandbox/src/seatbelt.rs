@@ -136,7 +136,7 @@ pub(crate) fn shared_tmp_dirs(configured: Option<&Path>) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .filter(|path| path.is_absolute())
-        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .filter_map(|path| dunce::canonicalize(path).ok())
         .filter(|path| path.is_dir() && path.parent().is_some())
         .collect();
     dirs.sort();
@@ -152,7 +152,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// adopted; the name only needs to be unlikely to collide, not unguessable.
 pub(crate) fn create_private_tmp_dir() -> Result<PathBuf, SandboxError> {
     let base = std::env::temp_dir();
-    let base = std::fs::canonicalize(&base).map_err(|error| {
+    let base = dunce::canonicalize(&base).map_err(|error| {
         SandboxError::io(format!("resolve temporary directory `{}`", base.display()), error)
     })?;
     let nanos =
@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn wraps_the_command_after_the_profile() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
         let command = SandboxCommand::new("cargo", dir.path()).args(["test", "--", "-p"]);
         let wrapped =
             Seatbelt::new().wrap(&command, &SandboxPolicy::workspace_write(&root)).unwrap();
@@ -283,10 +283,10 @@ mod tests {
     #[test]
     fn shared_tmp_dirs_are_resolved_and_never_the_root() {
         let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().canonicalize().unwrap();
+        let real = dunce::canonicalize(dir.path()).unwrap();
         let dirs = shared_tmp_dirs(Some(dir.path()));
         assert!(dirs.contains(&real));
-        assert!(dirs.contains(&std::fs::canonicalize("/tmp").unwrap()));
+        assert!(dirs.contains(&dunce::canonicalize("/tmp").unwrap()));
         assert!(dirs.iter().all(|path| path.is_absolute() && path.parent().is_some()));
         assert!(!shared_tmp_dirs(Some(Path::new("/"))).contains(&PathBuf::from("/")));
         assert!(
