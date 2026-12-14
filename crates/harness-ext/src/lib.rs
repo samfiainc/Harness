@@ -11,5 +11,8 @@
 mod diagnostic;
 pub mod frontmatter;
 mod fsutil;
+mod loader;
+pub mod skills;
 
 pub use diagnostic::{Diagnostic, Scope, Severity};
+pub use skills::{LoadedSkill, Skill, SkillCatalog, SkillError, SkillTool};

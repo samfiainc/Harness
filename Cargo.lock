@@ -892,9 +892,14 @@ dependencies = [
 name = "harness-ext"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "harness-core",
+ "harness-tools",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
