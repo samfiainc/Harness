@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::{
     Tool, ToolContext, ToolError, ToolOutput,
     fs::truncate_utf8,
-    git::{git_checked, workspace_path},
+    git::{git_capture, git_checked, workspace_path},
     tool::arguments,
 };
 
@@ -270,6 +270,313 @@ impl Tool for GitShow {
                 "stat": args.stat,
             }))
             .truncated(clipped || capture.truncated))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// git_blame
+// ---------------------------------------------------------------------------
+
+/// Most lines `git_blame` annotates in one call.
+const MAX_BLAME_LINES: usize = 500;
+/// Raw bytes read from `git blame --line-porcelain` (roughly 400 bytes per line).
+const BLAME_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Shows which commit last changed each line of a file.
+pub struct GitBlame;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BlameArgs {
+    path: String,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    rev: Option<String>,
+}
+
+/// One annotated line as reported by `git_blame`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+struct BlameLine {
+    line: usize,
+    commit: String,
+    author: String,
+    author_email: String,
+    /// Author date in UTC, RFC 3339; absent if Git reported none.
+    date: Option<String>,
+    summary: String,
+    content: String,
+}
+
+/// Parse `git blame --line-porcelain` output. A trailing incomplete record is dropped.
+fn parse_blame(output: &str) -> Vec<BlameLine> {
+    let mut lines = Vec::new();
+    let mut current: Option<BlameLine> = None;
+    for raw in output.split('\n') {
+        if let Some(content) = raw.strip_prefix('\t') {
+            if let Some(mut line) = current.take() {
+                line.content = content.to_owned();
+                lines.push(line);
+            }
+            continue;
+        }
+        let (key, value) = raw.split_once(' ').unwrap_or((raw, ""));
+        match &mut current {
+            None => {
+                // Header: <hash> <original line> <final line> [<lines in group>].
+                let is_hash = key.len() >= 40 && key.bytes().all(|byte| byte.is_ascii_hexdigit());
+                let final_line = value.split(' ').nth(1).and_then(|line| line.parse().ok());
+                if let (true, Some(line)) = (is_hash, final_line) {
+                    current =
+                        Some(BlameLine { line, commit: key.to_owned(), ..BlameLine::default() });
+                }
+            }
+            Some(line) => match key {
+                "author" => line.author = value.to_owned(),
+                "author-mail" => {
+                    line.author_email = value.trim_matches(['<', '>']).to_owned();
+                }
+                "author-time" => {
+                    line.date = value
+                        .parse()
+                        .ok()
+                        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                }
+                "summary" => line.summary = value.to_owned(),
+                _ => {}
+            },
+        }
+    }
+    lines
+}
+
+#[async_trait]
+impl Tool for GitBlame {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "git_blame".into(),
+            description: "Show, for each line of a file, the commit, author and date that last changed it. Give start_line/end_line to annotate a range; at most 500 lines are returned per call. Uncommitted lines show an all-zero commit.".into(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path"],
+                "properties": {
+                    "path": { "type": "string", "minLength": 1, "description": "Workspace-relative file" },
+                    "start_line": { "type": "integer", "minimum": 1, "default": 1, "description": "First line to annotate (1-based)" },
+                    "end_line": { "type": "integer", "minimum": 1, "description": "Last line to annotate, inclusive; defaults to 499 lines after start_line" },
+                    "rev": { "type": "string", "description": "Blame the file as of this revision instead of the working tree" }
+                }
+            }),
+        }
+    }
+
+    async fn execute(&self, value: Value, context: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let args: BlameArgs = arguments(value, "git_blame")?;
+        let invalid = |message: String| ToolError::invalid("git_blame", message);
+        let Some(path) = workspace_path(context, Some(&args.path))? else {
+            return Err(invalid("path must name a file, not the workspace root".into()));
+        };
+        let rev = args.rev.as_deref().map(|rev| validate_revision("git_blame", rev)).transpose()?;
+        let start = args.start_line.unwrap_or(1);
+        if start == 0 {
+            return Err(invalid("start_line is 1-based and must be at least 1".into()));
+        }
+        let end = match args.end_line {
+            Some(end) if end < start => {
+                return Err(invalid(format!("end_line {end} is before start_line {start}")));
+            }
+            Some(end) if end - start >= MAX_BLAME_LINES => {
+                return Err(invalid(format!(
+                    "at most {MAX_BLAME_LINES} lines can be blamed per call; narrow the range"
+                )));
+            }
+            Some(end) => end,
+            None => start.saturating_add(MAX_BLAME_LINES - 1),
+        };
+
+        // `git blame` does not understand --end-of-options, so the revision relies on
+        // validate_revision alone; Git clamps an end line past the end of the file.
+        let mut git_args = vec![
+            "blame".to_owned(),
+            "--line-porcelain".to_owned(),
+            "-L".to_owned(),
+            format!("{start},{end}"),
+        ];
+        git_args.extend(rev.map(str::to_owned));
+        git_args.extend(["--".to_owned(), path.clone()]);
+        let capture = git_checked(context, &git_args, BLAME_CAPTURE_BYTES).await?;
+        let lines = parse_blame(&capture.stdout);
+
+        let author_width =
+            lines.iter().map(|line| line.author.chars().count()).max().unwrap_or(0).min(24);
+        let number_width = lines.last().map_or(1, |line| line.line.to_string().len());
+        let mut text = lines
+            .iter()
+            .map(|line| {
+                let author = line.author.chars().take(author_width).collect::<String>();
+                let date =
+                    line.date.as_deref().and_then(|date| date.get(..10)).unwrap_or("          ");
+                format!(
+                    "{} {author:<author_width$} {date} {:>number_width$}| {}",
+                    line.commit.get(..8).unwrap_or(&line.commit),
+                    line.line,
+                    line.content
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // A defaulted range that came back full probably has more lines after it.
+        let limit_reached = args.end_line.is_none() && lines.len() == MAX_BLAME_LINES;
+        if limit_reached {
+            text.push_str(&format!(
+                "\n[showing {MAX_BLAME_LINES} lines; continue with start_line={}]",
+                end + 1
+            ));
+        }
+        let (text, clipped) = truncate_utf8(&text, context.max_output_bytes);
+        Ok(ToolOutput::text(text)
+            .with_structured(json!({
+                "path": path,
+                "rev": rev,
+                "start_line": start,
+                "end_line": lines.last().map(|line| line.line),
+                "lines": lines,
+                "line_limit_reached": limit_reached,
+            }))
+            .truncated(clipped || capture.truncated))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// git_branch
+// ---------------------------------------------------------------------------
+
+/// Most branches `git_branch` lists.
+const MAX_BRANCHES: usize = 500;
+const BRANCH_CAPTURE_BYTES: usize = 512 * 1024;
+
+/// Reports the current branch and lists branches. Never creates, deletes or switches.
+pub struct GitBranch;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BranchArgs {
+    #[serde(default)]
+    all: bool,
+}
+
+/// One branch as reported by `git_branch`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct BranchEntry {
+    name: String,
+    remote: bool,
+    current: bool,
+    commit: String,
+    upstream: Option<String>,
+    /// Relation to the upstream, e.g. `ahead 2, behind 1` or `gone`.
+    tracking: Option<String>,
+    subject: String,
+}
+
+fn parse_branches(output: &str, current: Option<&str>) -> Vec<BranchEntry> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(6, FIELD);
+            let full_name = fields.next()?;
+            let name = fields.next()?.to_owned();
+            let commit = fields.next()?.to_owned();
+            let optional = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+            let upstream = optional(fields.next()?);
+            let tracking = optional(fields.next()?.trim_matches(['[', ']']));
+            let subject = fields.next()?.to_owned();
+            let remote = full_name.starts_with("refs/remotes/");
+            // `origin/HEAD` is a pointer to the remote's default branch, not a branch.
+            if remote && full_name.ends_with("/HEAD") {
+                return None;
+            }
+            let current = !remote && current == Some(name.as_str());
+            Some(BranchEntry { name, remote, current, commit, upstream, tracking, subject })
+        })
+        .collect()
+}
+
+#[async_trait]
+impl Tool for GitBranch {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "git_branch".into(),
+            description: "Report the current branch (or detached HEAD) and list local branches with their latest commit and upstream status; all=true adds remote-tracking branches. Read-only: it does not create, delete or switch branches.".into(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "all": { "type": "boolean", "default": false, "description": "Also list remote-tracking branches" }
+                }
+            }),
+        }
+    }
+
+    async fn execute(&self, value: Value, context: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let args: BranchArgs =
+            if value.is_null() { BranchArgs::default() } else { arguments(value, "git_branch")? };
+
+        // Fails outside a repository with Git's own explanation.
+        git_checked(context, &["rev-parse", "--git-dir"], 4096).await?;
+        // Succeeds on a branch (even one without commits); fails when HEAD is detached.
+        let symbolic =
+            git_capture(context, &["symbolic-ref", "--quiet", "--short", "HEAD"], 4096).await?;
+        let current = symbolic.success.then(|| symbolic.stdout.trim().to_owned());
+        let head =
+            git_capture(context, &["rev-parse", "--short", "--verify", "--quiet", "HEAD"], 4096)
+                .await?;
+        let head = head.success.then(|| head.stdout.trim().to_owned());
+
+        let mut git_args = vec![
+            "for-each-ref".to_owned(),
+            format!("--count={}", MAX_BRANCHES + 1),
+            "--format=%(refname)%1f%(refname:short)%1f%(objectname:short)%1f%(upstream:short)%1f%(upstream:track)%1f%(contents:subject)"
+                .to_owned(),
+            "refs/heads".to_owned(),
+        ];
+        if args.all {
+            git_args.push("refs/remotes".to_owned());
+        }
+        let capture = git_checked(context, &git_args, BRANCH_CAPTURE_BYTES).await?;
+        let mut branches = parse_branches(&capture.stdout, current.as_deref());
+        let more = branches.len() > MAX_BRANCHES || capture.truncated;
+        branches.truncate(MAX_BRANCHES);
+
+        let mut text = match (&current, &head) {
+            (Some(branch), Some(_)) => format!("On branch {branch}"),
+            (Some(branch), None) => format!("On branch {branch} (no commits yet)"),
+            (None, Some(head)) => format!("HEAD detached at {head}"),
+            (None, None) => "HEAD is not on a branch".to_owned(),
+        };
+        for branch in &branches {
+            let marker = if branch.current { '*' } else { ' ' };
+            text.push_str(&format!("\n{marker} {} {}", branch.name, branch.commit));
+            match (&branch.upstream, &branch.tracking) {
+                (Some(upstream), Some(tracking)) => {
+                    text.push_str(&format!(" [{upstream}: {tracking}]"))
+                }
+                (Some(upstream), None) => text.push_str(&format!(" [{upstream}]")),
+                (None, _) => {}
+            }
+            text.push_str(&format!(" {}", branch.subject));
+        }
+        if more {
+            text.push_str(&format!("\n[more than {MAX_BRANCHES} branches; list truncated]"));
+        }
+        let (text, clipped) = truncate_utf8(&text, context.max_output_bytes);
+        Ok(ToolOutput::text(text)
+            .with_structured(json!({
+                "current": current,
+                "detached": current.is_none(),
+                "head": head,
+                "branches": branches,
+            }))
+            .truncated(clipped || more))
     }
 }
 
@@ -548,5 +855,228 @@ mod tests {
         assert!(error.to_string().contains("git show failed"), "{error}");
         let error = GitShow.execute(json!({"path": "../x"}), &context).await.unwrap_err();
         assert!(matches!(error, ToolError::OutsideWorkspace(_)));
+    }
+
+    #[tokio::test]
+    async fn blame_annotates_lines_with_commit_metadata() {
+        let repository = repository();
+        let first = commit(repository.path(), "src/a.txt", "one\ntwo\nthree\n", "add file");
+        let second = commit(repository.path(), "src/a.txt", "one\nTWO\nthree\n", "shout two");
+        let output =
+            GitBlame.execute(json!({"path": "src/a.txt"}), &context(&repository)).await.unwrap();
+        let lines = output.output.lines().collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                format!("{} Harness Tests 2024-03-01 1| one", &first[..8]),
+                format!("{} Harness Tests 2024-03-01 2| TWO", &second[..8]),
+                format!("{} Harness Tests 2024-03-01 3| three", &first[..8]),
+            ]
+        );
+        let line = &output.structured["lines"][1];
+        assert_eq!(line["line"], 2);
+        assert_eq!(line["commit"], second);
+        assert_eq!(line["author"], "Harness Tests");
+        assert_eq!(line["author_email"], "harness@example.invalid");
+        assert_eq!(line["date"], "2024-03-01T10:00:00Z");
+        assert_eq!(line["summary"], "shout two");
+        assert_eq!(line["content"], "TWO");
+        assert_eq!(output.structured["end_line"], 3);
+        assert_eq!(output.structured["line_limit_reached"], false);
+    }
+
+    #[tokio::test]
+    async fn blame_respects_line_ranges_revisions_and_uncommitted_changes() {
+        let repository = repository();
+        let content = (1..=20).map(|n| format!("line {n}\n")).collect::<String>();
+        let first = commit(repository.path(), "a.txt", &content, "twenty lines");
+        commit(repository.path(), "a.txt", &content.replace("line 5\n", "LINE 5\n"), "edit five");
+        let context = context(&repository);
+
+        let range = GitBlame
+            .execute(json!({"path": "a.txt", "start_line": 4, "end_line": 6}), &context)
+            .await
+            .unwrap();
+        let numbers = range.structured["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line["line"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(numbers, [4, 5, 6]);
+        assert!(range.output.lines().nth(1).unwrap().ends_with("5| LINE 5"));
+
+        // An open-ended range is clamped to the end of the file.
+        let tail =
+            GitBlame.execute(json!({"path": "a.txt", "start_line": 19}), &context).await.unwrap();
+        assert_eq!(tail.structured["lines"].as_array().unwrap().len(), 2);
+
+        let old = GitBlame
+            .execute(
+                json!({"path": "a.txt", "start_line": 5, "end_line": 5, "rev": "HEAD~1"}),
+                &context,
+            )
+            .await
+            .unwrap();
+        assert_eq!(old.structured["lines"][0]["content"], "line 5");
+        assert_eq!(old.structured["lines"][0]["commit"], first);
+
+        write(repository.path(), "a.txt", &content.replace("line 1\n", "dirty\n"));
+        let dirty =
+            GitBlame.execute(json!({"path": "a.txt", "end_line": 1}), &context).await.unwrap();
+        assert_eq!(dirty.structured["lines"][0]["commit"], "0".repeat(40));
+        assert_eq!(dirty.structured["lines"][0]["content"], "dirty");
+    }
+
+    #[tokio::test]
+    async fn blame_caps_the_number_of_lines() {
+        let repository = repository();
+        let content = (1..=MAX_BLAME_LINES + 20).map(|n| format!("{n}\n")).collect::<String>();
+        commit(repository.path(), "big.txt", &content, "big");
+        let context = context(&repository);
+        let output = GitBlame.execute(json!({"path": "big.txt"}), &context).await.unwrap();
+        assert_eq!(output.structured["lines"].as_array().unwrap().len(), MAX_BLAME_LINES);
+        assert_eq!(output.structured["line_limit_reached"], true);
+        assert!(output.output.ends_with("[showing 500 lines; continue with start_line=501]"));
+
+        let rest = GitBlame
+            .execute(json!({"path": "big.txt", "start_line": 501}), &context)
+            .await
+            .unwrap();
+        assert_eq!(rest.structured["lines"].as_array().unwrap().len(), 20);
+        assert_eq!(rest.structured["line_limit_reached"], false);
+    }
+
+    #[tokio::test]
+    async fn blame_rejects_bad_ranges_paths_and_revisions() {
+        let repository = repository();
+        commit(repository.path(), "a.txt", "one\n", "add");
+        let context = context(&repository);
+        for (arguments, expected) in [
+            (json!({"path": "a.txt", "start_line": 0}), "at least 1"),
+            (json!({"path": "a.txt", "start_line": 5, "end_line": 4}), "before start_line"),
+            (json!({"path": "a.txt", "start_line": 1, "end_line": 501}), "at most 500 lines"),
+            (json!({"path": "a.txt", "rev": "--contents=/etc/passwd"}), "must not start with '-'"),
+            (json!({"path": ""}), "not the workspace root"),
+            (json!({}), "missing field"),
+            (json!({"path": "a.txt", "porcelain": true}), "unknown field"),
+        ] {
+            let message = invalid(&GitBlame.execute(arguments, &context).await.unwrap_err());
+            assert!(message.contains(expected), "{message}");
+        }
+        let error = GitBlame.execute(json!({"path": "../a.txt"}), &context).await.unwrap_err();
+        assert!(matches!(error, ToolError::OutsideWorkspace(_)));
+        for (arguments, expected) in [
+            (json!({"path": "missing.txt"}), "git blame failed"),
+            (json!({"path": "a.txt", "start_line": 9}), "has only 1 line"),
+            (json!({"path": "--help"}), "git blame failed"),
+        ] {
+            let error = GitBlame.execute(arguments, &context).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn blame_parser_drops_incomplete_records() {
+        let hash = "a".repeat(40);
+        let complete = format!(
+            "{hash} 1 1 1\nauthor A\nauthor-mail <a@x>\nauthor-time 0\nsummary s\nfilename f\n\tcontent\n"
+        );
+        let truncated = format!("{complete}{hash} 2 2\nauthor B\n");
+        let parsed = parse_blame(&truncated);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].author_email, "a@x");
+        assert_eq!(parsed[0].date.as_deref(), Some("1970-01-01T00:00:00Z"));
+        assert_eq!(parse_blame("garbage\n\tnot a record\n"), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn branch_reports_current_and_lists_local_branches() {
+        let repository = repository();
+        let head = commit(repository.path(), "a.txt", "1\n", "first");
+        git(repository.path(), &["branch", "feature/login"]);
+        git(repository.path(), &["checkout", "--quiet", "-b", "work"]);
+        let tip = commit(repository.path(), "a.txt", "2\n", "work in progress");
+
+        let output = GitBranch.execute(Value::Null, &context(&repository)).await.unwrap();
+        assert_eq!(
+            output.output,
+            format!(
+                "On branch work\n  feature/login {} first\n  main {} first\n* work {} work in progress",
+                &head[..7],
+                &head[..7],
+                &tip[..7]
+            )
+        );
+        assert_eq!(output.structured["current"], "work");
+        assert_eq!(output.structured["detached"], false);
+        assert_eq!(output.structured["head"], tip[..7]);
+        let branches = output.structured["branches"].as_array().unwrap();
+        assert_eq!(branches.len(), 3);
+        assert_eq!(
+            branches[2],
+            json!({
+                "name": "work", "remote": false, "current": true, "commit": tip[..7],
+                "upstream": null, "tracking": null, "subject": "work in progress"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_handles_detached_and_unborn_heads() {
+        let unborn = repository();
+        let output = GitBranch.execute(json!({}), &context(&unborn)).await.unwrap();
+        assert_eq!(output.output, "On branch main (no commits yet)");
+        assert_eq!(output.structured["current"], "main");
+        assert_eq!(output.structured["head"], Value::Null);
+        assert_eq!(output.structured["branches"], json!([]));
+
+        let repository = repository();
+        let first = commit(repository.path(), "a.txt", "1\n", "first");
+        commit(repository.path(), "a.txt", "2\n", "second");
+        git(repository.path(), &["checkout", "--quiet", "--detach", &first]);
+        let output = GitBranch.execute(json!({}), &context(&repository)).await.unwrap();
+        assert!(output.output.starts_with(&format!("HEAD detached at {}", &first[..7])));
+        assert_eq!(output.structured["current"], Value::Null);
+        assert_eq!(output.structured["detached"], true);
+        assert!(output.output.contains("\n  main "));
+    }
+
+    #[tokio::test]
+    async fn branch_shows_upstream_tracking_and_remote_branches() {
+        let origin = repository();
+        commit(origin.path(), "a.txt", "1\n", "first");
+        let clone = tempfile::tempdir().unwrap();
+        git(clone.path(), &["clone", "--quiet", origin.path().to_str().unwrap(), "."]);
+        git(clone.path(), &["config", "user.name", "Harness Tests"]);
+        git(clone.path(), &["config", "user.email", "harness@example.invalid"]);
+        git(clone.path(), &["config", "commit.gpgsign", "false"]);
+        commit(clone.path(), "a.txt", "2\n", "local only");
+        let context = context(&clone);
+
+        let local = GitBranch.execute(json!({}), &context).await.unwrap();
+        assert!(local.output.contains("* main "), "{}", local.output);
+        assert!(local.output.contains("[origin/main: ahead 1] local only"), "{}", local.output);
+        assert_eq!(local.structured["branches"][0]["upstream"], "origin/main");
+        assert_eq!(local.structured["branches"][0]["tracking"], "ahead 1");
+        assert_eq!(local.structured["branches"].as_array().unwrap().len(), 1);
+
+        let all = GitBranch.execute(json!({"all": true}), &context).await.unwrap();
+        let names = all.structured["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|branch| (branch["name"].as_str().unwrap().to_owned(), branch["remote"] == true))
+            .collect::<Vec<_>>();
+        assert_eq!(names, [("main".to_owned(), false), ("origin/main".to_owned(), true)]);
+    }
+
+    #[tokio::test]
+    async fn branch_fails_clearly_outside_a_repository_and_rejects_unknown_arguments() {
+        let plain = tempfile::tempdir().unwrap();
+        let context = context(&plain);
+        let error = GitBranch.execute(json!({}), &context).await.unwrap_err();
+        assert!(error.to_string().contains("not a git repository"), "{error}");
+        invalid(&GitBranch.execute(json!({"delete": "main"}), &context).await.unwrap_err());
     }
 }
