@@ -9,5 +9,6 @@
 #![forbid(unsafe_code)]
 
 mod diagnostic;
+mod fsutil;
 
 pub use diagnostic::{Diagnostic, Scope, Severity};

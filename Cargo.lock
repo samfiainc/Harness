@@ -893,6 +893,7 @@ name = "harness-ext"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tempfile",
 ]
 
 [[package]]
