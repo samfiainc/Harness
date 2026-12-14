@@ -230,12 +230,14 @@ mod tests {
         fs::create_dir(temp.path().join("src")).await.unwrap();
         fs::write(temp.path().join("src/main.rs"), "").await.unwrap();
         fs::write(temp.path().join("src/other.rs"), "").await.unwrap();
+        fs::write(temp.path().join("src/third.rs"), "").await.unwrap();
+        fs::write(temp.path().join("src/zfourth.rs"), "").await.unwrap();
         let mut context = context(temp.path());
-        context.max_output_bytes = 24;
+        context.max_output_bytes = 38;
 
         let output = DirectoryTree.execute(json!({"path": "src"}), &context).await.unwrap();
-        assert!(output.output.starts_with("src/\n  main.rs"));
-        assert!(output.truncated);
+        assert!(output.output.starts_with("src/\n  main.rs"), "output: {:?}", output.output);
+        assert!(output.truncated, "output: {:?}", output.output);
 
         let error =
             DirectoryTree.execute(json!({"path": "src/main.rs"}), &context).await.unwrap_err();

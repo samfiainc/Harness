@@ -2,18 +2,18 @@
 
 #![forbid(unsafe_code)]
 
-mod checkpoint;
-mod background;
 mod apply_patch;
-mod diff;
 mod artifacts;
+mod background;
+mod checkpoint;
+mod diff;
 mod edit_file;
 mod error;
 mod file_index;
 mod file_ops;
 mod fs;
-mod instructions;
 mod git;
+mod instructions;
 mod list_files;
 mod process_policy;
 mod read_file;
@@ -21,10 +21,10 @@ mod read_files;
 mod redact;
 mod registry;
 mod repo_map;
+pub mod repo_map_cpp;
 pub mod repo_map_go;
 pub mod repo_map_java;
 mod repo_map_ruby;
-pub mod repo_map_cpp;
 mod run_command;
 mod search;
 mod tool;
@@ -32,23 +32,23 @@ mod tree;
 mod workspace;
 mod write_file;
 
-pub use checkpoint::{Checkpoint, CheckpointSummary, RestoreReport};
+pub use apply_patch::ApplyPatch;
+pub use artifacts::{ArtifactError, ArtifactRef, ArtifactStore, DEFAULT_MAX_ARTIFACT_BYTES};
 pub use background::{
     BackgroundProcessError, BackgroundProcessId, BackgroundProcessRegistry,
     BackgroundProcessSnapshot, BackgroundProcessStatus,
 };
-pub use apply_patch::ApplyPatch;
+pub use checkpoint::{Checkpoint, CheckpointSummary, RestoreReport};
 pub use diff::unified_diff;
-pub use artifacts::{ArtifactError, ArtifactRef, ArtifactStore, DEFAULT_MAX_ARTIFACT_BYTES};
 pub use edit_file::EditFile;
 pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
+pub use file_ops::{DeleteFile, MoveFile};
+pub use git::{GitDiff, GitStatus};
 pub use instructions::{
     InstructionFile, MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_FILES,
     MAX_INSTRUCTION_TOTAL_BYTES, RepositoryInstructions, discover_instructions,
 };
-pub use git::{GitDiff, GitStatus};
-pub use file_ops::{DeleteFile, MoveFile};
 pub use list_files::ListFiles;
 pub use process_policy::{
     DangerousOption, ProcessPolicy, ProcessPolicyError, find_dangerous_option,

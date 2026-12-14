@@ -7,15 +7,15 @@ mod approval;
 mod error;
 mod export;
 mod file_store;
-mod journal;
-mod isolation;
 mod fork;
+mod isolation;
+mod journal;
 mod memory_store;
-mod scheduler;
+mod migration;
+mod policy;
 mod recovery;
 mod replay;
-mod policy;
-mod migration;
+mod scheduler;
 mod store;
 mod verify;
 
@@ -31,28 +31,32 @@ pub use export::{
     export_markdown,
 };
 pub use file_store::FileSessionStore;
-pub use journal::{JournalIssue, JournalRead, read_journal};
+pub use fork::{ForkedSession, fork_session};
 pub use isolation::{
     BaseRevision, IntegrationPlan, IsolationError, OwnedPath, WorktreePlan, WriterSpec,
     create_writer_worktree, plan_git_integration,
 };
-pub use fork::{ForkedSession, fork_session};
+pub use journal::{JournalIssue, JournalRead, read_journal};
 pub use memory_store::MemoryStore;
-pub use scheduler::{
-    AttemptId, FailurePolicy, GraphError, SchedulerLimits, SchedulerReport, TaskContext,
-    TaskFailure, TaskId, TaskOutcome, TaskScheduler, TaskSpec,
-pub use recovery::{
-    PendingApproval, RECOVERY_MARKER_VERSION, RecoveryAction, RecoveryError, RecoveryMarker,
-    RecoveryMarkerStore, RecoveryPlan,
-pub use replay::{
-    InterruptionKind, RecoveredStream, Recovery, Replay, ReplayError, ReplayWarning, replay,
-    replay_json,
-pub use policy::{
-    ArgvMatcher, CommandEffect, EffectMatcher, EffectRequest, NetworkEffect, NetworkMatcher,
-    PathAccess, PathEffect, PathMatcher, Policy, PolicyDecision, PolicyError, PolicyRule,
 pub use migration::{
     CURRENT_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION, MigrationError, MigrationReport, VersionError,
     detect_schema_version, migrate_events_file, migrate_session_file,
+};
+pub use policy::{
+    ArgvMatcher, CommandEffect, EffectMatcher, EffectRequest, NetworkEffect, NetworkMatcher,
+    PathAccess, PathEffect, PathMatcher, Policy, PolicyDecision, PolicyError, PolicyRule,
+};
+pub use recovery::{
+    PendingApproval, RECOVERY_MARKER_VERSION, RecoveryAction, RecoveryError, RecoveryMarker,
+    RecoveryMarkerStore, RecoveryPlan,
+};
+pub use replay::{
+    InterruptionKind, RecoveredStream, Recovery, Replay, ReplayError, ReplayWarning, replay,
+    replay_json,
+};
+pub use scheduler::{
+    AttemptId, FailurePolicy, GraphError, SchedulerLimits, SchedulerReport, TaskContext,
+    TaskFailure, TaskId, TaskOutcome, TaskScheduler, TaskSpec,
 };
 pub use store::{SessionStore, SessionSummary, StoreError};
 pub use verify::{
