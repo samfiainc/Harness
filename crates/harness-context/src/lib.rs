@@ -9,6 +9,7 @@ mod budget;
 mod compact;
 mod cut;
 mod files;
+mod overflow;
 mod prune;
 mod render;
 mod summary;
@@ -31,6 +32,7 @@ pub use cut::{CutPoint, choose_cut};
 pub use files::{
     FileOp, FileOpKind, FileRecord, FileTracker, RestorationPlan, RestoreFile, file_ops,
 };
+pub use overflow::is_context_overflow;
 pub use prune::{PRUNED_PREFIX, PruneConfig, PruneReport, is_pruned, prune_tool_results};
 pub use summary::{
     ExistingSummary, SUMMARY_METADATA_KEY, SUMMARY_SECTIONS, SUMMARY_SYSTEM_PROMPT, SUMMARY_TAG,
