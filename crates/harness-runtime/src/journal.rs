@@ -138,7 +138,6 @@ fn scan(bytes: &[u8], check: SequenceCheck) -> JournalRead {
 
 /// What the end of a journal file looks like, without reading the whole file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the file store adopts this next"))]
 pub(crate) struct JournalTail {
     /// Byte length of the newline-terminated prefix.
     pub valid_len: u64,
@@ -149,7 +148,6 @@ pub(crate) struct JournalTail {
 
 /// The last newline-terminated record of a journal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the file store adopts this next"))]
 pub(crate) enum LastRecord {
     /// The journal holds no complete record.
     None,
@@ -160,20 +158,17 @@ pub(crate) enum LastRecord {
 }
 
 #[derive(Deserialize)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the file store adopts this next"))]
 struct SequenceOnly {
     sequence: u64,
 }
 
 /// The first backwards read; large enough to hold almost every final record.
-#[cfg_attr(not(test), expect(dead_code, reason = "the file store adopts this next"))]
 const TAIL_CHUNK: u64 = 64 * 1024;
 
 /// Finds the last complete record of a journal by reading backwards from its end.
 ///
 /// Memory use is bounded by the final record plus any torn bytes after it, not
 /// by the length of the journal.
-#[cfg_attr(not(test), expect(dead_code, reason = "the file store adopts this next"))]
 pub(crate) fn inspect_tail<R: Read + Seek>(reader: &mut R) -> io::Result<JournalTail> {
     let len = reader.seek(SeekFrom::End(0))?;
     let mut start = len;

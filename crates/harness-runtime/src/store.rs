@@ -5,6 +5,8 @@ use chrono::{DateTime, Utc};
 use harness_core::{Event, Session, SessionId, SessionStatus};
 use thiserror::Error;
 
+use crate::JournalIssue;
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("session not found: {0}")]
@@ -17,6 +19,10 @@ pub enum StoreError {
         #[source]
         source: std::io::Error,
     },
+    /// The event log holds a record that an interrupted append cannot explain.
+    /// Nothing is appended to such a log; `issue` locates the damaged record.
+    #[error("event log {path} of session {session} is damaged: {issue}")]
+    CorruptJournal { session: SessionId, path: PathBuf, issue: JournalIssue },
     #[error("storage serialization failed: {0}")]
     Serialization(#[from] serde_json::Error),
     #[error("storage task failed: {0}")]

@@ -37,7 +37,7 @@ pub use export::{
     NoRedaction, SecretRedactor, TRANSCRIPT_SCHEMA_VERSION, TranscriptExport, export_json,
     export_markdown,
 };
-pub use file_store::FileSessionStore;
+pub use file_store::{FileSessionStore, FileStoreOptions};
 pub use fork::{ForkedSession, fork_session};
 pub use hooks::{PromptGate, RunHooks, ToolGate};
 pub use isolation::{
