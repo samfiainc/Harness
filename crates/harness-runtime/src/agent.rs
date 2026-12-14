@@ -262,7 +262,10 @@ impl Agent {
             }
             _ => {}
         }
-        self.store.save(session).await?;
+        // Deltas do not alter the snapshot; the message that follows persists it.
+        if !event.kind.is_transient() {
+            self.store.save(session).await?;
+        }
         let _ = self.events.send(event.clone());
         Ok(event)
     }
