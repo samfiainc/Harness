@@ -13,11 +13,21 @@ mod artifact;
 mod command;
 mod error;
 mod fs;
+mod harbor;
 mod manifest;
 mod verifier;
 
 pub use artifact::{Attempt, AttemptPhase, AttemptRecord, AttemptStore, ResumeClassification};
 pub use command::CommandPlan;
 pub use error::EvalError;
-pub use manifest::{TaskManifest, TerminalBenchTask, load_tasks};
+pub use harbor::{
+    DEFAULT_VERIFIER_TIMEOUT_SEC, FALLBACK_AGENT_TIMEOUT_SEC, HARBOR_CONFIG_FILE,
+    HARBOR_INSTRUCTION_FILE, HARBOR_SOLUTION_SCRIPT, HARBOR_TEST_SCRIPT, HarborConfig,
+    HarborEnvironment, HarborSection, HarborTask, HarborTaskInfo, REWARD_JSON_FILE,
+    REWARD_TEXT_FILE, Reward, load_harbor_tasks,
+};
+pub use manifest::{
+    DEFAULT_MAX_AGENT_TIMEOUT_SEC, DEFAULT_MAX_TEST_TIMEOUT_SEC, TaskManifest, TerminalBenchTask,
+    load_tasks,
+};
 pub use verifier::{CapturedOutput, VerifierOutcome, VerifierResult};
