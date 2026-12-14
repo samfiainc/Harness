@@ -228,7 +228,10 @@ impl RunHooks for ChainedHooks {
         cancellation: &CancellationToken,
     ) -> Option<String> {
         for hooks in &self.0 {
-            if let Some(feedback) = hooks.on_stop(session, continuing, cancellation).await {
+            // The agent ignores blank feedback, so it must not end the search.
+            if let Some(feedback) = hooks.on_stop(session, continuing, cancellation).await
+                && !feedback.trim().is_empty()
+            {
                 return Some(feedback);
             }
         }
@@ -312,6 +315,22 @@ mod tests {
             blocked.before_tool(session, &call, &cancellation).await,
             ToolGate::Block("no".into())
         );
+    }
+
+    #[tokio::test]
+    async fn blank_stop_feedback_does_not_hide_a_later_hooks_feedback() {
+        let hook = |stop| -> Arc<dyn RunHooks> {
+            Arc::new(Fixed {
+                tool: "edit",
+                gate: ToolGate::Proceed,
+                note: None,
+                prompt: PromptGate::Proceed,
+                stop,
+            })
+        };
+        let chain = ChainedHooks(vec![hook(Some("  \n")), hook(Some("tests fail")), hook(None)]);
+        let feedback = chain.on_stop(SessionId::new(), false, &CancellationToken::new()).await;
+        assert_eq!(feedback.as_deref(), Some("tests fail"));
     }
 
     #[tokio::test]
