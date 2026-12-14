@@ -66,9 +66,17 @@ case "$archive_kind" in
             "$binary_name" README.md LICENSE-APACHE LICENSE-MIT
         ;;
     zip)
-        # GitHub Windows runners provide bsdtar, which creates zip archives with -a.
-        tar -a -cf "$archive_path" -C "$staging_dir" \
-            "$binary_name" README.md LICENSE-APACHE LICENSE-MIT
+        command -v python3 >/dev/null 2>&1 || fail "python3 is required to create Windows archives"
+        python3 - "$archive_path" "$staging_dir" "$binary_name" <<'PY'
+import sys
+import zipfile
+from pathlib import Path
+
+archive_path, staging_dir, binary_name = sys.argv[1:]
+with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    for name in (binary_name, "README.md", "LICENSE-APACHE", "LICENSE-MIT"):
+        archive.write(Path(staging_dir) / name, arcname=name)
+PY
         ;;
 esac
 

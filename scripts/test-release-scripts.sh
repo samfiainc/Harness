@@ -75,7 +75,13 @@ fi
 windows_dir="$work_dir/windows"
 windows_archive="$("$root_dir/scripts/package-release.sh" \
     "$version" x86_64-pc-windows-msvc "$fake_binary" "$windows_dir")"
-tar -tf "$windows_archive" | grep -qx 'harness.exe' || fail "Windows archive omitted harness.exe"
+python3 - "$windows_archive" <<'PY'
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    assert archive.namelist() == ["harness.exe", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]
+PY
 
 if "$root_dir/scripts/package-release.sh" "not-a-version" "$target" \
     "$fake_binary" "$work_dir/invalid" >/dev/null 2>&1; then
