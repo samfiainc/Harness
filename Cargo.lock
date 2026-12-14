@@ -866,6 +866,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-context"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "criterion",
+ "fastrand",
+ "futures",
+ "harness-core",
+ "harness-provider",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "harness-core"
 version = "0.1.0"
 dependencies = [

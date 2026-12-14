@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/harness",
+    "crates/harness-context",
     "crates/harness-core",
     "crates/harness-mcp",
     "crates/harness-eval",

@@ -1,0 +1,31 @@
+[package]
+name = "harness-context"
+description = "Context-window management for Harness: token estimation, pruning, and compaction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+harness-provider = { path = "../harness-provider" }
+futures.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+fastrand.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+criterion = "0.5"
+
+[[bench]]
+name = "context"
+harness = false
