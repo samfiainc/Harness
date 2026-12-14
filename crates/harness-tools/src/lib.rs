@@ -5,6 +5,7 @@
 mod apply_patch;
 mod artifacts;
 mod background;
+mod background_tools;
 mod checkpoint;
 mod diff;
 mod edit_file;
@@ -15,6 +16,8 @@ mod fs;
 mod fuzzy;
 mod git;
 mod glob;
+mod git_tools;
+mod html_text;
 mod instructions;
 mod list_files;
 mod multi_edit;
@@ -30,17 +33,24 @@ pub mod repo_map_java;
 mod repo_map_ruby;
 mod run_command;
 mod search;
+mod shell;
+mod todo;
 mod tool;
 mod tree;
 pub mod truncate;
+mod web_fetch;
 mod workspace;
 mod write_file;
 
 pub use apply_patch::ApplyPatch;
 pub use artifacts::{ArtifactError, ArtifactRef, ArtifactStore, DEFAULT_MAX_ARTIFACT_BYTES};
 pub use background::{
-    BackgroundProcessError, BackgroundProcessId, BackgroundProcessRegistry,
-    BackgroundProcessSnapshot, BackgroundProcessStatus,
+    BackgroundOutputChunk, BackgroundProcessError, BackgroundProcessId, BackgroundProcessInfo,
+    BackgroundProcessRegistry, BackgroundProcessSnapshot, BackgroundProcessStatus,
+    DEFAULT_MAX_RUNNING_PROCESSES,
+};
+pub use background_tools::{
+    BashBackground, BashKill, BashList, BashOutput, SessionToolState, session_tools,
 };
 pub use checkpoint::{Checkpoint, CheckpointSummary, RestoreReport};
 pub use diff::{DiffStats, compact_diff, diff_stats, unified_diff};
@@ -50,6 +60,8 @@ pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFinge
 pub use file_ops::{DeleteFile, MoveFile};
 pub use git::{GitDiff, GitStatus};
 pub use glob::Glob;
+pub use git_tools::{GitBlame, GitBranch, GitCommit, GitLog, GitShow};
+pub use html_text::{HtmlText, html_to_text, html_to_text_with};
 pub use instructions::{
     InstructionFile, MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_FILES,
     MAX_INSTRUCTION_TOTAL_BYTES, RepositoryInstructions, discover_instructions,
@@ -57,8 +69,8 @@ pub use instructions::{
 pub use list_files::ListFiles;
 pub use multi_edit::MultiEdit;
 pub use process_policy::{
-    DangerousOption, ProcessPolicy, ProcessPolicyError, find_dangerous_option,
-    validate_working_directory,
+    CommandClassification, CommandRisk, DangerousOption, ProcessPolicy, ProcessPolicyError,
+    classify_argv, classify_command, find_dangerous_option, validate_working_directory,
 };
 pub use read_file::ReadFile;
 pub use read_files::ReadFiles;
@@ -68,13 +80,26 @@ pub use repo_map::RepositoryMap;
 pub use repo_map_ruby::{RubySymbol, extract_ruby_symbols};
 pub use run_command::RunCommand;
 pub use search::SearchContent;
+pub use shell::{Bash, EnvPolicy, ShellConfig, is_sensitive_env_name};
+pub use todo::{
+    MAX_TODO_CONTENT_BYTES, MAX_TODO_ID_BYTES, MAX_TODO_ITEMS, TodoCounts, TodoError, TodoItem,
+    TodoList, TodoPriority, TodoRead, TodoStatus, TodoWrite, render_todos, todo_counts,
+};
 pub use tool::{SharedTool, Tool, ToolContext, ToolOutput};
 pub use tree::DirectoryTree;
 pub use truncate::{Truncated, truncate_head, truncate_line, truncate_middle};
+pub use web_fetch::{
+    AddressClass, BlockedAddress, DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_REDIRECTS, WebFetch,
+    classify_address,
+};
 pub use workspace::Workspace;
 pub use write_file::WriteFile;
 
-/// Construct a registry with non-process standard coding tools.
+/// Construct a registry with the standard coding tools.
+///
+/// Tools that keep per-session state (background processes, the todo list) get a fresh
+/// [`SessionToolState`]. To share or inspect that state, build the registry yourself and
+/// register [`session_tools`] with your own state.
 pub fn standard_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     registry.register(ApplyPatch).expect("apply_patch registration");
@@ -88,12 +113,22 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(DeleteFile).expect("delete_file registration");
     registry.register(MoveFile).expect("move_file registration");
     registry.register(RunCommand).expect("run_command registration");
+    registry.register(Bash::default()).expect("bash registration");
     registry.register(SearchContent).expect("search_content registration");
     registry.register(Glob).expect("glob registration");
     registry.register(RepositoryMap).expect("repository_map registration");
     registry.register(GitStatus).expect("git_status registration");
     registry.register(GitDiff).expect("git_diff registration");
     classify_standard_tools(&mut registry);
+    registry.register(GitLog).expect("git_log registration");
+    registry.register(GitShow).expect("git_show registration");
+    registry.register(GitBlame).expect("git_blame registration");
+    registry.register(GitBranch).expect("git_branch registration");
+    registry.register(GitCommit).expect("git_commit registration");
+    registry.register(WebFetch::new()).expect("web_fetch registration");
+    for tool in session_tools(SessionToolState::default()) {
+        registry.register_shared(tool).expect("session tool registration");
+    }
     registry
 }
 

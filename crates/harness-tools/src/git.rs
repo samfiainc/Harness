@@ -1,15 +1,17 @@
-use std::process::Stdio;
+use std::ffi::OsStr;
 
 use async_trait::async_trait;
 use harness_core::ToolSpec;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
-};
+use tokio::process::Command;
 
-use crate::{Tool, ToolContext, ToolError, ToolOutput, fs::truncate_utf8, tool::arguments};
+use crate::{
+    Tool, ToolContext, ToolError, ToolOutput,
+    fs::truncate_utf8,
+    shell::{Capture, DEFAULT_KILL_GRACE, EnvPolicy, ProcessLimits, plan_timeout, run_process},
+    tool::arguments,
+};
 
 pub struct GitStatus;
 pub struct GitDiff;
@@ -41,12 +43,6 @@ impl DiffMode {
             Self::Unstaged => "unstaged",
         }
     }
-}
-
-#[derive(Debug)]
-struct Captured {
-    bytes: Vec<u8>,
-    truncated: bool,
 }
 
 #[async_trait]
@@ -123,21 +119,51 @@ impl Tool for GitDiff {
     }
 }
 
-fn workspace_path(context: &ToolContext, path: Option<&str>) -> Result<Option<String>, ToolError> {
+/// Resolve an optional model-supplied path to a workspace-relative pathspec.
+///
+/// `None` means the workspace root.
+pub(crate) fn workspace_path(
+    context: &ToolContext,
+    path: Option<&str>,
+) -> Result<Option<String>, ToolError> {
     let resolved = context.workspace.resolve(path.unwrap_or(""))?;
     let path = context.workspace.display_path(&resolved);
     Ok((!path.is_empty()).then_some(path))
 }
 
-async fn run_git(
-    context: &ToolContext,
-    args: &[&str],
-    path: Option<&str>,
-) -> Result<ToolOutput, ToolError> {
-    if context.cancellation.is_cancelled() {
-        return Err(ToolError::Cancelled);
-    }
+/// How much of a failed command's standard error is retained.
+const STDERR_BUDGET: usize = 8 * 1024;
 
+/// The result of one Git invocation.
+#[derive(Debug)]
+pub(crate) struct GitCapture {
+    pub(crate) success: bool,
+    /// Standard output up to the capture limit, never containing an elision marker.
+    pub(crate) stdout: String,
+    /// Whether standard output exceeded the capture limit.
+    pub(crate) truncated: bool,
+    pub(crate) stderr: String,
+}
+
+impl GitCapture {
+    /// The most useful explanation of a failure: standard error, else standard output.
+    pub(crate) fn failure_detail(&self) -> String {
+        let stderr = self.stderr.trim();
+        let detail = if stderr.is_empty() { self.stdout.trim() } else { stderr };
+        if detail.is_empty() { "git exited with an error".to_owned() } else { detail.to_owned() }
+    }
+}
+
+/// Run Git in the workspace root with a hardened configuration and bounded capture.
+///
+/// Never prompts, pages or colourizes; ignores repository-location overrides from the
+/// environment; credentials are scrubbed from the environment as for every other process.
+/// A non-zero exit is reported through [`GitCapture::success`], not as an error.
+pub(crate) async fn git_capture<S: AsRef<OsStr>>(
+    context: &ToolContext,
+    args: &[S],
+    capture_limit: usize,
+) -> Result<GitCapture, ToolError> {
     let mut command = Command::new("git");
     command
         .args([
@@ -148,86 +174,74 @@ async fn run_git(
             "color.ui=false",
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "log.showSignature=false",
         ])
         .args(args)
-        // Always confine discovery to the selected workspace subtree, including
-        // when the workspace itself is a subdirectory of a larger repository.
-        .arg("--")
-        .arg(path.unwrap_or("."))
-        .current_dir(context.workspace.root())
+        .current_dir(context.workspace.root());
+    EnvPolicy::default().apply(&mut command, context.workspace.root());
+    command
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_EDITOR", "true")
         .env("LC_ALL", "C")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|error| ToolError::io("git", error))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| ToolError::Denied("failed to capture git stdout".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| ToolError::Denied("failed to capture git stderr".into()))?;
-    let capture_limit = context.max_output_bytes.saturating_add(1);
-    let stdout_task = tokio::spawn(capture_limited(stdout, capture_limit));
-    let stderr_task = tokio::spawn(capture_limited(stderr, capture_limit));
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
 
-    let status = tokio::select! {
-        biased;
-        () = context.cancellation.cancelled() => {
-            child.kill().await.map_err(|error| ToolError::io("git", error))?;
-            return Err(ToolError::Cancelled);
-        }
-        status = child.wait() => status.map_err(|error| ToolError::io("git", error))?,
+    let (timeout, kill_grace) = plan_timeout(None, context.timeout, DEFAULT_KILL_GRACE);
+    let limits = ProcessLimits {
+        timeout,
+        kill_grace,
+        stdout: (capture_limit, 0),
+        stderr: (STDERR_BUDGET / 2, STDERR_BUDGET / 2),
     };
-    let stdout = stdout_task
-        .await
-        .map_err(|error| ToolError::Denied(format!("git stdout capture failed: {error}")))?
-        .map_err(|error| ToolError::io("git stdout", error))?;
-    let stderr = stderr_task
-        .await
-        .map_err(|error| ToolError::Denied(format!("git stderr capture failed: {error}")))?
-        .map_err(|error| ToolError::io("git stderr", error))?;
-
-    if !status.success() {
-        let detail = String::from_utf8_lossy(&stderr.bytes);
-        let detail = detail.trim();
-        let detail =
-            if detail.is_empty() { format!("git exited with {status}") } else { detail.to_owned() };
-        let (detail, _) = truncate_utf8(&detail, context.max_output_bytes);
-        return Err(ToolError::Denied(format!("git {} failed: {detail}", args[0])));
+    let outcome =
+        run_process(command, "git", Capture::Separate, limits, &context.cancellation).await?;
+    if outcome.timed_out {
+        return Err(ToolError::Timeout(timeout.as_secs()));
     }
-
-    let text = String::from_utf8_lossy(&stdout.bytes);
-    let (output, output_truncated) = truncate_utf8(text.trim_end(), context.max_output_bytes);
-    Ok(ToolOutput::text(output).truncated(stdout.truncated || output_truncated))
+    Ok(GitCapture {
+        success: outcome.status.success(),
+        stdout: outcome.stdout.head().to_owned(),
+        truncated: outcome.stdout.truncated(),
+        stderr: outcome.stderr.text,
+    })
 }
 
-async fn capture_limited<R>(mut reader: R, limit: usize) -> std::io::Result<Captured>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut retained = Vec::with_capacity(limit.min(8192));
-    let mut truncated = false;
-    let mut buffer = [0_u8; 8192];
-    loop {
-        let read = reader.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        let remaining = limit.saturating_sub(retained.len());
-        retained.extend_from_slice(&buffer[..read.min(remaining)]);
-        truncated |= read > remaining;
+/// Like [`git_capture`], but a non-zero exit becomes an error naming the subcommand.
+pub(crate) async fn git_checked<S: AsRef<OsStr>>(
+    context: &ToolContext,
+    args: &[S],
+    capture_limit: usize,
+) -> Result<GitCapture, ToolError> {
+    let capture = git_capture(context, args, capture_limit).await?;
+    if capture.success {
+        return Ok(capture);
     }
-    Ok(Captured { bytes: retained, truncated })
+    let subcommand =
+        args.first().map_or_else(String::new, |arg| arg.as_ref().to_string_lossy().into_owned());
+    let (detail, _) = truncate_utf8(&capture.failure_detail(), context.max_output_bytes);
+    Err(ToolError::Denied(format!("git {subcommand} failed: {detail}")))
+}
+
+async fn run_git(
+    context: &ToolContext,
+    args: &[&str],
+    path: Option<&str>,
+) -> Result<ToolOutput, ToolError> {
+    // Always confine discovery to the selected workspace subtree, including when the
+    // workspace itself is a subdirectory of a larger repository.
+    let mut full = args.to_vec();
+    full.extend(["--", path.unwrap_or(".")]);
+    let capture = git_checked(context, &full, context.max_output_bytes.saturating_add(1)).await?;
+    let (output, output_truncated) =
+        truncate_utf8(capture.stdout.trim_end(), context.max_output_bytes);
+    Ok(ToolOutput::text(output).truncated(capture.truncated || output_truncated))
 }
 
 #[cfg(test)]

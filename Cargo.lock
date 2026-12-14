@@ -1086,6 +1086,7 @@ dependencies = [
  "harness-core",
  "ignore",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "similar",
