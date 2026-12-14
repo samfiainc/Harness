@@ -97,7 +97,7 @@ Pasted text is inserted as it is, line breaks included. Prompt history is kept a
 | `Enter` | Insert the selection. A command that takes no argument runs at once; one that takes an optional argument (`/model`, `/compact`, `/theme`) is inserted with a trailing space, and a second `Enter` runs it. |
 | `Esc` | Close the popup. |
 
-Because `Enter` accepts the highlighted match, typing something that is only a prefix of a command runs that command's completion: `/mode` `Enter` becomes `/model `.
+Because `Enter` accepts the highlighted match, typing something that is only a prefix of a command runs that command's completion: `/mo` `Enter` becomes the first match, `/model `. Type the whole name to pick `/mode`.
 
 ### Transcript
 
@@ -171,10 +171,16 @@ Type `/` to see them. `/help` lists commands and keys in an overlay; any key clo
 | `/new` | Start a new session in the same workspace. |
 | `/sessions`, `/resume` | Open the session picker. |
 | `/model` | Show the model: `ℹ model: mock`. |
+| `/mode [plan\|ask\|accept-edits\|auto]` | Show the permission mode, or switch to the named one. `Shift+Tab` cycles through them. |
+| `/status` | Model, mode, session, workspace, usage, and session approvals. |
+| `/permissions [clear]` | List the approvals remembered for this session, or forget them. |
+| `/tasks` | Collapse or expand the task-list panel the model keeps with `todo_write`. |
+| `/export [markdown\|json]` | Write the transcript to a file in the workspace. |
+| `/fork` | Copy the session and continue in the copy. |
 | `/diff` | Show uncommitted changes in the workspace (`git diff HEAD`) as a card. |
 | `/undo`, `/rewind` | Roll the files back to before the latest run: `ℹ rolled back 1 file: notes.txt`. Repeat to go back further. It never overwrites edits made after the run. |
 | `/cost`, `/usage` | Token usage, estimated cost when the catalog has a price for the model, and the context estimate. |
-| `/copy` | Copy the last response to the clipboard. |
+| `/copy [code]` | Copy the last response to the clipboard; with `code`, only its last fenced code block. |
 | `/theme [dark\|light\|no-color]` | Switch theme; with no argument, cycle. |
 | `/quit`, `/exit`, `/q` | Exit. |
 
@@ -199,11 +205,9 @@ Two commands appear in the popup and in `/help` and do nothing yet:
 
 That is the answer to `/model NAME` (switching model mid-session) and to `/compact`. To change model, quit and start again with `--model` and `--continue`. Compaction happens [automatically](sessions.md#long-sessions-pruning-and-compaction).
 
-### What the terminal UI does not have
+### Project commands
 
-- **No `/mode`.** The permission mode is fixed when the UI starts. To change it, quit and restart with `--mode` and `--continue`. (`harness chat` has `/mode`.)
-- **No custom slash commands.** Files in `.harness/commands/` work in `harness chat` only. Here they give `✗ unknown command /review — type /help to list commands`.
-- **No `/status`.** `/cost` and the status bar cover most of it; session approvals are not listed anywhere.
+Files in `.harness/commands/` (and the user command directory) appear in the popup and in `/help` next to the built-in commands. Typing `/review 42` expands the file with its arguments and sends the result as the prompt, exactly as `harness chat` does. A built-in command wins over a project command of the same name. See [extending](extending.md).
 
 ### Session picker
 
