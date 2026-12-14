@@ -46,6 +46,19 @@ pub enum EventKind {
     Checkpoint { label: String },
 }
 
+impl EventKind {
+    /// Whether this event only carries incremental stream output.
+    ///
+    /// Transient events never change the session snapshot: the complete
+    /// [`Message`](EventKind::Message) that follows supersedes them. Stores may
+    /// therefore persist them with relaxed durability, and runtimes may skip
+    /// re-writing the snapshot when one is emitted.
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        matches!(self, Self::TextDelta { .. } | Self::ReasoningDelta { .. })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishReason {
@@ -71,5 +84,14 @@ mod tests {
         assert_eq!(json["kind"]["data"]["message"], "careful");
         let decoded: Event = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.sequence, 7);
+    }
+
+    #[test]
+    fn only_stream_deltas_are_transient() {
+        let message_id = crate::MessageId::new();
+        assert!(EventKind::TextDelta { message_id, delta: "a".into() }.is_transient());
+        assert!(EventKind::ReasoningDelta { message_id, delta: "a".into() }.is_transient());
+        assert!(!EventKind::Message(Message::user("hi")).is_transient());
+        assert!(!EventKind::RunCancelled.is_transient());
     }
 }
