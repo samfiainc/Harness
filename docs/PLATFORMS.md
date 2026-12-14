@@ -38,7 +38,16 @@ cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warn
 cargo test   --target x86_64-pc-windows-gnu --workspace --no-run   # links the test binaries
 ```
 
-This proves that every `#[cfg(windows)]` and `#[cfg(not(unix))]` branch type-checks and links. It proves nothing about behaviour: no Windows binary has been executed.
+The release target is `x86_64-pc-windows-msvc`, for which there is no C compiler here. It is linted with the stand-in compiler described under Linux below:
+
+```sh
+rustup target add x86_64-pc-windows-msvc
+CC_x86_64_pc_windows_msvc="$PWD/scripts/typecheck-stub-cc.sh" \
+AR_x86_64_pc_windows_msvc="$PWD/scripts/typecheck-stub-cc.sh" \
+    cargo clippy --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings
+```
+
+Together these prove that every `#[cfg(windows)]` and `#[cfg(not(unix))]` branch type-checks for both Windows toolchains and links for the GNU one. It proves nothing about behaviour: no Windows binary has been executed.
 
 **Linux**: type-check and lint for `x86_64-unknown-linux-gnu`. There is no Linux C cross-compiler on the development machine, so the C-backed crates are given a stand-in compiler that only creates empty output files. That is enough for `cargo check` and `cargo clippy`, which never link, and for nothing else.
 
