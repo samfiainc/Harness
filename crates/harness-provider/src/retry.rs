@@ -211,6 +211,11 @@ fn sample_duration(lower: Duration, upper: Duration, jitter: f64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
     use super::*;
     use crate::ProviderErrorKind;
 
@@ -353,5 +358,242 @@ mod tests {
 
         result.unwrap();
         assert_eq!(started.elapsed(), BASE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_includes_attempt_time_and_backoff() {
+        let policy =
+            RetryPolicy::new(4, BASE, Duration::from_secs(1), Some(Duration::from_millis(150)));
+        let started = Instant::now();
+        let mut calls = 0;
+
+        let result = policy
+            .execute_with_jitter(
+                RetrySafety::Idempotent,
+                CancellationToken::new(),
+                |_| {
+                    calls += 1;
+                    async move {
+                        tokio::time::sleep(BASE).await;
+                        Err::<(), _>(error(ProviderErrorKind::Network))
+                    }
+                },
+                || 0.0,
+            )
+            .await;
+
+        assert_eq!(result.unwrap_err().kind, ProviderErrorKind::Network);
+        assert_eq!(calls, 1);
+        assert_eq!(started.elapsed(), BASE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_allows_only_retries_that_fit_before_it() {
+        let policy =
+            RetryPolicy::new(4, BASE, Duration::from_secs(1), Some(Duration::from_millis(150)));
+        let started = Instant::now();
+        let mut calls = 0;
+
+        let result = policy
+            .execute_with_jitter(
+                RetrySafety::Idempotent,
+                CancellationToken::new(),
+                |_| {
+                    calls += 1;
+                    async move { Err::<(), _>(error(ProviderErrorKind::Network)) }
+                },
+                || 0.0,
+            )
+            .await;
+
+        assert_eq!(result.unwrap_err().kind, ProviderErrorKind::Network);
+        assert_eq!(calls, 2);
+        assert_eq!(started.elapsed(), BASE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_overrides_a_late_retry_after() {
+        let policy =
+            RetryPolicy::new(3, BASE, Duration::from_secs(1), Some(Duration::from_secs(1)));
+        let started = Instant::now();
+        let mut calls = 0;
+
+        let result = policy
+            .execute_with_jitter(
+                RetrySafety::Idempotent,
+                CancellationToken::new(),
+                |_| {
+                    calls += 1;
+                    async move {
+                        Err::<(), _>(
+                            error(ProviderErrorKind::RateLimited)
+                                .with_retry_after(Duration::from_secs(5)),
+                        )
+                    }
+                },
+                || 0.0,
+            )
+            .await;
+
+        assert_eq!(result.unwrap_err().kind, ProviderErrorKind::RateLimited);
+        assert_eq!(calls, 1);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn context_overflow_is_not_retried() {
+        let policy = RetryPolicy::default();
+        let mut calls = 0;
+        let mut jitter_calls = 0;
+
+        let result = policy
+            .execute_with_jitter(
+                RetrySafety::Idempotent,
+                CancellationToken::new(),
+                |_| {
+                    calls += 1;
+                    async move {
+                        Err::<(), _>(ProviderError::new(
+                            ProviderErrorKind::InvalidRequest,
+                            "context window overflow: input exceeds the model context length",
+                        ))
+                    }
+                },
+                || {
+                    jitter_calls += 1;
+                    0.0
+                },
+            )
+            .await;
+
+        assert_eq!(result.unwrap_err().kind, ProviderErrorKind::InvalidRequest);
+        assert_eq!(calls, 1);
+        assert_eq!(jitter_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn non_idempotent_side_effects_are_not_retried() {
+        let policy = RetryPolicy::default();
+        let mut calls = 0;
+        let mut jitter_calls = 0;
+
+        let result = policy
+            .execute_with_jitter(
+                RetrySafety::NonIdempotent,
+                CancellationToken::new(),
+                |_| {
+                    calls += 1;
+                    async move { Err::<(), _>(error(ProviderErrorKind::Network)) }
+                },
+                || {
+                    jitter_calls += 1;
+                    0.0
+                },
+            )
+            .await;
+
+        assert_eq!(result.unwrap_err().kind, ProviderErrorKind::Network);
+        assert_eq!(calls, 1);
+        assert_eq!(jitter_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_operation_is_not_attempted() {
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let mut calls = 0;
+
+        let result = RetryPolicy::default()
+            .execute_with_jitter(
+                RetrySafety::Idempotent,
+                cancellation,
+                |_| {
+                    calls += 1;
+                    async move { Ok(()) }
+                },
+                || 0.0,
+            )
+            .await;
+
+        assert_eq!(result.unwrap_err().kind, ProviderErrorKind::Cancelled);
+        assert_eq!(calls, 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_backoff() {
+        let policy = RetryPolicy::new(3, Duration::from_secs(60), Duration::from_secs(60), None);
+        let cancellation = CancellationToken::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let task = {
+            let cancellation = cancellation.clone();
+            let calls = Arc::clone(&calls);
+            tokio::spawn(async move {
+                policy
+                    .execute_with_jitter(
+                        RetrySafety::Idempotent,
+                        cancellation,
+                        move |_| {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            async move { Err::<(), _>(error(ProviderErrorKind::Network)) }
+                        },
+                        || 0.0,
+                    )
+                    .await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        cancellation.cancel();
+
+        assert_eq!(task.await.unwrap().unwrap_err().kind, ProviderErrorKind::Cancelled);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_an_in_flight_attempt() {
+        let cancellation = CancellationToken::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let task = {
+            let cancellation = cancellation.clone();
+            let calls = Arc::clone(&calls);
+            tokio::spawn(async move {
+                RetryPolicy::default()
+                    .execute_with_jitter(
+                        RetrySafety::Idempotent,
+                        cancellation,
+                        move |_| {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            std::future::pending::<Result<(), ProviderError>>()
+                        },
+                        || 0.0,
+                    )
+                    .await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        cancellation.cancel();
+
+        assert_eq!(task.await.unwrap().unwrap_err().kind, ProviderErrorKind::Cancelled);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn production_entry_point_retries_with_random_jitter() {
+        let policy = RetryPolicy::new(2, Duration::ZERO, Duration::ZERO, None);
+        let mut calls = 0;
+
+        let result = policy
+            .execute(RetrySafety::Idempotent, CancellationToken::new(), |_| {
+                calls += 1;
+                let call = calls;
+                async move { if call == 1 { Err(error(ProviderErrorKind::Server)) } else { Ok(7) } }
+            })
+            .await;
+
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(calls, 2);
     }
 }
