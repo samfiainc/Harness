@@ -1,0 +1,17 @@
+[
+  {
+    "tool_calls": [
+      {
+        "name": "search_content",
+        "arguments": {
+          "query": "TODO:",
+          "path": "src",
+          "output_mode": "count"
+        }
+      }
+    ]
+  },
+  {
+    "text": "There are 7 comments containing `TODO:` in src: 2 in cache.py, 2 in http.py, 2 in jobs/queue.py and 1 in jobs/retry.py."
+  }
+]
