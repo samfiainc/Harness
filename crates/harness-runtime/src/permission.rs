@@ -125,6 +125,26 @@ pub enum RuleAction {
 /// bash(cargo test*)         shell commands starting with `cargo test`
 /// edit_file(src/**)         edits below src/
 /// ```
+///
+/// # Calls that touch several files
+///
+/// `apply_patch` names its files inside the patch text, and `move_file`
+/// changes both its `source` and its `destination`. For these calls a subject
+/// pattern is matched against every touched path (see [`touched_paths`]):
+///
+/// - a `deny` or `ask` rule applies when **any** touched path matches;
+/// - an `allow` rule or session grant applies only when **every** touched
+///   path matches;
+/// - a patch whose paths cannot be read is treated as matching every `deny`
+///   and `ask` path rule and no `allow` path rule, so it fails closed.
+///
+/// A `deny` or `ask` path rule written for any file-editing tool
+/// (`write_file`, `edit_file`, `multi_edit`, `delete_file`, `move_file`,
+/// `apply_patch`; see [`harness_tools::EDIT_TOOLS`]) also restricts these
+/// multi-path calls, because a patch or a move can create, change, or remove
+/// any file those tools can. `--deny 'write_file(*.env)'` therefore also stops
+/// a patch that adds `prod.env`. `allow` rules are never carried across
+/// tools: `--allow 'write_file(src/**)'` does not approve a patch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PermissionRule {
     tool: String,
@@ -175,6 +195,17 @@ impl PermissionRule {
     /// exact command line, shell syntax included.
     #[must_use]
     pub fn matches(&self, call: &ToolCall, kind: ToolKind) -> bool {
+        if let Some(paths) = touched_paths(call) {
+            if !wildcard_match(&self.tool, &call.name) {
+                return false;
+            }
+            let Some(pattern) = &self.subject else { return true };
+            // Every touched path must be covered; an unreadable patch is
+            // covered by nothing.
+            return paths.is_some_and(|paths| {
+                !paths.is_empty() && paths.iter().all(|path| path_matches(pattern, path))
+            });
+        }
         if !self.restricts(call) {
             return false;
         }
@@ -194,20 +225,43 @@ impl PermissionRule {
     /// command must not lift the restriction.
     #[must_use]
     pub fn restricts(&self, call: &ToolCall) -> bool {
+        if let Some(paths) = touched_paths(call) {
+            return self.restricts_paths(call, paths.as_deref());
+        }
         if !wildcard_match(&self.tool, &call.name) {
             return false;
         }
         let Some(pattern) = &self.subject else { return true };
         subject_of(call).is_some_and(|(subject, kind)| {
             if kind == SubjectKind::Path {
-                // `./src/**` and `src/**` mean the same thing.
-                let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
-                wildcard_match(pattern, &normalize_path(&subject))
+                path_matches(pattern, &subject)
             } else {
                 wildcard_match(pattern, &subject)
             }
         })
     }
+
+    /// [`restricts`](Self::restricts) for a call that touches several paths
+    /// (`None`: a patch whose paths cannot be read).
+    fn restricts_paths(&self, call: &ToolCall, paths: Option<&[String]>) -> bool {
+        let Some(pattern) = &self.subject else {
+            // A bare tool name restricts only that tool.
+            return wildcard_match(&self.tool, &call.name);
+        };
+        // A path rule written for any file-editing tool also covers the
+        // files a patch or a move touches.
+        let covers_tool = wildcard_match(&self.tool, &call.name)
+            || harness_tools::EDIT_TOOLS.iter().any(|tool| wildcard_match(&self.tool, tool));
+        covers_tool
+            && paths.is_none_or(|paths| paths.iter().any(|path| path_matches(pattern, path)))
+    }
+}
+
+/// Whether path `pattern` covers `path`, both read in canonical form:
+/// `./src/**` and `src/**` mean the same thing, as do `a/../.env` and `.env`.
+fn path_matches(pattern: &str, path: &str) -> bool {
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    wildcard_match(pattern, &normalize_path(path))
 }
 
 impl fmt::Display for PermissionRule {
@@ -498,9 +552,38 @@ pub trait ApprovalHandler: Send + Sync + 'static {
 }
 
 /// The primary string a call acts on: a command line or a path.
+///
+/// For a call that touches several files (see [`touched_paths`]) it is the
+/// list of those paths joined with `, `, so an approval prompt can show every
+/// file a patch would change. `None` for a patch whose paths cannot be read.
 #[must_use]
 pub fn call_subject(call: &ToolCall) -> Option<String> {
-    subject_of(call).map(|(subject, _)| subject)
+    match touched_paths(call) {
+        Some(paths) => paths.map(|paths| paths.join(", ")),
+        None => subject_of(call).map(|(subject, _)| subject),
+    }
+}
+
+/// The files a call touches, for the tools whose subject is more than one
+/// path: every path an `apply_patch` patch adds, updates, deletes, or moves
+/// to, and both the `source` and `destination` of `move_file`.
+///
+/// `None` for every other call, whose subject comes from a single argument.
+/// `Some(None)` when the call is one of these tools but its paths cannot be
+/// read, such as a malformed patch; rules treat that as touching anything.
+#[must_use]
+pub fn touched_paths(call: &ToolCall) -> Option<Option<Vec<String>>> {
+    let arguments = call.arguments.as_object();
+    let text = |key| arguments.and_then(|arguments| arguments.get(key)?.as_str());
+    match call.name.as_str() {
+        "apply_patch" => Some(text("patch").and_then(harness_tools::patch_paths)),
+        "move_file" => Some(
+            text("source")
+                .zip(text("destination"))
+                .map(|(source, destination)| vec![source.to_owned(), destination.to_owned()]),
+        ),
+        _ => None,
+    }
 }
 
 /// The subject as rules match it: like [`call_subject`], but a file path is
@@ -1181,5 +1264,129 @@ mod tests {
         for mode in PermissionMode::ALL {
             assert_eq!(mode.as_str().parse::<PermissionMode>().unwrap(), mode);
         }
+    }
+
+    fn patch(body: &str) -> ToolCall {
+        call("apply_patch", json!({ "patch": format!("*** Begin Patch\n{body}\n*** End Patch") }))
+    }
+
+    fn rules(action: RuleAction, rules: &[&str]) -> Permissions {
+        Permissions::new(PermissionMode::Auto).with_rules(rules.iter().copied(), action).unwrap()
+    }
+
+    fn is_denied(outcome: &PermissionOutcome) -> bool {
+        matches!(outcome, PermissionOutcome::Deny { .. })
+    }
+
+    #[test]
+    fn path_deny_rules_see_the_files_inside_a_patch() {
+        // The reproduction from the known issue: a patch adding `prod.env`.
+        let adds_env = patch("*** Add File: prod.env\n+SECRET=1");
+        for rule in ["apply_patch(*.env)", "write_file(*.env)", "edit_file(*.env)", "*(*.env)"] {
+            let permissions = rules(RuleAction::Deny, &[rule]);
+            assert!(is_denied(&permissions.evaluate(&adds_env, ToolKind::Edit)), "{rule}");
+        }
+        let elsewhere = patch("*** Add File: notes.txt\n+hello");
+        let permissions = rules(RuleAction::Deny, &["write_file(*.env)", "apply_patch(*.env)"]);
+        assert_eq!(permissions.evaluate(&elsewhere, ToolKind::Edit), PermissionOutcome::Allow);
+
+        // Rules for tools that do not edit files, and bare tool names, do
+        // not carry over to a patch.
+        let permissions = rules(RuleAction::Deny, &["read_file(*.env)", "write_file"]);
+        assert_eq!(permissions.evaluate(&adds_env, ToolKind::Edit), PermissionOutcome::Allow);
+    }
+
+    #[test]
+    fn deny_and_ask_match_any_touched_path_and_allow_needs_every_one() {
+        let mixed =
+            patch("*** Update File: src/lib.rs\n@@\n-a\n+b\n*** Delete File: secrets/key.txt");
+        let only_src = patch("*** Add File: src/a.rs\n+x\n*** Delete File: ./src/old/../b.rs");
+
+        let deny = rules(RuleAction::Deny, &["apply_patch(secrets/*)"]);
+        assert!(is_denied(&deny.evaluate(&mixed, ToolKind::Edit)));
+        assert_eq!(deny.evaluate(&only_src, ToolKind::Edit), PermissionOutcome::Allow);
+
+        let ask = rules(RuleAction::Ask, &["edit_file(secrets/*)"]);
+        assert!(matches!(ask.evaluate(&mixed, ToolKind::Edit), PermissionOutcome::Ask { .. }));
+
+        let allow = Permissions::new(PermissionMode::Ask)
+            .with_rules(["apply_patch(src/**)"], RuleAction::Allow)
+            .unwrap();
+        assert_eq!(allow.evaluate(&only_src, ToolKind::Edit), PermissionOutcome::Allow);
+        assert!(matches!(allow.evaluate(&mixed, ToolKind::Edit), PermissionOutcome::Ask { .. }));
+
+        // Allow rules are never carried across tools.
+        let other_tool = Permissions::new(PermissionMode::Ask)
+            .with_rules(["write_file(src/**)"], RuleAction::Allow)
+            .unwrap();
+        assert!(matches!(
+            other_tool.evaluate(&only_src, ToolKind::Edit),
+            PermissionOutcome::Ask { .. }
+        ));
+    }
+
+    #[test]
+    fn move_destinations_are_touched_paths() {
+        let renames_in = patch("*** Update File: free.txt\n*** Move to: secrets/z.txt");
+        let moves_in =
+            call("move_file", json!({"source": "free.txt", "destination": "secrets/z.txt"}));
+        for rule in ["apply_patch(secrets/*)", "move_file(secrets/*)", "write_file(secrets/*)"] {
+            let permissions = rules(RuleAction::Deny, &[rule]);
+            assert!(is_denied(&permissions.evaluate(&renames_in, ToolKind::Edit)), "{rule}");
+            assert!(is_denied(&permissions.evaluate(&moves_in, ToolKind::Edit)), "{rule}");
+        }
+
+        let allow = Permissions::new(PermissionMode::Ask)
+            .with_rules(["apply_patch(free.txt)", "move_file(free.txt)"], RuleAction::Allow)
+            .unwrap();
+        assert!(matches!(
+            allow.evaluate(&renames_in, ToolKind::Edit),
+            PermissionOutcome::Ask { .. }
+        ));
+        assert!(matches!(allow.evaluate(&moves_in, ToolKind::Edit), PermissionOutcome::Ask { .. }));
+
+        assert_eq!(call_subject(&renames_in).as_deref(), Some("free.txt, secrets/z.txt"));
+        assert_eq!(call_subject(&moves_in).as_deref(), Some("free.txt, secrets/z.txt"));
+    }
+
+    #[test]
+    fn an_unreadable_patch_fails_closed() {
+        for unreadable in [
+            call("apply_patch", json!({"patch": "*** Add File: prod.env\n+SECRET=1"})),
+            call("apply_patch", json!({"patch": 7})),
+            call("apply_patch", json!({})),
+        ] {
+            assert_eq!(touched_paths(&unreadable), Some(None));
+            assert_eq!(call_subject(&unreadable), None);
+
+            let deny = rules(RuleAction::Deny, &["write_file(*.env)"]);
+            assert!(is_denied(&deny.evaluate(&unreadable, ToolKind::Edit)));
+            let ask = rules(RuleAction::Ask, &["apply_patch(*.env)"]);
+            assert!(matches!(
+                ask.evaluate(&unreadable, ToolKind::Edit),
+                PermissionOutcome::Ask { .. }
+            ));
+
+            let allow = Permissions::new(PermissionMode::Ask)
+                .with_rules(["apply_patch(*)"], RuleAction::Allow)
+                .unwrap();
+            assert!(matches!(
+                allow.evaluate(&unreadable, ToolKind::Edit),
+                PermissionOutcome::Ask { .. }
+            ));
+            // A rule without a subject still covers the tool as a whole.
+            let bare = Permissions::new(PermissionMode::Ask)
+                .with_rules(["apply_patch"], RuleAction::Allow)
+                .unwrap();
+            assert_eq!(bare.evaluate(&unreadable, ToolKind::Edit), PermissionOutcome::Allow);
+        }
+    }
+
+    #[test]
+    fn the_approval_subject_of_a_patch_lists_its_files() {
+        let call = patch("*** Add File: a.txt\n+x\n*** Delete File: b.txt");
+        assert_eq!(call_subject(&call).as_deref(), Some("a.txt, b.txt"));
+        assert_eq!(touched_paths(&call), Some(Some(vec!["a.txt".to_owned(), "b.txt".to_owned()])));
+        assert_eq!(touched_paths(&bash("ls")), None);
     }
 }

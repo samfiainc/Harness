@@ -55,7 +55,7 @@ pub use migration::{
 pub use permission::{
     ApprovalHandler, ApprovalRequest, ApprovalResponse, CommandClassifier, CommandSafety,
     PermissionError, PermissionMode, PermissionOutcome, PermissionRule, Permissions, RuleAction,
-    call_subject, standard_command_classifier,
+    call_subject, standard_command_classifier, touched_paths,
 };
 pub use policy::{
     ArgvMatcher, CommandEffect, EffectMatcher, EffectRequest, NetworkEffect, NetworkMatcher,
