@@ -73,6 +73,22 @@ impl ToolRegistry {
         self.kinds.retain(|name, _| tools.contains_key(name));
     }
 
+    /// A new registry sharing the tools for which `keep` returns true.
+    #[must_use]
+    pub fn subset(&self, mut keep: impl FnMut(&str, ToolKind) -> bool) -> Self {
+        let mut subset = Self::new();
+        for (name, tool) in &self.tools {
+            let kind = self.kind(name);
+            if keep(name, kind) {
+                subset.tools.insert(name.clone(), tool.clone());
+                if let Some(kind) = self.kinds.get(name) {
+                    subset.kinds.insert(name.clone(), *kind);
+                }
+            }
+        }
+        subset
+    }
+
     #[must_use]
     pub fn names(&self) -> Vec<&str> {
         self.tools.keys().map(String::as_str).collect()
@@ -116,7 +132,7 @@ impl ToolRegistry {
         }
         let tool =
             self.tools.get(&call.name).ok_or_else(|| ToolError::UnknownTool(call.name.clone()))?;
-        let timeout = context.timeout;
+        let timeout = tool.timeout().unwrap_or(context.timeout);
         tokio::select! {
             biased;
             () = context.cancellation.cancelled() => Err(ToolError::Cancelled),
@@ -179,6 +195,52 @@ mod tests {
         assert!(!registry.remove("slow"));
         assert_eq!(registry.kind("slow"), ToolKind::Other);
         assert!(registry.is_empty());
+    }
+
+    struct Patient;
+
+    #[async_trait]
+    impl Tool for Patient {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "patient".into(), description: "test".into(), input_schema: json!({}) }
+        }
+
+        async fn execute(
+            &self,
+            _: serde_json::Value,
+            _: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            time::sleep(std::time::Duration::from_millis(30)).await;
+            Ok(ToolOutput::text("finished"))
+        }
+
+        fn timeout(&self) -> Option<std::time::Duration> {
+            Some(std::time::Duration::from_secs(30))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_can_extend_the_default_timeout() {
+        let workspace = Workspace::new(tempdir().unwrap().path()).unwrap();
+        let mut context = ToolContext::new(workspace);
+        context.timeout = std::time::Duration::from_millis(1);
+        let mut registry = ToolRegistry::new();
+        registry.register(Patient).unwrap();
+        let result = registry.execute(ToolCall::new("patient", json!({})), context).await;
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(result.output, "finished");
+    }
+
+    #[test]
+    fn subsets_share_tools_and_keep_their_classification() {
+        let mut registry = ToolRegistry::new();
+        registry.register(SlowTool).unwrap();
+        registry.register(Patient).unwrap();
+        registry.classify(ToolKind::Read, &["patient"]);
+        let read_only = registry.subset(|_, kind| kind.is_read_only());
+        assert_eq!(read_only.names(), vec!["patient"]);
+        assert_eq!(read_only.kind("patient"), ToolKind::Read);
+        assert_eq!(registry.len(), 2, "the source registry is untouched");
     }
 
     #[test]
