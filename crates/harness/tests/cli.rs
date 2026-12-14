@@ -330,3 +330,49 @@ fn layered_instructions_and_skills_reach_the_model_and_untrusted_hooks_stay_off(
     assert!(!sandbox.path("out.txt").exists());
     assert!(stderr(&output).contains("blocked by project hook"), "{}", stderr(&output));
 }
+
+#[test]
+fn stream_json_emits_one_event_per_line_and_a_final_result() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("a.txt"), "hello").unwrap();
+    let script = json!([
+        {"text": "Reading.", "tool_calls": [{"name": "read_file", "arguments": {"path": "a.txt"}}]},
+        {"text": "It says hello."}
+    ]);
+    let output =
+        sandbox.harness(Some(&script), &["run", "read it", "--provider", "mock", "--stream-json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lines: Vec<Value> = stdout(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("every stdout line is JSON"))
+        .collect();
+    let kinds: Vec<&str> = lines.iter().filter_map(|line| line["kind"]["type"].as_str()).collect();
+    assert_eq!(kinds.first(), Some(&"run_started"));
+    assert!(kinds.contains(&"text_delta"));
+    assert!(kinds.contains(&"tool_call_started"));
+    assert!(kinds.contains(&"tool_call_finished"));
+    assert_eq!(kinds.last(), Some(&"run_finished"));
+    let result = lines.last().unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["response"], "It says hello.");
+    assert_eq!(result["finish_reason"], "completed");
+    let sequences: Vec<u64> = lines.iter().filter_map(|line| line["sequence"].as_u64()).collect();
+    assert!(sequences.windows(2).all(|pair| pair[1] == pair[0] + 1), "events are in order");
+}
+
+#[test]
+fn a_run_that_stops_at_its_step_limit_exits_with_status_two() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("a.txt"), "hello").unwrap();
+    let script = json!([
+        {"tool_calls": [{"name": "read_file", "arguments": {"path": "a.txt"}}]},
+        {"text": "never reached"}
+    ]);
+    let output = sandbox.harness(
+        Some(&script),
+        &["--json", "run", "read it", "--provider", "mock", "--max-steps", "1"],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let report: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(report["finish_reason"], "max_steps");
+}
