@@ -155,7 +155,10 @@ pub fn append(path: &Path, entry: &str, limit: usize) -> io::Result<()> {
         file.write_all(compacted.as_bytes())?;
         file.sync_data()?;
         drop(file);
-        fs::rename(&temporary, path)?;
+        if let Err(error) = harness_core::replace_file(&temporary, path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
     }
     Ok(())
 }
