@@ -107,13 +107,13 @@ impl ContainerDescriptor {
         }
         self.command.validate()?;
         if let Some(cwd) = &self.command.cwd {
-            validate_absolute_path(cwd, "container command cwd")?;
+            validate_container_path(cwd, "container command cwd")?;
         }
 
         let mut targets = BTreeMap::new();
         for mount in &self.mounts {
-            validate_absolute_path(&mount.host, "mount host path")?;
-            validate_absolute_path(&mount.container, "mount container path")?;
+            validate_host_path(&mount.host, "mount host path")?;
+            validate_container_path(&mount.container, "mount container path")?;
             // Docker's --mount value uses commas as separators. Reject rather
             // than silently constructing an ambiguous invocation.
             for (path, field) in [(&mount.host, "host"), (&mount.container, "container")] {
@@ -201,14 +201,30 @@ fn validate_environment(env: &BTreeMap<String, String>) -> Result<(), EvalError>
     Ok(())
 }
 
-fn validate_absolute_path(path: &Path, field: &str) -> Result<(), EvalError> {
+/// A path on the machine running the evaluation, judged by that machine's
+/// rules (so `C:\\tasks` is absolute on Windows and `/tasks` is not).
+fn validate_host_path(path: &Path, field: &str) -> Result<(), EvalError> {
     validate_path_text(path, field)?;
     if !path.is_absolute()
-        || path.components().any(|component| {
-            matches!(component, Component::ParentDir | Component::CurDir | Component::Prefix(_))
-        })
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
     {
         return Err(invalid(format!("{field} must be an absolute, normalized path")));
+    }
+    Ok(())
+}
+
+/// A path inside the container. Containers are always POSIX, so this is
+/// judged as a POSIX path no matter which operating system hosts the run.
+fn validate_container_path(path: &Path, field: &str) -> Result<(), EvalError> {
+    validate_path_text(path, field)?;
+    let text = path.to_str().ok_or_else(|| invalid(format!("{field} must be UTF-8")))?;
+    let normalized = text.starts_with('/')
+        && !text.contains('\\')
+        && (text == "/" || text[1..].split('/').all(|segment| !matches!(segment, "" | "." | "..")));
+    if !normalized {
+        return Err(invalid(format!("{field} must be an absolute, normalized POSIX path")));
     }
     Ok(())
 }
@@ -244,6 +260,12 @@ fn invalid(message: impl Into<String>) -> EvalError {
 mod tests {
     use super::*;
 
+    /// An absolute host directory in the host platform's own syntax.
+    #[cfg(windows)]
+    const HOST_TASK_DIR: &str = r"C:\tmp\task";
+    #[cfg(not(windows))]
+    const HOST_TASK_DIR: &str = "/tmp/task";
+
     fn container() -> ContainerDescriptor {
         let mut command = CommandDescriptor::new("pytest");
         command.args = vec!["-q".into(), "tests/test_example.py".into()];
@@ -254,7 +276,7 @@ mod tests {
             network: NetworkMode::None,
             read_only_rootfs: true,
             mounts: vec![MountDescriptor {
-                host: "/tmp/task".into(),
+                host: HOST_TASK_DIR.into(),
                 container: "/workspace".into(),
                 read_only: false,
             }],
@@ -265,6 +287,7 @@ mod tests {
     #[test]
     fn builds_direct_deterministic_docker_argv() {
         let docker = container().to_docker_command("swe-attempt-1").unwrap();
+        let mount = format!("type=bind,source={HOST_TASK_DIR},target=/workspace");
         assert_eq!(docker.program, "docker");
         assert_eq!(
             docker.args,
@@ -277,7 +300,7 @@ mod tests {
                 "none",
                 "--read-only",
                 "--mount",
-                "type=bind,source=/tmp/task,target=/workspace",
+                mount.as_str(),
                 "--env",
                 "PYTHONDONTWRITEBYTECODE=1",
                 "--workdir",
@@ -304,6 +327,34 @@ mod tests {
         let mut descriptor = container();
         descriptor.command.cwd = Some("/workspace/../outside".into());
         assert!(descriptor.validate().is_err());
+    }
+
+    #[test]
+    fn container_paths_are_posix_on_every_host() {
+        for valid in ["/", "/workspace", "/a/b.c/d-e"] {
+            assert!(validate_container_path(Path::new(valid), "path").is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "workspace",
+            "./workspace",
+            "/a/../b",
+            "/a/./b",
+            "/a//b",
+            "/a/",
+            r"C:\workspace",
+            r"/a\b",
+        ] {
+            assert!(validate_container_path(Path::new(invalid), "path").is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn host_paths_follow_the_host_platform() {
+        assert!(validate_host_path(Path::new(HOST_TASK_DIR), "path").is_ok());
+        assert!(validate_host_path(Path::new("relative/dir"), "path").is_err());
+        let escaping = Path::new(HOST_TASK_DIR).join("..").join("other");
+        assert!(validate_host_path(&escaping, "path").is_err());
     }
 
     #[test]
