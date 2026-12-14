@@ -9,6 +9,7 @@ mod error;
 mod file_index;
 mod fs;
 mod instructions;
+mod git;
 mod list_files;
 mod process_policy;
 mod read_file;
@@ -34,6 +35,7 @@ pub use instructions::{
     InstructionFile, MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_FILES,
     MAX_INSTRUCTION_TOTAL_BYTES, RepositoryInstructions, discover_instructions,
 };
+pub use git::{GitDiff, GitStatus};
 pub use list_files::ListFiles;
 pub use process_policy::{
     DangerousOption, ProcessPolicy, ProcessPolicyError, find_dangerous_option,
@@ -60,5 +62,7 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(RunCommand).expect("run_command registration");
     registry.register(SearchContent).expect("search_content registration");
     registry.register(RepositoryMap).expect("repository_map registration");
+    registry.register(GitStatus).expect("git_status registration");
+    registry.register(GitDiff).expect("git_diff registration");
     registry
 }
