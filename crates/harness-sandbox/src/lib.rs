@@ -8,6 +8,7 @@
 mod backend;
 mod bwrap;
 mod command;
+mod denial;
 mod env;
 mod error;
 mod network;
@@ -21,6 +22,7 @@ pub use bwrap::{
     build_args as bwrap_args,
 };
 pub use command::{Cleanup, SandboxCommand, WrappedCommand};
+pub use denial::{DenialKind, SandboxDenial, detect_denial};
 pub use env::{CORE_ENV_VARS, EnvInherit, EnvPolicy, SECRET_ENV_PATTERNS};
 pub use error::{PolicyError, SandboxError};
 pub use network::{HostRule, NetworkPolicy};
