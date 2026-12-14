@@ -1,4 +1,68 @@
-use similar::TextDiff;
+use std::time::Duration;
+
+use similar::{ChangeTag, TextDiff};
+
+use crate::truncate::truncate_middle;
+
+/// Longest time spent searching for a minimal diff before settling for a coarser one.
+const DIFF_DEADLINE: Duration = Duration::from_millis(750);
+
+/// Line counts of a change, as shown in `(+added -removed)` summaries.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DiffStats {
+    /// Lines present only in the new text.
+    pub added: usize,
+    /// Lines present only in the old text.
+    pub removed: usize,
+}
+
+impl std::fmt::Display for DiffStats {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "+{} -{}", self.added, self.removed)
+    }
+}
+
+/// Count the lines added and removed between two texts.
+#[must_use]
+pub fn diff_stats(old: &str, new: &str) -> DiffStats {
+    compact_diff(old, new, 0, 0).1
+}
+
+/// Render a model-facing diff: hunks only (no file headers), `\r` stripped, and middle-elided
+/// to `max_bytes`. Returns the rendered hunks together with the change's line counts.
+///
+/// The diff search is deadline-bounded, so pathological inputs degrade to a coarser diff rather
+/// than stalling the tool.
+#[must_use]
+pub fn compact_diff(
+    old: &str,
+    new: &str,
+    context_lines: usize,
+    max_bytes: usize,
+) -> (String, DiffStats) {
+    if old == new {
+        return (String::new(), DiffStats::default());
+    }
+    let diff = TextDiff::configure().timeout(DIFF_DEADLINE).diff_lines(old, new);
+    let mut stats = DiffStats::default();
+    for change in diff.iter_all_changes() {
+        match change.tag() {
+            ChangeTag::Insert => stats.added += 1,
+            ChangeTag::Delete => stats.removed += 1,
+            ChangeTag::Equal => {}
+        }
+    }
+    if max_bytes == 0 {
+        return (String::new(), stats);
+    }
+    let rendered = diff
+        .unified_diff()
+        .context_radius(context_lines)
+        .to_string()
+        .replace("\r\n", "\n")
+        .replace('\r', "");
+    (truncate_middle(rendered.trim_end_matches('\n'), max_bytes).text, stats)
+}
 
 /// Render a unified diff between two versions of a file.
 ///
@@ -36,7 +100,7 @@ fn binary_notice(old_label: &str, new_label: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::unified_diff;
+    use super::{DiffStats, compact_diff, diff_stats, unified_diff};
 
     #[test]
     fn identical_inputs_have_no_diff() {
@@ -138,5 +202,41 @@ mod tests {
             unified_diff("hello 🦀\n".as_bytes(), "hello 🌍\n".as_bytes(), "旧", "新", 3).unwrap();
 
         assert_eq!(patch, "--- 旧\n+++ 新\n@@ -1 +1 @@\n-hello 🦀\n+hello 🌍\n");
+    }
+
+    #[test]
+    fn compact_diff_omits_headers_and_counts_lines() {
+        let old = "one\ntwo\nthree\nfour\nfive\n";
+        let new = "one\nTWO\nthree\nfour\nfive\nsix\n";
+        let (rendered, stats) = compact_diff(old, new, 1, 4096);
+        assert_eq!(stats, DiffStats { added: 2, removed: 1 });
+        assert_eq!(stats.to_string(), "+2 -1");
+        assert_eq!(
+            rendered,
+            "@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n@@ -5 +5,2 @@\n five\n+six"
+        );
+        assert_eq!(diff_stats(old, new), stats);
+    }
+
+    #[test]
+    fn compact_diff_of_identical_text_is_empty() {
+        assert_eq!(
+            compact_diff("same\n", "same\n", 3, 4096),
+            (String::new(), DiffStats::default())
+        );
+    }
+
+    #[test]
+    fn compact_diff_hides_carriage_returns_and_respects_the_budget() {
+        let (rendered, stats) = compact_diff("a\r\nb\r\n", "a\r\nc\r\n", 1, 4096);
+        assert_eq!(rendered, "@@ -1,2 +1,2 @@\n a\n-b\n+c");
+        assert_eq!(stats, DiffStats { added: 1, removed: 1 });
+
+        let old = (0..5000).map(|line| format!("old {line}\n")).collect::<String>();
+        let new = (0..5000).map(|line| format!("new {line}\n")).collect::<String>();
+        let (rendered, stats) = compact_diff(&old, &new, 2, 512);
+        assert!(rendered.len() <= 512);
+        assert!(rendered.contains("elided] …"), "{rendered}");
+        assert_eq!(stats, DiffStats { added: 5000, removed: 5000 });
     }
 }

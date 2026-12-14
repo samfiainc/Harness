@@ -12,9 +12,12 @@ mod error;
 mod file_index;
 mod file_ops;
 mod fs;
+mod fuzzy;
 mod git;
+mod glob;
 mod instructions;
 mod list_files;
+mod multi_edit;
 mod process_policy;
 mod read_file;
 mod read_files;
@@ -29,6 +32,7 @@ mod run_command;
 mod search;
 mod tool;
 mod tree;
+pub mod truncate;
 mod workspace;
 mod write_file;
 
@@ -39,17 +43,19 @@ pub use background::{
     BackgroundProcessSnapshot, BackgroundProcessStatus,
 };
 pub use checkpoint::{Checkpoint, CheckpointSummary, RestoreReport};
-pub use diff::unified_diff;
+pub use diff::{DiffStats, compact_diff, diff_stats, unified_diff};
 pub use edit_file::EditFile;
 pub use error::ToolError;
 pub use file_index::{FileIndex, FileIndexEntry, FileIndexSnapshot, MetadataFingerprint};
 pub use file_ops::{DeleteFile, MoveFile};
 pub use git::{GitDiff, GitStatus};
+pub use glob::Glob;
 pub use instructions::{
     InstructionFile, MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_FILES,
     MAX_INSTRUCTION_TOTAL_BYTES, RepositoryInstructions, discover_instructions,
 };
 pub use list_files::ListFiles;
+pub use multi_edit::MultiEdit;
 pub use process_policy::{
     DangerousOption, ProcessPolicy, ProcessPolicyError, find_dangerous_option,
     validate_working_directory,
@@ -64,6 +70,7 @@ pub use run_command::RunCommand;
 pub use search::SearchContent;
 pub use tool::{SharedTool, Tool, ToolContext, ToolOutput};
 pub use tree::DirectoryTree;
+pub use truncate::{Truncated, truncate_head, truncate_line, truncate_middle};
 pub use workspace::Workspace;
 pub use write_file::WriteFile;
 
@@ -77,10 +84,12 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(ReadFiles).expect("read_files registration");
     registry.register(WriteFile).expect("write_file registration");
     registry.register(EditFile).expect("edit_file registration");
+    registry.register(MultiEdit).expect("multi_edit registration");
     registry.register(DeleteFile).expect("delete_file registration");
     registry.register(MoveFile).expect("move_file registration");
     registry.register(RunCommand).expect("run_command registration");
     registry.register(SearchContent).expect("search_content registration");
+    registry.register(Glob).expect("glob registration");
     registry.register(RepositoryMap).expect("repository_map registration");
     registry.register(GitStatus).expect("git_status registration");
     registry.register(GitDiff).expect("git_diff registration");

@@ -2,7 +2,8 @@ use std::{env, fs, hint::black_box, path::PathBuf, time::Duration};
 
 use criterion::{BatchSize, Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
 use harness_tools::{
-    EditFile, ListFiles, RepositoryMap, SearchContent, Tool, ToolContext, Workspace,
+    ApplyPatch, EditFile, Glob, ListFiles, MultiEdit, ReadFile, RepositoryMap, SearchContent, Tool,
+    ToolContext, Workspace,
 };
 use serde_json::json;
 use tempfile::{TempDir, tempdir};
@@ -237,6 +238,119 @@ fn listing(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark a read-only tool call against each synthetic repository size.
+fn read_only(c: &mut Criterion, group_name: &str, tool: &dyn Tool, arguments: serde_json::Value) {
+    let runtime = runtime();
+    let mut group = c.benchmark_group(group_name);
+    for &size in benchmark_sizes() {
+        let repository = SyntheticRepository::new(size);
+        group.throughput(Throughput::Elements(size.file_count() as u64));
+        group.bench_function(size.name(), |bencher| {
+            bencher.to_async(&runtime).iter(|| async {
+                let output = tool
+                    .execute(black_box(arguments.clone()), &repository.context)
+                    .await
+                    .expect("run read-only tool on synthetic repository");
+                black_box(output);
+            });
+        });
+    }
+    group.finish();
+}
+
+/// Benchmark a mutating tool call, restoring the edit target before every iteration.
+fn mutating(c: &mut Criterion, group_name: &str, tool: &dyn Tool, arguments: serde_json::Value) {
+    let runtime = runtime();
+    let mut group = c.benchmark_group(group_name);
+    if smoke_enabled() {
+        group.sampling_mode(SamplingMode::Flat);
+    }
+    for &size in benchmark_sizes() {
+        let repository = SyntheticRepository::new(size);
+        group.throughput(Throughput::Bytes(repository.edit_contents.len() as u64));
+        group.bench_function(size.name(), |bencher| {
+            bencher.to_async(&runtime).iter_batched(
+                || {
+                    fs::write(&repository.edit_path, &repository.edit_contents)
+                        .expect("reset edit target");
+                },
+                |()| async {
+                    let output = tool
+                        .execute(black_box(arguments.clone()), &repository.context)
+                        .await
+                        .expect("run mutating tool on synthetic source");
+                    black_box(output);
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
+fn regex_search_with_context(c: &mut Criterion) {
+    let arguments = json!({
+        "query": r"fn \w+\(.*\) -> ",
+        "regex": true,
+        "glob": "*.rs",
+        "context": 2,
+        "head_limit": 1000,
+    });
+    read_only(c, "search_regex_context", &SearchContent, arguments);
+}
+
+fn files_with_matches(c: &mut Criterion) {
+    let arguments = json!({
+        "query": "benchmark_needle",
+        "output_mode": "files_with_matches",
+        "head_limit": 1000,
+    });
+    read_only(c, "search_files_with_matches", &SearchContent, arguments);
+}
+
+fn globbing(c: &mut Criterion) {
+    read_only(c, "glob", &Glob, json!({"pattern": "**/*.rs", "limit": 2000}));
+}
+
+fn paged_read(c: &mut Criterion) {
+    read_only(c, "read_file_page", &ReadFile, json!({"path": "src/atomic_edit.rs", "limit": 200}));
+}
+
+fn fuzzy_edit(c: &mut Criterion) {
+    // Trailing whitespace forces the fallback ladder past the exact-match fast path.
+    let arguments = json!({
+        "path": "src/atomic_edit.rs",
+        "old_string": "pub fn benchmark_value() -> &'static str {   \n    \"atomic_edit_before\"\n",
+        "new_string": "pub fn benchmark_value() -> &'static str {\n    \"atomic_edit_after\"\n",
+    });
+    mutating(c, "fuzzy_edit", &EditFile, arguments);
+}
+
+fn multi_edit(c: &mut Criterion) {
+    let arguments = json!({
+        "path": "src/atomic_edit.rs",
+        "edits": [
+            {"old_string": "benchmark_value", "new_string": "renamed_value"},
+            {"old_string": "atomic_edit_before", "new_string": "atomic_edit_after"},
+            {"old_string": "renamed_value", "new_string": "final_value"},
+        ],
+    });
+    mutating(c, "multi_edit", &MultiEdit, arguments);
+}
+
+fn apply_patch(c: &mut Criterion) {
+    let patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: src/atomic_edit.rs\n",
+        "@@ pub fn benchmark_value() -> &'static str {\n",
+        "-    \"atomic_edit_before\"\n",
+        "+    \"atomic_edit_after\"\n",
+        " }\n",
+        "*** End Patch\n",
+    );
+    mutating(c, "apply_patch", &ApplyPatch, json!({"patch": patch}));
+}
+
 fn criterion_config() -> Criterion {
     if smoke_enabled() {
         Criterion::default()
@@ -252,6 +366,7 @@ fn criterion_config() -> Criterion {
 criterion_group! {
     name = performance;
     config = criterion_config();
-    targets = search, repository_map, atomic_edit, listing
+    targets = search, regex_search_with_context, files_with_matches, globbing, paged_read,
+        repository_map, atomic_edit, fuzzy_edit, multi_edit, apply_patch, listing
 }
 criterion_main!(performance);
