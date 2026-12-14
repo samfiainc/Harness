@@ -777,6 +777,20 @@ async fn event_loop(
             () = &mut termination => Flow::Quit,
             message = background.recv() => {
                 let message = message.ok_or_else(|| anyhow!("background channel closed"))?;
+                // A finished run has already published all of its events. Apply them
+                // before acting on its completion, so a queued prompt that starts now is
+                // not mistaken for finished by the previous run's trailing events.
+                loop {
+                    match runtime_events.try_recv() {
+                        Ok(event) => {
+                            shell.on_runtime_event(event);
+                        }
+                        Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                            shell.on_lag(missed).await;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 shell.on_background(message).await;
                 Flow::Continue
             }
