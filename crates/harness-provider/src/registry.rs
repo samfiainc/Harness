@@ -41,6 +41,59 @@ impl fmt::Display for ProviderApi {
     }
 }
 
+/// How the [`Usage`](harness_core::Usage) events of a provider relate
+/// `input_tokens` to the cached-token counts.
+///
+/// The adapters in this crate normalise what the provider reports, so this
+/// describes the events a caller receives, not the provider's wire format.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UsageAccounting {
+    /// `input_tokens` excludes cached tokens: the prompt is
+    /// `input_tokens + cache_read_tokens + cache_write_tokens`
+    /// ([`Usage::prompt_tokens`](harness_core::Usage::prompt_tokens)).
+    ///
+    /// Anthropic reports usage this way. OpenAI, Gemini and Ollama report the
+    /// whole prompt as input with the cached part as a subset, and their
+    /// adapters subtract it. Every adapter in this crate therefore emits
+    /// usage in this form.
+    CacheExclusive,
+    /// `input_tokens` is the whole prompt and the cached counts are a subset
+    /// of it. No adapter in this crate emits usage in this form; the variant
+    /// exists for providers implemented elsewhere.
+    CacheInclusive,
+    /// Not known. Nothing in this crate reports it; use it for a provider
+    /// whose usage semantics have not been established.
+    #[default]
+    Unknown,
+}
+
+impl UsageAccounting {
+    /// The size of the prompt in tokens, or `None` when the relation between
+    /// the counts is not known.
+    #[must_use]
+    pub const fn prompt_tokens(self, usage: harness_core::Usage) -> Option<u64> {
+        match self {
+            Self::CacheExclusive => Some(usage.prompt_tokens()),
+            Self::CacheInclusive => Some(usage.input_tokens),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl ProviderApi {
+    /// How usage reported through this API's adapter counts cached tokens.
+    #[must_use]
+    pub const fn usage_accounting(self) -> UsageAccounting {
+        match self {
+            Self::Anthropic
+            | Self::OpenAiChat
+            | Self::OpenAiResponses
+            | Self::Gemini
+            | Self::Ollama => UsageAccounting::CacheExclusive,
+        }
+    }
+}
+
 /// How one named provider is reached and configured.
 #[derive(Clone, Debug)]
 struct ProviderDefinition {
@@ -189,6 +242,8 @@ pub struct ProviderDescription {
     pub problem: Option<String>,
     /// The catalog provider whose models this entry serves, if any.
     pub catalog_provider: Option<ProviderId>,
+    /// How this provider's usage events count cached tokens.
+    pub usage_accounting: UsageAccounting,
 }
 
 /// A provider and the model name to send it, produced from a spec string.
@@ -201,6 +256,10 @@ pub struct ResolvedModel {
     pub provider_name: String,
     /// The catalog entry for the model, when the catalog knows it.
     pub catalog_model: Option<ModelSpec>,
+    /// How the provider's usage events count cached tokens. For a failover
+    /// chain it is the targets' common value, or
+    /// [`UsageAccounting::Unknown`] when they differ.
+    pub usage_accounting: UsageAccounting,
 }
 
 impl ResolvedModel {
@@ -218,6 +277,7 @@ impl fmt::Debug for ResolvedModel {
             .field("provider_name", &self.provider_name)
             .field("model", &self.model)
             .field("catalog_model", &self.catalog_model.as_ref().map(|model| &model.id))
+            .field("usage_accounting", &self.usage_accounting)
             .finish_non_exhaustive()
     }
 }
@@ -422,7 +482,13 @@ impl ProviderRegistry {
     pub fn resolve(&self, spec: &str) -> Result<ResolvedModel, RegistryError> {
         let (definition, model, catalog_model) = self.parse(spec)?;
         let provider = self.build(definition)?;
-        Ok(ResolvedModel { provider, model, provider_name: definition.name.clone(), catalog_model })
+        Ok(ResolvedModel {
+            provider,
+            model,
+            provider_name: definition.name.clone(),
+            catalog_model,
+            usage_accounting: definition.api.usage_accounting(),
+        })
     }
 
     /// Resolves several specs into one provider that fails over in order.
@@ -441,8 +507,16 @@ impl ProviderRegistry {
         });
         let fallback = FallbackProvider::new(targets)
             .map_err(|error| RegistryError::Provider { provider: "fallback".into(), error })?;
+        // Usage comes from whichever target answered, so the chain can only
+        // promise what all of its targets have in common.
+        let common = resolved[0].usage_accounting;
+        let usage_accounting = if resolved.iter().all(|target| target.usage_accounting == common) {
+            common
+        } else {
+            UsageAccounting::Unknown
+        };
         let primary = resolved.swap_remove(0);
-        Ok(ResolvedModel { provider: Arc::new(fallback), ..primary })
+        Ok(ResolvedModel { provider: Arc::new(fallback), usage_accounting, ..primary })
     }
 
     /// Describes every provider and whether it is ready to use.
@@ -469,6 +543,7 @@ impl ProviderRegistry {
                     configured: problem.is_none(),
                     problem,
                     catalog_provider: definition.catalog_provider,
+                    usage_accounting: definition.api.usage_accounting(),
                 }
             })
             .collect()
@@ -724,6 +799,50 @@ mod tests {
     fn resolve(registry: &ProviderRegistry, spec: &str) -> (String, String, String) {
         let resolved = registry.resolve(spec).unwrap_or_else(|error| panic!("{spec}: {error}"));
         (resolved.provider_name, resolved.provider.id().to_owned(), resolved.model.to_string())
+    }
+
+    #[test]
+    fn usage_accounting_is_reported_per_api_resolved_model_and_description() {
+        use harness_core::Usage;
+
+        for api in [
+            ProviderApi::Anthropic,
+            ProviderApi::OpenAiChat,
+            ProviderApi::OpenAiResponses,
+            ProviderApi::Gemini,
+            ProviderApi::Ollama,
+        ] {
+            assert_eq!(api.usage_accounting(), UsageAccounting::CacheExclusive, "{api}");
+        }
+        let registry = configured();
+        for spec in ["anthropic/claude-opus-5-5", "openai/gpt-5.5", "ollama/qwen3", "groq/x"] {
+            assert_eq!(
+                registry.resolve(spec).unwrap().usage_accounting,
+                UsageAccounting::CacheExclusive,
+                "{spec}"
+            );
+        }
+        let chain = registry
+            .resolve_with_fallbacks(&["anthropic/claude-opus-5-5", "openai/gpt-5.5"])
+            .unwrap();
+        assert_eq!(chain.usage_accounting, UsageAccounting::CacheExclusive);
+        assert!(
+            registry
+                .describe()
+                .iter()
+                .all(|provider| provider.usage_accounting == UsageAccounting::CacheExclusive)
+        );
+
+        let usage = Usage {
+            input_tokens: 10,
+            output_tokens: 1,
+            cache_read_tokens: 90,
+            cache_write_tokens: 5,
+        };
+        assert_eq!(UsageAccounting::CacheExclusive.prompt_tokens(usage), Some(105));
+        assert_eq!(UsageAccounting::CacheInclusive.prompt_tokens(usage), Some(10));
+        assert_eq!(UsageAccounting::Unknown.prompt_tokens(usage), None);
+        assert_eq!(UsageAccounting::default(), UsageAccounting::Unknown);
     }
 
     #[test]
@@ -1009,6 +1128,7 @@ mod tests {
                 configured: true,
                 problem: None,
                 catalog_provider: Some(ProviderId::Gemini),
+                usage_accounting: UsageAccounting::CacheExclusive,
             }
         );
 

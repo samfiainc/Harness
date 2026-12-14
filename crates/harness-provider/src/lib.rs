@@ -47,6 +47,7 @@ pub use rate_limit::{RateLimitCache, RateLimitSnapshot, RateLimitTracker, RateLi
 pub use reasoning::{ReasoningConfig, ReasoningEffort};
 pub use registry::{
     ProviderApi, ProviderDescription, ProviderRegistry, RegistryError, ResolvedModel,
+    UsageAccounting,
 };
 pub use retry::{RetryNotice, RetryPolicy, RetrySafety};
 pub use retrying::RetryingProvider;

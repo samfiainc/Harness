@@ -451,17 +451,25 @@ fn accumulate_tool_call(
     Ok(())
 }
 
+/// Converts Ollama's counts into Harness usage, whose categories are disjoint.
+///
+/// `prompt_eval_count` is the number of tokens in the prompt and
+/// `prompt_eval_cached_count` the part of them read from the cache, so the
+/// cached part is subtracted from the input.
+/// <https://docs.ollama.com/api/chat>
 fn parse_usage(value: &Value) -> Option<Usage> {
-    let input_tokens = value.get("prompt_eval_count").and_then(Value::as_u64);
+    let prompt_tokens = value.get("prompt_eval_count").and_then(Value::as_u64);
     let output_tokens = value.get("eval_count").and_then(Value::as_u64);
-    let cache_read_tokens = value.get("prompt_eval_cached_count").and_then(Value::as_u64);
-    if input_tokens.is_none() && output_tokens.is_none() && cache_read_tokens.is_none() {
+    let cached_tokens = value.get("prompt_eval_cached_count").and_then(Value::as_u64);
+    if prompt_tokens.is_none() && output_tokens.is_none() && cached_tokens.is_none() {
         return None;
     }
+    let prompt_tokens = prompt_tokens.unwrap_or(0);
+    let cache_read_tokens = cached_tokens.unwrap_or(0).min(prompt_tokens);
     Some(Usage {
-        input_tokens: input_tokens.unwrap_or(0),
+        input_tokens: prompt_tokens - cache_read_tokens,
         output_tokens: output_tokens.unwrap_or(0),
-        cache_read_tokens: cache_read_tokens.unwrap_or(0),
+        cache_read_tokens,
         cache_write_tokens: 0,
     })
 }
@@ -481,6 +489,42 @@ fn api_error(status: StatusCode, body: &str, retry_after: Option<Duration>) -> P
     );
     error.retry_after = retry_after;
     error
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn cached_prompt_tokens_are_subtracted_from_the_input() {
+        let usage = parse_usage(&json!({
+            "prompt_eval_count": 19,
+            "prompt_eval_cached_count": 7,
+            "eval_count": 5,
+        }))
+        .unwrap();
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 12,
+                output_tokens: 5,
+                cache_read_tokens: 7,
+                cache_write_tokens: 0
+            }
+        );
+        assert_eq!(usage.prompt_tokens(), 19);
+
+        // A cached count above the prompt count cannot underflow.
+        let odd =
+            parse_usage(&json!({"prompt_eval_count": 3, "prompt_eval_cached_count": 9})).unwrap();
+        assert_eq!((odd.input_tokens, odd.cache_read_tokens), (0, 3));
+        // No counts at all: no usage event.
+        assert_eq!(parse_usage(&json!({"done": true})), None);
+        assert_eq!(
+            parse_usage(&json!({"eval_count": 2})),
+            Some(Usage { output_tokens: 2, ..Usage::default() })
+        );
+    }
 }
 
 #[cfg(test)]
@@ -791,7 +835,7 @@ mod tests {
         assert_eq!(
             events[4],
             StreamEvent::Usage(Usage {
-                input_tokens: 19,
+                input_tokens: 12,
                 output_tokens: 5,
                 cache_read_tokens: 7,
                 cache_write_tokens: 0,
