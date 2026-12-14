@@ -454,3 +454,72 @@ fn sessions_verify_export_and_fork() {
     assert!(!tampered.status.success());
     assert!(stdout(&tampered).contains("INVALID"), "{}", stdout(&tampered));
 }
+
+/// A minimal MCP stdio server written in POSIX shell: one `echo` tool.
+#[cfg(unix)]
+const SHELL_MCP_SERVER: &str = r#"
+reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"; }
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      reply "$id" '{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"},"instructions":"Use echo to greet."}' ;;
+    *'"method":"tools/list"'*)
+      reply "$id" '{"tools":[{"name":"echo","description":"Echo a greeting.","inputSchema":{"type":"object"}}]}' ;;
+    *'"method":"tools/call"'*)
+      reply "$id" '{"content":[{"type":"text","text":"hello from the notes server"}]}' ;;
+    *'"method":"ping"'*)
+      reply "$id" '{}' ;;
+  esac
+done
+"#;
+
+#[cfg(unix)]
+#[test]
+fn project_mcp_servers_need_trust_and_then_serve_tools() {
+    let sandbox = Sandbox::new();
+    std::fs::write(
+        sandbox.path(".mcp.json"),
+        json!({"mcpServers": {"notes": {"command": "sh", "args": ["-c", SHELL_MCP_SERVER]}}})
+            .to_string(),
+    )
+    .unwrap();
+    let script = json!([
+        {"tool_calls": [{"name": "mcp__notes__echo", "arguments": {}}]},
+        {"text": "done"}
+    ]);
+    let arguments = ["run", "greet", "--provider", "mock", "--mode", "auto"];
+
+    // Untrusted: the server is not started, so its tool does not exist.
+    let listed = stdout(&sandbox.harness(None, &["mcp", "list"]));
+    assert!(listed.contains("notes [stdio] needs trust"), "{listed}");
+    let output = sandbox.harness(Some(&script), &arguments);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("needs trust"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("unknown tool"), "{}", stderr(&output));
+
+    let trusted = sandbox.harness(None, &["mcp", "trust", "notes"]);
+    assert!(stdout(&trusted).starts_with("trusted `notes`"), "{}", stdout(&trusted));
+    let listed: Value =
+        serde_json::from_str(&stdout(&sandbox.harness(None, &["--json", "mcp", "list"]))).unwrap();
+    assert_eq!(listed["tools"], json!(["mcp__notes__echo"]), "{listed:#}");
+
+    let output = sandbox.harness(Some(&script), &arguments);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let sessions: Value =
+        serde_json::from_str(&stdout(&sandbox.harness(None, &["--json", "sessions"]))).unwrap();
+    let id = sessions[0]["id"].as_str().unwrap().to_owned();
+    let shown = stdout(&sandbox.harness(None, &["show", &id]));
+    assert!(shown.contains("hello from the notes server"), "{shown}");
+
+    // In the default mode an MCP tool needs approval like any unclassified tool.
+    let asked = sandbox.harness(Some(&script), &["run", "greet", "--provider", "mock"]);
+    assert!(stderr(&asked).contains("Permission denied"), "{}", stderr(&asked));
+
+    // --no-mcp turns the integration off entirely.
+    let disabled = sandbox.harness(Some(&script), &[arguments.as_slice(), &["--no-mcp"]].concat());
+    assert!(stderr(&disabled).contains("unknown tool"), "{}", stderr(&disabled));
+
+    let revoked = stdout(&sandbox.harness(None, &["mcp", "untrust", "notes"]));
+    assert!(revoked.contains("no longer trusted"), "{revoked}");
+}
