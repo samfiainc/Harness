@@ -1,6 +1,38 @@
 //! OS-level sandboxing for commands run by the Harness agent.
 //!
-//! See the crate README for the threat model and platform matrix.
+//! A [`SandboxPolicy`] says what a command may read, write and connect to. A
+//! [`SandboxBackend`] turns a [`SandboxCommand`] plus a policy into a [`WrappedCommand`]: the same
+//! command line prefixed with an OS sandbox launcher (`sandbox-exec` with a generated Seatbelt
+//! profile on macOS, `bwrap` on Linux). [`Sandbox`] runs the result with bounded output, a
+//! timeout and cancellation.
+//!
+//! Nothing here calls into the kernel directly, so the crate stays `#![forbid(unsafe_code)]`;
+//! confinement is delegated to the platform launchers.
+//!
+//! Selection **fails closed**: a policy that asks for confinement never runs unconfined because
+//! the platform sandbox is missing. Only [`SandboxMode::DangerFullAccess`] runs without one.
+//!
+//! ```no_run
+//! use harness_sandbox::{Sandbox, SandboxCommand, SandboxPolicy, SpawnOptions};
+//! use tokio_util::sync::CancellationToken;
+//!
+//! # async fn example() -> Result<(), harness_sandbox::SandboxError> {
+//! let policy = SandboxPolicy::workspace_write("/path/to/workspace");
+//! let sandbox = Sandbox::for_policy(&policy)?;
+//! let command = SandboxCommand::new("cargo", "/path/to/workspace").arg("test");
+//! let output = sandbox
+//!     .run(&command, &policy, SpawnOptions::default(), CancellationToken::new())
+//!     .await?;
+//! if let Some(denial) = &output.denial {
+//!     // Ask the user whether to retry with wider permissions.
+//!     eprintln!("likely blocked by the sandbox: {}", denial.evidence);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! See the crate README for the threat model, what is and is not protected, and the platform
+//! matrix.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
