@@ -484,7 +484,9 @@ dependencies = [
  "harness-provider",
  "harness-runtime",
  "harness-tools",
+ "serde_json",
  "tokio",
+ "tokio-util",
  "tracing-subscriber",
 ]
 

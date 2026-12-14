@@ -335,10 +335,11 @@ mod tests {
 
     #[test]
     fn fragmented_tool_call_is_assembled_once() {
-        let mut pending = PendingToolCall::default();
-        pending.id = "call-1".into();
-        pending.name = "read_file".into();
-        pending.arguments = "{\"path\":".into();
+        let mut pending = PendingToolCall {
+            id: "call-1".into(),
+            name: "read_file".into(),
+            arguments: "{\"path\":".into(),
+        };
         pending.arguments.push_str("\"a.rs\"}");
         let call = pending.finish().unwrap();
         assert_eq!(call.arguments, json!({"path":"a.rs"}));

@@ -73,10 +73,6 @@ mod tests {
         atomic_write(&path, b"first").await.unwrap();
         atomic_write(&path, b"second").await.unwrap();
         assert_eq!(fs::read_to_string(&path).await.unwrap(), "second");
-        assert_eq!(
-            fs::read_dir(temp.path()).await.unwrap().next_entry().await.unwrap().is_some(),
-            true
-        );
         let mut entries = fs::read_dir(temp.path()).await.unwrap();
         let mut count = 0;
         while entries.next_entry().await.unwrap().is_some() {
