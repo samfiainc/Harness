@@ -557,26 +557,48 @@ fn normalize_path(path: &str) -> String {
     }
 }
 
+/// A program and its argument vector as one command line.
 fn with_args(program: &str, args: Option<&Value>) -> String {
-    let mut line = program.to_owned();
-    if let Some(Value::Array(args)) = args {
-        let rest = join_argv(args);
-        if !rest.is_empty() {
-            line.push(' ');
-            line.push_str(&rest);
-        }
+    let Some(Value::Array(args)) = args else {
+        // No argument vector: `program` may itself be a whole command line.
+        return program.to_owned();
+    };
+    let mut line = shell_quote(program);
+    let rest = join_argv(args);
+    if !rest.is_empty() {
+        line.push(' ');
+        line.push_str(&rest);
     }
     line
 }
 
+/// Join an argument vector into a command line that a shell would split back
+/// into the same arguments.
+///
+/// Rules and the command classifier read the result as a shell line, while
+/// the tool hands the vector to the program untouched. Joining with bare
+/// spaces would let an argument such as a lone `'` swallow its neighbours
+/// into what looks like one quoted string, hiding `-delete` or `--output=`
+/// from the classifier.
 fn join_argv(argv: &[Value]) -> String {
     argv.iter()
         .map(|part| match part {
-            Value::String(text) => text.clone(),
-            other => other.to_string(),
+            Value::String(text) => shell_quote(text),
+            other => shell_quote(&other.to_string()),
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// `argument` as a single shell word: unchanged when it is plainly one,
+/// single-quoted otherwise.
+fn shell_quote(argument: &str) -> String {
+    let plain = !argument.is_empty()
+        && argument.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-')
+        });
+    if plain { argument.to_owned() } else { format!("'{}'", argument.replace('\'', "'\\''")) }
 }
 
 fn has_shell_control(subject: &str) -> bool {
@@ -887,6 +909,56 @@ mod tests {
         // The subject shown to the user stays what the model wrote.
         let read = call("read_file", json!({ "path": "./a/../b" }));
         assert_eq!(call_subject(&read).as_deref(), Some("./a/../b"));
+    }
+
+    #[test]
+    fn argv_arguments_cannot_pose_as_quoted_text_to_the_classifier() {
+        let permissions = Permissions::new(PermissionMode::Plan)
+            .with_command_classifier(standard_command_classifier());
+        let kind = ToolKind::Execute;
+        let argv = |command: &str, args: &[&str]| {
+            call("run_command", json!({ "command": command, "args": args }))
+        };
+        // Sanity: plain read-only argv calls pass, plain destructive ones do not.
+        assert_eq!(
+            permissions.evaluate(&argv("find", &[".", "-name", "*.rs"]), kind),
+            PermissionOutcome::Allow
+        );
+        assert_ne!(
+            permissions.evaluate(&argv("find", &[".", "-delete"]), kind),
+            PermissionOutcome::Allow
+        );
+        // Lone quote characters are ordinary arguments to the program, but
+        // joined with spaces they would make everything between them look
+        // like one harmless quoted string.
+        let hidden = [
+            argv("find", &[".", "-name", "'", "-o", "-delete", "-o", "-name", "'"]),
+            argv("find", &[".", "-name", "\"", "-o", "-delete", "-o", "-name", "\""]),
+            argv("git", &["log", "'", "--output=stolen.txt", "'"]),
+            call(
+                "run_command",
+                json!({ "command": ["find", ".", "-name", "'", "-o", "-delete", "'"] }),
+            ),
+        ];
+        for sneaky in hidden {
+            assert_ne!(
+                permissions.evaluate(&sneaky, kind),
+                PermissionOutcome::Allow,
+                "{:?} must not be classified read-only",
+                call_subject(&sneaky)
+            );
+        }
+        // Arguments that need no quoting read as before, and ones that do are
+        // quoted the way a shell would need them.
+        assert_eq!(
+            call_subject(&argv("cargo", &["test", "-p", "core", "--", "a::b"])).as_deref(),
+            Some("cargo test -p core -- a::b")
+        );
+        assert_eq!(
+            call_subject(&argv("git", &["commit", "-m", "it's done"])).as_deref(),
+            Some("git commit -m 'it'\\''s done'")
+        );
+        assert_eq!(call_subject(&argv("echo", &[""])).as_deref(), Some("echo ''"));
     }
 
     #[test]
