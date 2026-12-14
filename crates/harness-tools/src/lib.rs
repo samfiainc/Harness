@@ -29,6 +29,7 @@ mod run_command;
 mod search;
 mod tool;
 mod tree;
+pub mod truncate;
 mod workspace;
 mod write_file;
 
@@ -64,6 +65,7 @@ pub use run_command::RunCommand;
 pub use search::SearchContent;
 pub use tool::{SharedTool, Tool, ToolContext, ToolOutput};
 pub use tree::DirectoryTree;
+pub use truncate::{Truncated, truncate_head, truncate_line, truncate_middle};
 pub use workspace::Workspace;
 pub use write_file::WriteFile;
 
