@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     approval::TerminalApprovals,
     cli::AgentArgs,
+    config,
     input::Input,
     provider::{self, ModelSelection},
     render::{Renderer, Style},
@@ -54,6 +55,14 @@ impl App {
             .map_err(|error| anyhow!("invalid workspace {}: {error}", workspace.display()))?
             .root()
             .to_path_buf();
+        let style = Style::detect();
+        let resolved = config::apply(args.clone(), &workspace, &data_dir)?;
+        if !quiet {
+            for note in &resolved.notes {
+                eprintln!("{} {note}", style.yellow("note:"));
+            }
+        }
+        let args = &resolved.args;
         let store = Arc::new(
             FileSessionStore::new(data_dir.join("sessions"))
                 .await
@@ -76,7 +85,6 @@ impl App {
             config.max_output_tokens = max_output_tokens;
         }
 
-        let style = Style::detect();
         let input = Arc::new(Input::spawn());
         let approvals =
             if quiet { None } else { TerminalApprovals::if_interactive(style, input.clone()) };
