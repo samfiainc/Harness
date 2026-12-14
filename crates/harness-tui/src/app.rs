@@ -23,10 +23,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    AppState, ApprovalResponder, Command, CommandHandler, CommandOutcome, CustomCommands,
-    ExportFormat, NoticeLevel, Overlay, PromptHistory, RunState, SessionChoice, SessionPicker,
-    Submission, ThemeName, TranscriptView, UnavailableCommands, UnconfiguredApprovals, clipboard,
-    commands, completion, gitinfo, history,
+    AppState, ApprovalResponder, Command, CommandHandler, CommandOutcome, CopyTarget,
+    CustomCommands, ExportFormat, NoticeLevel, Overlay, PromptHistory, RunState, SessionChoice,
+    SessionPicker, Submission, ThemeName, TranscriptView, UnavailableCommands,
+    UnconfiguredApprovals, clipboard, commands, completion, gitinfo, history,
     keys::{self, Action},
     terminal::{self, TerminalGuard},
     ui,
@@ -619,7 +619,7 @@ impl Shell {
                     },
                 );
             }
-            Command::Copy => self.copy_last_response(),
+            Command::Copy(target) => self.copy(target),
             Command::Diff => self.spawn_diff(),
             Command::Sessions => self.open_picker().await,
             Command::New => self.new_session().await,
@@ -792,23 +792,46 @@ impl Shell {
         }
     }
 
-    fn copy_last_response(&mut self) {
-        let Some(text) = self.state.last_assistant_text().map(str::to_owned) else {
-            self.state.push_notice(NoticeLevel::Warning, "there is no response to copy yet");
+    /// Copies the last response, or its last code block, through the terminal.
+    fn copy(&mut self, target: CopyTarget) {
+        let (what, text) = match target {
+            CopyTarget::Response => {
+                ("response", self.state.last_assistant_text().map(str::to_owned))
+            }
+            CopyTarget::Code => ("code block", self.state.last_code_block()),
+        };
+        let Some(text) = text.filter(|text| !text.is_empty()) else {
+            self.state.push_notice(
+                NoticeLevel::Warning,
+                match target {
+                    CopyTarget::Response => "there is no response to copy yet",
+                    CopyTarget::Code => "no response contains a code block to copy",
+                },
+            );
             return;
         };
         match clipboard::osc52(&text) {
             Some(sequence) => {
                 self.terminal_output.push(sequence);
+                let detail = match target {
+                    CopyTarget::Response => String::new(),
+                    CopyTarget::Code => {
+                        let lines = text.lines().count();
+                        format!(" ({lines} line{} of code)", if lines == 1 { "" } else { "s" })
+                    }
+                };
                 self.state.push_notice(
                     NoticeLevel::Info,
-                    format!("copied {} characters to the clipboard", text.chars().count()),
+                    format!(
+                        "copied {} characters to the clipboard{detail}",
+                        text.chars().count()
+                    ),
                 );
             }
             None => self.state.push_notice(
                 NoticeLevel::Warning,
                 format!(
-                    "the response is too large to copy through the terminal ({} bytes; the limit is {})",
+                    "the {what} is too large to copy through the terminal ({} bytes; the limit is {})",
                     text.len(),
                     clipboard::MAX_CLIPBOARD_BYTES
                 ),
@@ -1435,6 +1458,8 @@ mod tests {
         assert_eq!(harness.shell.terminal_output, [clipboard::osc52("The answer.").unwrap()]);
         assert!(harness.notices().iter().any(|notice| notice.contains("copied 11 characters")));
 
+        harness.submit("/copy code").await;
+        assert!(harness.notices().pop().unwrap().contains("no response contains a code block"));
         harness.submit("/tasks").await;
         assert!(harness.notices().pop().unwrap().contains("no task list yet"));
         harness.submit("/help").await;
@@ -1480,6 +1505,35 @@ mod tests {
         harness.submit("/mode ask").await;
         assert_eq!(permissions.mode(), PermissionMode::Ask);
         harness.settle().await;
+    }
+
+    #[tokio::test]
+    async fn copy_code_takes_the_last_code_block_of_the_newest_response_that_has_one() {
+        let first = "Run this:\n\n```sh\ncargo build\n```\n\nthen:\n\n1. Test\n   ```bash\n   cargo test \\\n     --workspace\n   ```\n";
+        let provider = ScriptedProvider::text(first);
+        provider.push(harness_provider::text_response(
+            "No code in this one.",
+            harness_core::Usage::default(),
+        ));
+        let mut harness = harness(provider, TuiOptions::default()).await;
+        harness.submit("how do I build?").await;
+        harness.settle().await;
+        harness.submit("thanks").await;
+        harness.settle().await;
+
+        harness.submit("/copy code").await;
+        let code = "cargo test \\\n  --workspace";
+        assert_eq!(harness.shell.terminal_output, [clipboard::osc52(code).unwrap()]);
+        assert_eq!(
+            harness.notices().pop().unwrap(),
+            "copied 26 characters to the clipboard (2 lines of code)"
+        );
+        harness.submit("/copy").await;
+        assert_eq!(
+            harness.shell.terminal_output[1],
+            clipboard::osc52("No code in this one.").unwrap(),
+            "a bare /copy still takes the whole last response"
+        );
     }
 
     #[tokio::test]

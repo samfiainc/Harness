@@ -299,7 +299,7 @@ mod tests {
         assert_eq!(completion.kind, CompletionKind::Command);
         assert_eq!(completion.range, 0..2);
         let labels: Vec<&str> = completion.items.iter().map(|item| item.label.as_str()).collect();
-        assert_eq!(labels, ["/clear", "/compact [focus]", "/cost", "/copy"]);
+        assert_eq!(labels, ["/clear", "/compact [focus]", "/cost", "/copy [code]"]);
         assert!(completion.items[0].runnable);
         assert_eq!(completion.items[1].replacement, "/compact ");
         assert!(!completion.items[1].runnable);
@@ -340,7 +340,7 @@ mod tests {
     fn selection_wraps_in_both_directions() {
         let mut completion = compute(&input("/c"), &[], &[]).unwrap();
         completion.select_previous();
-        assert_eq!(completion.selected_item().unwrap().label, "/copy");
+        assert_eq!(completion.selected_item().unwrap().label, "/copy [code]");
         completion.select_next();
         assert_eq!(completion.selected, 0);
     }

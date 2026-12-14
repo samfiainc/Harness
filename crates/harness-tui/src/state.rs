@@ -1424,6 +1424,18 @@ impl AppState {
         })
     }
 
+    /// The most recent fenced code block the model wrote, for `/copy code`: the last
+    /// block of the newest response that has one.
+    #[must_use]
+    pub fn last_code_block(&self) -> Option<String> {
+        self.transcript.iter().rev().find_map(|entry| match entry {
+            TranscriptEntry::Message { role: Role::Assistant, text, .. } => {
+                crate::markdown::code_blocks(text).pop()
+            }
+            _ => None,
+        })
+    }
+
     #[must_use]
     pub const fn usage(&self) -> Usage {
         self.usage
@@ -2359,9 +2371,8 @@ mod tests {
         let popup = state.completion().unwrap();
         assert_eq!(popup.selected_item().unwrap().label, "/compact [focus]", "selection is stable");
         state.completion_mut().unwrap().select_next();
-        state.completion_mut().unwrap().select_next();
         assert!(state.accept_completion(), "an argument-less command can run on accept");
-        assert_eq!(state.input().value(), "/copy");
+        assert_eq!(state.input().value(), "/cost");
         state.dismiss_completion();
         assert!(state.completion().is_none());
     }

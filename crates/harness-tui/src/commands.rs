@@ -36,6 +36,16 @@ impl fmt::Display for ExportFormat {
     }
 }
 
+/// What `/copy` puts on the clipboard.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CopyTarget {
+    /// The whole last response, as Markdown source.
+    #[default]
+    Response,
+    /// The last fenced code block the model wrote, without its fence.
+    Code,
+}
+
 /// A parsed slash command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
@@ -69,8 +79,8 @@ pub enum Command {
     Undo,
     /// Show token usage and estimated cost.
     Cost,
-    /// Copy the last assistant message to the clipboard.
-    Copy,
+    /// Copy the last assistant message, or its last code block, to the clipboard.
+    Copy(CopyTarget),
     /// Leave the application.
     Quit,
     /// Switch theme, or cycle to the next one.
@@ -97,7 +107,7 @@ impl Command {
             Self::Diff => "diff",
             Self::Undo => "undo",
             Self::Cost => "cost",
-            Self::Copy => "copy",
+            Self::Copy(_) => "copy",
             Self::Quit => "quit",
             Self::Theme(_) => "theme",
         };
@@ -249,8 +259,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "copy",
         aliases: &[],
-        argument: "",
-        summary: "Copy the last response to the clipboard",
+        argument: "[code]",
+        summary: "Copy the last response, or its last code block",
     },
     CommandSpec {
         name: "theme",
@@ -363,7 +373,14 @@ pub fn parse(input: &str) -> Result<Command, CommandError> {
         "diff" => no_argument(Command::Diff),
         "undo" => no_argument(Command::Undo),
         "cost" => no_argument(Command::Cost),
-        "copy" => no_argument(Command::Copy),
+        "copy" => match argument_text.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            None | Some("response" | "all") => Ok(Command::Copy(CopyTarget::Response)),
+            Some("code" | "block") => Ok(Command::Copy(CopyTarget::Code)),
+            Some(other) => Err(CommandError::InvalidArgument {
+                command: "copy",
+                message: format!("unknown target `{other}`; expected nothing or `code`"),
+            }),
+        },
         "quit" => no_argument(Command::Quit),
         _ => match argument_text {
             None => Ok(Command::Theme(None)),
@@ -552,6 +569,9 @@ mod tests {
         assert_eq!(parse("/permissions"), Ok(Command::Permissions { clear: false }));
         assert_eq!(parse("/permissions clear"), Ok(Command::Permissions { clear: true }));
         assert!(parse("/permissions grant").unwrap_err().to_string().contains("`clear`"));
+        assert_eq!(parse("/copy"), Ok(Command::Copy(CopyTarget::Response)));
+        assert_eq!(parse("/copy code"), Ok(Command::Copy(CopyTarget::Code)));
+        assert!(parse("/copy everything").unwrap_err().to_string().contains("`code`"));
         assert_eq!(parse("/fork"), Ok(Command::Fork));
         assert_eq!(parse("/status"), Ok(Command::Status));
         assert!(matches!(

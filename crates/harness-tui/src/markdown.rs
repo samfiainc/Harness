@@ -41,6 +41,59 @@ pub(crate) fn render(source: &str, theme: &Theme, options: MarkdownOptions) -> V
     render_blocks(&lines, context)
 }
 
+/// The contents of every fenced code block in `source`, in order, without their
+/// fences or the fence's indentation. A block still open at the end of the text (a
+/// response that is streaming or was cut off) is included.
+#[must_use]
+pub(crate) fn code_blocks(source: &str) -> Vec<String> {
+    /// The fence character and run length a line opens or closes with, if any.
+    fn fence(trimmed: &str) -> Option<(char, usize)> {
+        let marker = trimmed.chars().next().filter(|marker| matches!(marker, '`' | '~'))?;
+        let length = trimmed.chars().take_while(|character| *character == marker).count();
+        (length >= 3).then_some((marker, length))
+    }
+
+    let mut blocks = Vec::new();
+    // The open block: fence character, fence length, fence indentation, body so far.
+    let mut open: Option<(char, usize, usize, String)> = None;
+    for line in source.lines() {
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        match &mut open {
+            None => {
+                // A backtick fence's info string cannot itself contain backticks; that
+                // is inline code such as ```x```.
+                if let Some((marker, length)) = fence(trimmed)
+                    && (marker != '`' || !trimmed[length..].contains('`'))
+                {
+                    open = Some((marker, length, indent, String::new()));
+                }
+            }
+            Some((marker, length, fence_indent, body)) => {
+                let closes = fence(trimmed).is_some_and(|(closing, closing_length)| {
+                    closing == *marker
+                        && closing_length >= *length
+                        && trimmed[closing_length..].trim().is_empty()
+                });
+                if closes {
+                    blocks.push(std::mem::take(body));
+                    open = None;
+                } else {
+                    body.push_str(&line[indent.min(*fence_indent)..]);
+                    body.push('\n');
+                }
+            }
+        }
+    }
+    blocks.extend(open.map(|(.., body)| body));
+    for block in &mut blocks {
+        if block.ends_with('\n') {
+            block.pop();
+        }
+    }
+    blocks
+}
+
 /// Finds the largest byte offset at which a still-growing Markdown text can be split so
 /// that everything before it is final: rendering the two parts separately (with one blank
 /// line between) gives exactly what rendering the whole text would, and stays so however
@@ -1065,6 +1118,24 @@ mod tests {
     use crate::{ThemeName, text::line_text};
 
     use super::*;
+
+    #[test]
+    fn code_blocks_are_extracted_without_fences_or_fence_indentation() {
+        let source = "Intro `inline` text\n\n```rust\nfn main() {\n    run();\n}\n```\n\n~~~\nplain ``` inside\n~~~\n\n- item\n\n  ```sh\n  echo one\n    echo indented\n  ```\n";
+        assert_eq!(
+            code_blocks(source),
+            ["fn main() {\n    run();\n}", "plain ``` inside", "echo one\n  echo indented"]
+        );
+        // A longer fence holds shorter ones; a closing fence needs the same character.
+        assert_eq!(code_blocks("````md\n```\ninner\n```\n````"), ["```\ninner\n```"]);
+        assert_eq!(code_blocks("```\na\n~~~\nb\n```"), ["a\n~~~\nb"]);
+        // Inline triple backticks are not a fence; an unterminated block is kept.
+        assert!(code_blocks("use ```x``` here").is_empty());
+        assert_eq!(code_blocks("text\n```py\nprint(1)\nprint(2)"), ["print(1)\nprint(2)"]);
+        assert_eq!(code_blocks("```\n```"), [""]);
+        assert!(code_blocks("no code at all").is_empty());
+        assert!(code_blocks("").is_empty());
+    }
 
     fn theme() -> Theme {
         Theme::named(ThemeName::Dark)
