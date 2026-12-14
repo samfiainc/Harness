@@ -1,0 +1,17 @@
+[package]
+name = "harness-lsp"
+description = "Async Language Server Protocol client for Harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+lsp-types = "0.94.1"
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
