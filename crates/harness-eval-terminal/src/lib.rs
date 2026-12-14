@@ -7,6 +7,8 @@
 //! are not an OS security sandbox; benchmark and verifier code must run in an appropriate external
 //! sandbox when it is untrusted.
 
+#![forbid(unsafe_code)]
+
 mod artifact;
 mod command;
 mod error;

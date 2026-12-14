@@ -221,14 +221,17 @@ where
 #[cfg(unix)]
 async fn terminate(child: &mut Child) -> Result<(), EvalError> {
     if let Some(pid) = child.id() {
-        // The command was started with process_group(0), so this kills only its private group.
-        let result = unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(EvalError::io("verifier process group", error));
-            }
-        }
+        // The command was started with process_group(0), so the negative pid addresses only its
+        // private group. The signal is sent with kill(1) because the crate forbids unsafe code.
+        // A group that has already exited makes kill fail, which is not an error here.
+        tokio::process::Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map_err(|error| EvalError::io("kill", error))?;
     }
     let _ = child.kill().await;
     Ok(())
