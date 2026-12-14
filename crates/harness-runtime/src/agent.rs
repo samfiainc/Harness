@@ -10,7 +10,9 @@ use harness_core::{
     Event, EventKind, FinishReason, Message, MessageId, Role, RunId, RuntimeConfig, Session,
     SessionId, SessionStatus, ToolCall, ToolResult, Usage,
 };
-use harness_provider::{CompletionRequest, ModelProvider, StopReason, StreamEvent};
+use harness_provider::{
+    CompletionRequest, ModelProvider, StopReason, StreamEvent, invalid_tool_arguments,
+};
 use harness_tools::{Checkpoint, ToolContext, ToolRegistry, Workspace};
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -461,7 +463,9 @@ impl Agent {
 
     fn runs_concurrently(&self, call: &ToolCall) -> bool {
         let kind = self.tools.kind(&call.name);
-        kind.is_read_only() && self.permissions.evaluate(call, kind) == PermissionOutcome::Allow
+        kind.is_read_only()
+            && invalid_tool_arguments(&call.arguments).is_none()
+            && self.permissions.evaluate(call, kind) == PermissionOutcome::Allow
     }
 
     async fn record_result(
@@ -494,6 +498,16 @@ impl Agent {
         // which tells the model what went wrong instead of blaming permissions.
         if !self.tools.contains(&call.name) {
             return Ok(Authorization::Granted);
+        }
+        // The provider could not parse what the model streamed (usually a
+        // response cut off mid-call). Running the tool on a marker object
+        // would only confuse it, so explain the real problem instead.
+        if let Some(problem) = invalid_tool_arguments(&call.arguments) {
+            return Ok(Authorization::Refused(format!(
+                "The arguments for this call were not a valid JSON object ({problem}), so the \
+                 tool was not run. Issue the call again with complete, valid arguments; if the \
+                 content is very large, split it into smaller calls."
+            )));
         }
         let kind = self.tools.kind(&call.name);
         let reason = match self.permissions.evaluate(call, kind) {

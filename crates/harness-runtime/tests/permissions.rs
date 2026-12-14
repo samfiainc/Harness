@@ -412,3 +412,34 @@ async fn unknown_tools_are_reported_as_unknown_rather_than_unapproved() {
     assert!(session.messages[2].text().contains("unknown tool: no_such_tool"));
     assert!(approvals.requests().is_empty(), "nobody should be asked about a tool that cannot run");
 }
+
+#[tokio::test]
+async fn unparseable_tool_arguments_are_explained_instead_of_executed() {
+    let temp = tempdir().unwrap();
+    let marker = json!({
+        harness_provider::INVALID_TOOL_ARGUMENTS_KEY: {"error": "unexpected end of input"}
+    });
+    assert!(harness_provider::invalid_tool_arguments(&marker).is_some());
+    let provider = Arc::new(ScriptedProvider::new([
+        tool_turn([
+            ToolCall::new("write_file", marker.clone()),
+            ToolCall::new("read_file", marker),
+        ]),
+        text_response("Retrying.", Usage::default()),
+    ]));
+    let agent = Agent::new(
+        provider,
+        Arc::new(MemoryStore::new()),
+        standard_registry(),
+        RuntimeConfig::default(),
+    );
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    agent.run(&mut session, "go", CancellationToken::new()).await.unwrap();
+    for index in [2, 3] {
+        let result = session.messages[index].text();
+        assert!(result.contains("not a valid JSON object"), "{result}");
+        assert!(result.contains("unexpected end of input"), "{result}");
+        assert_eq!(session.messages[index].metadata["is_error"], true);
+    }
+}
