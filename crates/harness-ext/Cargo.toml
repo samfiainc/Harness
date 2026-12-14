@@ -1,0 +1,12 @@
+[package]
+name = "harness-ext"
+description = "Extensibility layer for Harness: hooks, skills, commands, agents, and layered instructions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true

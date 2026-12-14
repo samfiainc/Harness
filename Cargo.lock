@@ -889,6 +889,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-ext"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "harness-lsp"
 version = "0.1.0"
 dependencies = [
