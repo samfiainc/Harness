@@ -746,9 +746,19 @@ impl ShellConfig {
         let mut command = Command::new("cmd");
         // `cmd` parses the remainder of its command line itself, so it must not be quoted
         // the way ordinary arguments are.
-        command.args(["/D", "/S", "/C"]).raw_arg(line);
+        command.args(["/D", "/S", "/C"]).raw_arg(cmd_command_argument(line));
         command
     }
+}
+
+/// The text that follows `cmd /S /C` to run `line` exactly as written.
+///
+/// With `/S`, `cmd` removes the first and the last quote of what follows `/C` whenever it
+/// starts with a quote, which would mangle a line such as `"C:\Program Files\x.exe" "a b"`.
+/// Wrapping the whole line in one more pair of quotes gives it that pair to remove.
+#[cfg_attr(not(windows), allow(dead_code, reason = "only `cmd` needs this quoting"))]
+fn cmd_command_argument(line: &str) -> String {
+    format!("\"{line}\"")
 }
 
 /// Whether a `bash` executable is on `PATH`. Looked up once per process.
@@ -897,6 +907,16 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::Workspace;
+
+    #[test]
+    fn cmd_lines_are_wrapped_in_the_quotes_cmd_strips() {
+        assert_eq!(cmd_command_argument("echo hi"), r#""echo hi""#);
+        assert_eq!(
+            cmd_command_argument(r#""C:\Program Files\x.exe" "a b""#),
+            r#"""C:\Program Files\x.exe" "a b"""#
+        );
+        assert_eq!(cmd_command_argument(""), r#""""#);
+    }
 
     #[cfg(unix)]
     fn hermetic() -> Bash {
