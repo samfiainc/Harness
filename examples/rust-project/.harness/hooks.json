@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|multi_edit|apply_patch",
+        "hooks": [
+          { "type": "command", "command": "\"$HARNESS_PROJECT_DIR\"/.harness/hooks/rustfmt-changed.sh", "timeout": 30 }
+        ]
+      }
+    ]
+  }
+}
