@@ -12,6 +12,8 @@ mod dataset;
 mod error;
 mod execution;
 mod patch;
+mod predictions;
+mod task;
 
 pub use artifact::{
     ARTIFACT_MANIFEST_FILE, ARTIFACT_SCHEMA_VERSION, ArtifactDescriptor, ArtifactManifest,
@@ -25,3 +27,5 @@ pub use dataset::{DATASET_SCHEMA_VERSION, DatasetManifest, SweBenchInstance};
 pub use error::EvalError;
 pub use execution::{CommandDescriptor, ContainerDescriptor, MountDescriptor, NetworkMode};
 pub use patch::extract_patch;
+pub use predictions::{Prediction, PredictionSet, read_predictions_jsonl, write_predictions_jsonl};
+pub use task::{DEFAULT_TASK_TIMEOUT_MS, SUITE_NOTE};

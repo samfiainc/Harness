@@ -918,12 +918,15 @@ dependencies = [
 name = "harness-eval-swe"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
+ "harness-eval",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
