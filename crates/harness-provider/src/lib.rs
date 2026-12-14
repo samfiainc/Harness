@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod anthropic;
+mod catalog;
 mod error;
 mod gemini;
 mod mock;
@@ -13,6 +14,10 @@ mod provider;
 mod types;
 
 pub use anthropic::AnthropicProvider;
+pub use catalog::{
+    CatalogModelId, ModelCapabilities, ModelCatalog, ModelCatalogError, ModelLimits, ModelOption,
+    ModelSpec, ProviderId, WireModelId,
+};
 pub use error::{ProviderError, ProviderErrorKind};
 pub use gemini::GeminiProvider;
 pub use mock::{ScriptedProvider, text_response};
