@@ -5,12 +5,9 @@ mod support;
 
 use std::{fs, time::Duration};
 
-use async_trait::async_trait;
-use harness_core::{Event, Session, SessionId};
-use harness_runtime::{
-    FileSessionStore, FileStoreOptions, LockTiming, SessionStore, SessionSummary, StoreError,
-};
-use support::{durable, saved_session, session_dir};
+use harness_core::SessionId;
+use harness_runtime::{FileSessionStore, FileStoreOptions, LockTiming, SessionStore, StoreError};
+use support::{MinimalStore, durable, saved_session, session_dir};
 use tempfile::tempdir;
 
 fn lock_path(root: &std::path::Path, id: SessionId) -> std::path::PathBuf {
@@ -217,32 +214,6 @@ async fn breaking_a_lock_frees_the_session_and_the_old_holder_notices() {
     drop(displaced_guard);
     assert!(lock_path(temp.path(), session.id).exists());
     assert!(!successor.is_lost());
-}
-
-/// A store that implements only the required methods.
-struct MinimalStore;
-
-#[async_trait]
-impl SessionStore for MinimalStore {
-    async fn save(&self, _: &Session) -> Result<(), StoreError> {
-        Ok(())
-    }
-
-    async fn append(&self, _: &Event) -> Result<(), StoreError> {
-        Ok(())
-    }
-
-    async fn load(&self, id: SessionId) -> Result<Session, StoreError> {
-        Err(StoreError::NotFound(id))
-    }
-
-    async fn events(&self, id: SessionId) -> Result<Vec<Event>, StoreError> {
-        Err(StoreError::NotFound(id))
-    }
-
-    async fn list(&self) -> Result<Vec<SessionSummary>, StoreError> {
-        Ok(Vec::new())
-    }
 }
 
 #[tokio::test]

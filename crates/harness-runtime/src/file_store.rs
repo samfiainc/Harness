@@ -29,6 +29,8 @@ use crate::{
 pub(crate) const SNAPSHOT_FILE: &str = "session.json";
 pub(crate) const EVENTS_FILE: &str = "events.jsonl";
 const TEMPORARY_SUFFIX: &str = ".tmp";
+/// Prefix of a session directory that was moved aside to be deleted.
+const DELETED_PREFIX: &str = ".deleted-";
 /// Temporary files older than this were abandoned by a crashed writer.
 const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(60);
 
@@ -95,7 +97,9 @@ impl FileSessionStore {
     async fn open(root: PathBuf, shared: Shared) -> Result<Self, StoreError> {
         let created = root.clone();
         blocking(move || {
-            fs::create_dir_all(&created).map_err(|error| StoreError::io(&created, error))
+            fs::create_dir_all(&created).map_err(|error| StoreError::io(&created, error))?;
+            remove_deleted_leftovers(&created);
+            Ok(())
         })
         .await?;
         Ok(Self { root, shared: Arc::new(shared) })
@@ -255,6 +259,16 @@ impl SessionStore for FileSessionStore {
         Ok(lock.into_guard())
     }
 
+    /// Removes the session directory. The directory is first renamed out of
+    /// the way in one step, so a concurrent reader sees the whole session or
+    /// none of it, never a directory with some files already gone.
+    async fn delete(&self, id: SessionId) -> Result<(), StoreError> {
+        let shared = Arc::clone(&self.shared);
+        let root = self.root.clone();
+        let directory = self.session_dir(id);
+        blocking(move || shared.delete(id, &root, &directory)).await
+    }
+
     async fn list(&self) -> Result<Vec<SessionSummary>, StoreError> {
         let root = self.root.clone();
         blocking(move || {
@@ -266,6 +280,9 @@ impl SessionStore for FileSessionStore {
             let mut sessions = Vec::new();
             for entry in directories {
                 let entry = entry.map_err(|error| StoreError::io(&root, error))?;
+                if !is_session_directory_name(&entry.file_name()) {
+                    continue;
+                }
                 let path = entry.path().join(SNAPSHOT_FILE);
                 match fs::read(&path) {
                     Ok(bytes) => {
@@ -363,6 +380,24 @@ fn remove_stale_temporaries(directory: &Path) {
             .is_some_and(|age| age >= STALE_TEMPORARY_AGE);
         if abandoned {
             let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether a name in the store's root is a session directory: a UUID in its
+/// 32-digit form. Everything else, such as a directory moved aside for
+/// deletion, is not a session.
+fn is_session_directory_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// Finishes deletions that a crash interrupted after the rename.
+fn remove_deleted_leftovers(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(DELETED_PREFIX) {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -687,6 +722,14 @@ impl SessionLog {
         open.write_pending(pending, path)
     }
 
+    /// Retires this state without writing anything: its session is being
+    /// deleted.
+    fn discard(&mut self) {
+        self.pending.clear();
+        self.open = None;
+        self.closed = true;
+    }
+
     /// Flushes and retires this state.
     fn close(&mut self) {
         if let Err(error) = self.flush() {
@@ -710,6 +753,11 @@ impl Drop for SessionLog {
 }
 
 type SharedLog = Arc<Mutex<SessionLog>>;
+
+/// Takes a session's log state out of the cache.
+fn take_cached_log(logs: &Mutex<LogCache>, session: SessionId) -> Option<SharedLog> {
+    lock(logs).entries.remove(&session).map(|entry| entry.log)
+}
 
 struct CacheEntry {
     log: SharedLog,
@@ -965,6 +1013,47 @@ impl Shared {
             next += 1;
         }
         session.next_sequence = next;
+    }
+
+    fn delete(&self, session: SessionId, root: &Path, directory: &Path) -> Result<(), StoreError> {
+        // Holding the lock both refuses a session that is in use and keeps
+        // anyone from claiming it while it is being removed.
+        let session_lock = session_lock::acquire(
+            directory,
+            session,
+            self.options.lock_timing,
+            self.probe.as_ref(),
+        )?;
+        let cached = take_cached_log(&self.logs, session);
+        if let Some(log) = cached {
+            lock(&log).discard();
+        }
+        let aside = root.join(format!(
+            "{DELETED_PREFIX}{}-{}",
+            session.into_uuid().simple(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        match fs::rename(directory, &aside) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::NotFound(session));
+            }
+            Err(error) => return Err(StoreError::io(directory, error)),
+        }
+        // The lock file moved with the directory, so there is nothing left
+        // for the guard to release.
+        drop(session_lock);
+        if let Err(error) = fs::remove_dir_all(&aside) {
+            // The session is gone for every reader; what is left is disk
+            // space, reclaimed the next time a store opens this root.
+            tracing::warn!(
+                %session,
+                path = %aside.display(),
+                %error,
+                "a deleted session's files could not be removed yet"
+            );
+        }
+        Ok(())
     }
 
     fn flush_all(&self) -> Result<(), StoreError> {

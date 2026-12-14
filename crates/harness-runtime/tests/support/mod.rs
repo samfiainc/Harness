@@ -3,8 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
+use async_trait::async_trait;
 use harness_core::{Event, EventKind, MessageId, Session, SessionId};
-use harness_runtime::{FileSessionStore, SessionStore};
+use harness_runtime::{FileSessionStore, SessionStore, SessionSummary, StoreError};
 
 pub fn session_dir(root: &Path, id: SessionId) -> PathBuf {
     root.join(id.into_uuid().simple().to_string())
@@ -43,4 +44,30 @@ pub fn lines(events: &[Event]) -> Vec<u8> {
         bytes.push(b'\n');
     }
     bytes
+}
+
+/// A store that implements only the required methods.
+pub struct MinimalStore;
+
+#[async_trait]
+impl SessionStore for MinimalStore {
+    async fn save(&self, _: &Session) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn append(&self, _: &Event) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn load(&self, id: SessionId) -> Result<Session, StoreError> {
+        Err(StoreError::NotFound(id))
+    }
+
+    async fn events(&self, id: SessionId) -> Result<Vec<Event>, StoreError> {
+        Err(StoreError::NotFound(id))
+    }
+
+    async fn list(&self) -> Result<Vec<SessionSummary>, StoreError> {
+        Ok(Vec::new())
+    }
 }
