@@ -104,9 +104,9 @@ The model asked for a tool that is not offered in this session:
 
 The model was stuck in a loop and Harness ended the run. The session is intact. Resume it with a prompt that changes the approach, or start again with more context.
 
-### The run exits with status 2
+### The run exits with status 3
 
-It reached `--max-steps` (default 200), or its last reply hit the output-token limit. With `--json`, `finish_reason` says which. Continue with `harness run "continue" --resume SESSION`. Status 2 is also what a mistyped flag gives; see [exit status](automation.md#exit-status).
+It reached `--max-steps` (default 200), or its last reply hit the output-token limit. With `--json`, `finish_reason` says which. Continue with `harness run "continue" --resume SESSION`. Status 2 means the command line itself was invalid; see [exit status](automation.md#exit-status).
 
 ## Project files are being ignored
 

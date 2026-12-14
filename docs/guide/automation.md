@@ -94,8 +94,8 @@ There is no cost field. The default text mode prints an estimated cost on standa
 | Value | Meaning | Exit status |
 | --- | --- | --- |
 | `completed` | The model finished its reply. | `0` |
-| `max_steps` | The run reached `--max-steps` (default 200). | `2` |
-| `max_tokens` | The model's last reply was cut off by the output-token limit. | `2` |
+| `max_steps` | The run reached `--max-steps` (default 200). | `3` |
+| `max_tokens` | The model's last reply was cut off by the output-token limit. | `3` |
 
 A run that is cancelled, that fails on a provider or internal error, or that is stopped for repeating itself produces no report; see [exit status](#exit-status). In the event stream such runs end with `run_finished` carrying `cancelled`, `provider_error`, or `tool_error`.
 
@@ -309,21 +309,20 @@ finished: completed - It says hello.
 | Status | Meaning | Standard output with `--json` |
 | --- | --- | --- |
 | `0` | The run completed (`finish_reason` `completed`). | the report |
-| `2` | The run stopped at a limit (`max_steps` or `max_tokens`). | the report |
+| `3` | The run stopped at a limit (`max_steps` or `max_tokens`). | the report |
 | `2` | The command line was invalid (unknown flag, missing prompt, bad `--mode`). | empty |
 | `130` | The run was cancelled with `Ctrl-C` / `SIGINT`. | empty |
 | `1` | Anything else: no provider configured, an invalid settings file or rule, a blocked prompt, a provider or storage failure, a run stopped for repeating itself. | empty |
 
-Status `2` has two meanings, because argument errors use the same number. Tell them apart by whether standard output holds a report:
+A run that stopped at a limit can be resumed:
 
 ```sh
-if report=$(harness --json run "$task" --mode accept-edits --max-steps 50); then
-    echo "completed"
-elif [ $? -eq 2 ] && [ -n "$report" ]; then
-    echo "stopped at a limit; resume with: harness run 'continue' --resume $(echo "$report" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session_id"])')"
-else
-    echo "failed; see the error above" >&2
-fi
+report=$(harness --json run "$task" --mode accept-edits --max-steps 50)
+case $? in
+    0) echo "completed" ;;
+    3) echo "stopped at a limit; resume with: harness run 'continue' --resume $(echo "$report" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session_id"])')" ;;
+    *) echo "failed; see the error above" >&2 ;;
+esac
 ```
 
 `SIGINT` once cancels gracefully: outstanding tool calls are given results, the terminal event is written, and the session stays valid and resumable. A second `SIGINT` exits immediately.

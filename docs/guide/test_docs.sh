@@ -956,9 +956,9 @@ check_absent "stream: no approval events without a handler" "approval_requested"
 
 hs --json run "read it" --provider mock --max-steps 1
 check "limit: finish_reason" '"finish_reason": "max_steps"'
-check_status "limit: exits 2" 2
+check_status "limit: exits 3" 3
 h run go --bogus
-check_status "usage error: also exits 2" 2
+check_status "usage error: exits 2" 2
 OUT=$("$HARNESS" -C "$W" --data-dir "$D" --json run "  " --provider mock 2>&1 < /dev/null)
 STATUS=$?
 check "empty prompt" "error: the prompt is empty"

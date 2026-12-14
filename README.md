@@ -35,7 +35,7 @@ harness run "fix the failing test in src/parser.rs and run the suite"
 | --- | --- |
 | `harness` / `harness tui` | Full-screen terminal UI: streaming markdown, tool cards with diffs, an approval dialog, `@file` completion, slash commands, themes. |
 | `harness chat` | A plain line-oriented conversation, for terminals where a full-screen UI is unwelcome. |
-| `harness run "task"` | One task, then exit. `--json` prints a final report; `--stream-json` prints every event as a JSON line. Exit status is `0` when the task completed, `2` when it stopped at a limit, `130` when cancelled. |
+| `harness run "task"` | One task, then exit. `--json` prints a final report; `--stream-json` prints every event as a JSON line. Exit status is `0` when the task completed, `3` when it stopped at a limit, `130` when cancelled. |
 | `harness serve` | The same agent behind a versioned HTTP + SSE + WebSocket API (`/v1`), for IDE extensions, web UIs, and scripts. See [`crates/harness-server`](crates/harness-server/README.md). |
 
 Useful flags on all of them:
