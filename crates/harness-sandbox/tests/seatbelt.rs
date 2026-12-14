@@ -191,6 +191,17 @@ async fn symlinks_cannot_be_used_to_write_outside_the_root() {
 }
 
 #[tokio::test]
+async fn hard_links_cannot_be_used_to_write_outside_the_root() {
+    let Some(sandbox) = seatbelt() else { return };
+    let fixture = Fixture::new();
+    let target = fixture.outside.join("readable.txt");
+    let script = format!("ln '{}' alias && echo pwned >> alias", target.display());
+    let output = run_in(&sandbox, &fixture.policy(), &fixture.root, &script).await;
+    assert!(!output.success());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside contents\n");
+}
+
+#[tokio::test]
 async fn a_symlinked_root_is_resolved_before_enforcement() {
     let Some(sandbox) = seatbelt() else { return };
     let fixture = Fixture::new();
