@@ -402,10 +402,18 @@ impl Agent {
         .await?;
         // A run that died between a tool call and its result leaves a
         // transcript no provider accepts; close the gap before continuing.
-        for (call_id, name) in dangling_tool_calls(&session.messages) {
-            let mut message = Message::tool(call_id, name, INTERRUPTED_TOOL_RESULT);
-            message.metadata = json!({ "is_error": true, "synthetic": true });
-            self.emit(session, Some(run_id), EventKind::Message(message)).await?;
+        let dangling = dangling_tool_calls(&session.messages);
+        if !dangling.is_empty() {
+            // Whether the interrupted run had announced a call decides
+            // whether it still needs announcing now.
+            let events = self.store.events(session.id).await?;
+            for call in &dangling {
+                let announced = events.iter().any(
+                    |event| matches!(&event.kind, EventKind::ToolCallStarted(started) if started.id == call.id),
+                );
+                self.answer_unrun(session, run_id, call, !announced, INTERRUPTED_TOOL_RESULT)
+                    .await?;
+            }
         }
         let prompt_context = match &self.hooks {
             Some(hooks) => match hooks.on_prompt(session.id, &prompt, &cancellation).await {
@@ -612,6 +620,8 @@ impl Agent {
                 // The transcript must stay well formed for a later resume:
                 // every call the model made gets a result, even an unrun one.
                 for call in &calls[index..] {
+                    self.emit(session, Some(run_id), EventKind::ToolCallStarted(call.clone()))
+                        .await?;
                     let result = ToolResult::failure(
                         call.id.clone(),
                         "Cancelled by the user before this tool ran.",
@@ -768,6 +778,28 @@ impl Agent {
             result.output.push_str(note);
         }
         let message = tool_result_message(call, &result);
+        self.emit(session, Some(run_id), EventKind::ToolCallFinished(result)).await?;
+        self.emit(session, Some(run_id), EventKind::Message(message)).await?;
+        Ok(())
+    }
+
+    /// Answer, on the tool's behalf, a call that did not run or whose result
+    /// was lost. Event consumers track calls by their start and finish
+    /// events, so the call is announced first unless it already was.
+    async fn answer_unrun(
+        &self,
+        session: &mut Session,
+        run_id: RunId,
+        call: &ToolCall,
+        announce: bool,
+        explanation: &str,
+    ) -> Result<(), RuntimeError> {
+        if announce {
+            self.emit(session, Some(run_id), EventKind::ToolCallStarted(call.clone())).await?;
+        }
+        let result = ToolResult::failure(call.id.clone(), explanation);
+        let mut message = tool_result_message(call, &result);
+        message.metadata["synthetic"] = json!(true);
         self.emit(session, Some(run_id), EventKind::ToolCallFinished(result)).await?;
         self.emit(session, Some(run_id), EventKind::Message(message)).await?;
         Ok(())
@@ -1031,14 +1063,9 @@ impl Agent {
     ) -> Result<RunReport, RuntimeError> {
         warn!(%error, "run stalled");
         // The final assistant turn's calls still need results to stay resumable.
-        for (call_id, name) in dangling_tool_calls(&session.messages) {
-            let mut message = Message::tool(
-                call_id,
-                name,
-                "Not run: the run was stopped for repeating identical tool calls.",
-            );
-            message.metadata = json!({ "is_error": true, "synthetic": true });
-            self.emit(session, Some(run_id), EventKind::Message(message)).await?;
+        for call in dangling_tool_calls(&session.messages) {
+            let reason = "Not run: the run was stopped for repeating identical tool calls.";
+            self.answer_unrun(session, run_id, &call, true, reason).await?;
         }
         self.emit(
             session,
@@ -1222,7 +1249,7 @@ const INTERRUPTED_TOOL_RESULT: &str = "This tool call was interrupted before it 
      before relying on it or repeating it.";
 
 /// Tool calls in the final assistant turn that have no result message yet.
-fn dangling_tool_calls(messages: &[Message]) -> Vec<(harness_core::ToolCallId, String)> {
+fn dangling_tool_calls(messages: &[Message]) -> Vec<ToolCall> {
     let Some(position) = messages
         .iter()
         .rposition(|message| message.role == Role::Assistant && !message.tool_calls.is_empty())
@@ -1237,7 +1264,7 @@ fn dangling_tool_calls(messages: &[Message]) -> Vec<(harness_core::ToolCallId, S
         .tool_calls
         .iter()
         .filter(|call| !answered.contains(&&call.id))
-        .map(|call| (call.id.clone(), call.name.clone()))
+        .cloned()
         .collect()
 }
 

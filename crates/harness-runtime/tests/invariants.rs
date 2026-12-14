@@ -125,8 +125,10 @@ async fn assert_invariants(store: &MemoryStore, session: &Session) -> Vec<Event>
         })
         .collect();
     assert_eq!(transcript, session.messages, "the event log replays to the transcript");
-    // Tool events: a call starts at most once, whatever starts also finishes,
-    // and a finished call is followed at once by its transcript message.
+    // Tool events: every call starts exactly once and finishes exactly once,
+    // including calls that were refused, cancelled before they ran, or
+    // answered on the tool's behalf; a finished call is followed at once by
+    // its transcript message, and no result message appears any other way.
     let mut started = HashSet::new();
     let mut finished = HashSet::new();
     for (index, event) in events.iter().enumerate() {
@@ -136,11 +138,20 @@ async fn assert_invariants(store: &MemoryStore, session: &Session) -> Vec<Event>
             }
             EventKind::ToolCallFinished(result) => {
                 assert!(finished.insert(result.call_id.clone()), "a call finished twice");
+                assert!(started.contains(&result.call_id), "a call finished without starting");
                 let next = events.get(index + 1).map(|event| &event.kind);
                 assert!(
                     matches!(next, Some(EventKind::Message(message))
                         if message.tool_call_id.as_ref() == Some(&result.call_id)),
                     "a finished call is not followed by its result message: {next:?}"
+                );
+            }
+            EventKind::Message(message) if message.role == Role::Tool => {
+                let previous = index.checked_sub(1).map(|previous| &events[previous].kind);
+                assert!(
+                    matches!(previous, Some(EventKind::ToolCallFinished(result))
+                        if Some(&result.call_id) == message.tool_call_id.as_ref()),
+                    "a result message was recorded without its ToolCallFinished: {previous:?}"
                 );
             }
             _ => {}
@@ -769,13 +780,7 @@ async fn a_recovered_crash_closes_the_run_that_crashed_and_the_session_resumes()
 
     let report = agent.run(&mut session, "continue", CancellationToken::new()).await.unwrap();
     assert_eq!(report.response, "Back again.");
-    let events = store.events(session.id).await.unwrap();
-    let runs = |wanted: fn(&EventKind) -> bool| -> Vec<_> {
-        events.iter().filter(|event| wanted(&event.kind)).map(|event| event.run_id).collect()
-    };
-    let started = runs(|kind| matches!(kind, EventKind::RunStarted { .. }));
-    assert!(started.iter().all(Option::is_some));
-    assert_eq!(started, runs(|kind| matches!(kind, EventKind::RunFinished { .. })));
+    let events = assert_invariants(&store, &session).await;
     let interrupted = session
         .messages
         .iter()
@@ -786,4 +791,25 @@ async fn a_recovered_crash_closes_the_run_that_crashed_and_the_session_resumes()
         events.iter().filter(|e| matches!(e.kind, EventKind::RunFinished { .. })).count(),
         2
     );
+}
+
+#[tokio::test]
+async fn a_stalled_run_answers_and_announces_the_calls_it_refused_to_run() {
+    let temp = tempdir().unwrap();
+    // The same call over and over: the run is stopped at the sixth.
+    let same = || tool_turn([ToolCall::new("look", json!({ "again": true }))]);
+    let provider =
+        Arc::new(ScriptedProvider::new([same(), same(), same(), same(), same(), same()]));
+    let store = Arc::new(MemoryStore::new());
+    let agent = Agent::new(provider, store.clone(), registry(), RuntimeConfig::default());
+    let mut session = agent.create_session(temp.path().to_path_buf()).await.unwrap();
+
+    let error = agent.run(&mut session, "go", CancellationToken::new()).await.unwrap_err();
+    assert!(matches!(error, RuntimeError::Stalled { repeats: 6 }));
+    let events = assert_invariants(&store, &session).await;
+    assert!(matches!(
+        events.last().unwrap().kind,
+        EventKind::RunFinished { reason: FinishReason::ToolError, .. }
+    ));
+    assert!(session.messages.last().unwrap().text().contains("repeating identical tool calls"));
 }
