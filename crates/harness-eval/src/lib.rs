@@ -7,17 +7,27 @@
 
 #![forbid(unsafe_code)]
 
+mod comparison;
 mod error;
 mod json;
 mod manifest;
 mod run;
+mod verdict;
 
+pub use comparison::{
+    ComparisonInput, ComparisonSide, ComparisonSummary, PAIRED_COMPARISON_SCHEMA_VERSION,
+    PairedCase, PairedCaseSide, PairedComparisonRecord, Preference,
+};
 pub use error::EvalError;
 pub use manifest::{
-    CommandSpec, EvaluationCase, EvaluationManifest, ManifestDescriptor, Script, ScriptStep,
-    VerifierSpec,
+    CommandSpec, EvaluationCase, EvaluationManifest, MANIFEST_SCHEMA_VERSION, ManifestDescriptor,
+    Script, ScriptStep, VerifierSpec,
 };
 pub use run::{
-    ArtifactPaths, CaseReport, EvaluationRunner, RunArtifacts, RunReport, RunSummary, ScriptReport,
-    ScriptStatus, StepReport, StepStatus, VerifierOutcome, VerifierReport,
+    ArtifactPaths, CaseReport, EvaluationRunner, RUN_REPORT_SCHEMA_VERSION, RunArtifacts,
+    RunReport, RunSummary, ScriptReport, ScriptStatus, StepReport, StepStatus, VerifierOutcome,
+    VerifierReport,
+};
+pub use verdict::{
+    IndependentVerdict, IndependentVerdictReport, VERDICT_REPORT_SCHEMA_VERSION, VerdictOutcome,
 };

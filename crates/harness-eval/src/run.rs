@@ -389,6 +389,14 @@ impl RunReport {
                     format!("duplicate case id {:?}", case.id),
                 ));
             }
+            let expected_passed = case.run.status == ScriptStatus::Completed
+                && case.verifier.outcome == VerifierOutcome::Passed;
+            if case.passed != expected_passed {
+                return Err(EvalError::invalid(
+                    "run report",
+                    format!("pass flag does not match outcomes for {:?}", case.id),
+                ));
+            }
             for step in &case.run.steps {
                 validate_component(&step.name, "script step name")?;
                 step.artifacts.validate()?;
