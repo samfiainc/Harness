@@ -16,6 +16,7 @@ pub mod frontmatter;
 mod fsutil;
 pub mod hooks;
 mod loader;
+pub mod memory;
 pub mod skills;
 
 pub use agents::{AgentCatalog, AgentDefinition, ToolAccess};
@@ -24,4 +25,5 @@ pub use commands::{
 };
 pub use diagnostic::{Diagnostic, Scope, Severity};
 pub use env::{DEFAULT_USER_DIR_NAME, ExtEnv, HARNESS_HOME_VAR};
+pub use memory::{InstructionFile, InstructionLimits, Instructions};
 pub use skills::{LoadedSkill, Skill, SkillCatalog, SkillError, SkillTool};
