@@ -84,5 +84,48 @@ pub fn standard_registry() -> ToolRegistry {
     registry.register(RepositoryMap).expect("repository_map registration");
     registry.register(GitStatus).expect("git_status registration");
     registry.register(GitDiff).expect("git_diff registration");
+    classify_standard_tools(&mut registry);
     registry
+}
+
+/// Tools that only observe the workspace and may run concurrently.
+pub const READ_TOOLS: &[&str] = &[
+    "list_files",
+    "directory_tree",
+    "read_file",
+    "read_files",
+    "search_content",
+    "glob",
+    "repository_map",
+    "git_status",
+    "git_diff",
+    "git_log",
+    "git_show",
+    "git_blame",
+    "git_branch",
+    "todo_read",
+    "bash_output",
+    "bash_list",
+];
+
+/// Tools that modify workspace files through checkpointed transactions.
+pub const EDIT_TOOLS: &[&str] =
+    &["apply_patch", "write_file", "edit_file", "multi_edit", "delete_file", "move_file"];
+
+/// Tools that start or control processes.
+pub const EXECUTE_TOOLS: &[&str] =
+    &["run_command", "bash", "bash_background", "bash_kill", "git_commit"];
+
+/// Tools that contact the network.
+pub const NETWORK_TOOLS: &[&str] = &["web_fetch"];
+
+/// Apply the standard side-effect classification to whichever of the standard
+/// tools are present in `registry`.
+pub fn classify_standard_tools(registry: &mut ToolRegistry) {
+    use harness_core::ToolKind;
+    registry
+        .classify(ToolKind::Read, READ_TOOLS)
+        .classify(ToolKind::Edit, EDIT_TOOLS)
+        .classify(ToolKind::Execute, EXECUTE_TOOLS)
+        .classify(ToolKind::Network, NETWORK_TOOLS);
 }
