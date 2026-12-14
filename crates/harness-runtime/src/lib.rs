@@ -11,8 +11,8 @@ mod store;
 
 pub use agent::{Agent, RunReport};
 pub use approval::{
-    ApprovalAuditEvent, ApprovalAuditId, ApprovalAuditKind, ApprovalDecision, ApprovalId,
-    ApprovalRecord, ApprovalRejection, ApprovalScope, EffectFingerprint,
+    ApprovalAuditEvent, ApprovalAuditId, ApprovalAuditKind, ApprovalDecision, ApprovalError,
+    ApprovalId, ApprovalRecord, ApprovalRejection, ApprovalScope, ApprovalStore, EffectFingerprint,
 };
 pub use error::RuntimeError;
 pub use file_store::FileSessionStore;
