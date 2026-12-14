@@ -1,0 +1,13 @@
+[package]
+name = "harness-context"
+description = "Context-window management for Harness: token estimation, pruning, and compaction"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+harness-core = { path = "../harness-core" }
+serde_json.workspace = true
