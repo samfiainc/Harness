@@ -859,3 +859,549 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod fetch_tests {
+    use std::sync::Mutex;
+
+    use tempfile::tempdir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        task::JoinHandle,
+    };
+
+    use super::*;
+    use crate::Workspace;
+
+    /// A minimal HTTP/1.1 server on the loopback interface that records requested paths.
+    struct TestServer {
+        address: SocketAddr,
+        hits: Arc<Mutex<Vec<String>>>,
+        task: JoinHandle<()>,
+    }
+
+    impl TestServer {
+        fn url(&self, path: &str) -> String {
+            format!("http://{}{path}", self.address)
+        }
+
+        fn hits(&self) -> Vec<String> {
+            self.hits.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut head =
+            format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        let mut bytes = head.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn ok(content_type: &str, body: &[u8]) -> Vec<u8> {
+        response("200 OK", &[("Content-Type", content_type)], body)
+    }
+
+    fn redirect(location: &str) -> Vec<u8> {
+        response("302 Found", &[("Location", location)], b"")
+    }
+
+    /// Serve `handler(path)`; the path `/hang` never answers.
+    async fn serve(handler: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> TestServer {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&hits);
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let handler = Arc::clone(&handler);
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match stream.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => request.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    recorded.lock().unwrap().push(path.clone());
+                    if path == "/hang" {
+                        std::future::pending::<()>().await;
+                    }
+                    let _ = stream.write_all(&handler(&path)).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        TestServer { address, hits, task }
+    }
+
+    fn local() -> WebFetch {
+        WebFetch::new().allow_private_addresses(true)
+    }
+
+    fn context() -> (tempfile::TempDir, ToolContext) {
+        let temp = tempdir().unwrap();
+        let context = ToolContext::new(Workspace::new(temp.path()).unwrap());
+        (temp, context)
+    }
+
+    fn denied(error: &ToolError) -> &str {
+        match error {
+            ToolError::Denied(message) => message,
+            other => panic!("expected a refusal, got {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn html_is_converted_with_title_and_absolute_links() {
+        let server = serve(|_| {
+            ok(
+                "text/html; charset=utf-8",
+                b"<html><head><title>Docs</title><script>track()</script></head><body>\
+                  <nav><a href='/'>Home</a></nav><h1>Guide</h1>\
+                  <p>Read <a href=\"intro.html\">the intro</a> or <a href=\"/api\">API</a>.</p></body></html>",
+            )
+        })
+        .await;
+        let (_temp, context) = context();
+        let output = local()
+            .execute(json!({"url": server.url("/docs/index.html")}), &context)
+            .await
+            .unwrap();
+        let base = server.url("");
+        assert_eq!(
+            output.output,
+            format!(
+                "HTTP 200 OK — {base}/docs/index.html (text/html)\nTitle: Docs\n\n# Guide\n\nRead [the intro]({base}/docs/intro.html) or [API]({base}/api)."
+            )
+        );
+        assert_eq!(output.structured["status"], 200);
+        assert_eq!(output.structured["ok"], true);
+        assert_eq!(output.structured["title"], "Docs");
+        assert_eq!(output.structured["content_type"], "text/html");
+        assert_eq!(output.structured["redirects"], json!([]));
+        assert!(!output.truncated);
+        assert_eq!(server.hits(), ["/docs/index.html"]);
+    }
+
+    #[tokio::test]
+    async fn raw_returns_html_source() {
+        let server = serve(|_| ok("text/html", b"<p>Hello <b>there</b></p>")).await;
+        let (_temp, context) = context();
+        let output =
+            local().execute(json!({"url": server.url("/"), "raw": true}), &context).await.unwrap();
+        assert!(output.output.ends_with("\n\n<p>Hello <b>there</b></p>"));
+        assert_eq!(output.structured["title"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn text_and_json_pass_through_unchanged() {
+        let server = serve(|path| match path {
+            "/data.json" => ok("application/json", br#"{"a": [1, 2], "b": "<p>"}"#),
+            "/feed" => ok("application/atom+xml", b"<feed><title>x</title></feed>"),
+            "/problem" => {
+                ok("application/problem+json; charset=utf-8", br#"{"type":"about:blank"}"#)
+            }
+            _ => ok("text/plain; charset=utf-8", "plain <b>text</b> ✓".as_bytes()),
+        })
+        .await;
+        let (_temp, context) = context();
+        for (path, expected) in [
+            ("/data.json", r#"{"a": [1, 2], "b": "<p>"}"#),
+            ("/feed", "<feed><title>x</title></feed>"),
+            ("/problem", r#"{"type":"about:blank"}"#),
+            ("/readme.txt", "plain <b>text</b> ✓"),
+        ] {
+            let output = local().execute(json!({"url": server.url(path)}), &context).await.unwrap();
+            assert_eq!(output.output.split_once("\n\n").unwrap().1, expected, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_content_is_refused() {
+        let server = serve(|path| match path {
+            "/image" => ok("image/png", b"\x89PNG\r\n\x1a\n"),
+            "/pdf" => ok("application/pdf", b"%PDF-1.7"),
+            "/blob" => ok("application/octet-stream", b"\x00\x01\x02binary"),
+            "/untyped" => response("200 OK", &[], b"\xff\xfe\x00\x00"),
+            "/mislabelled" => ok("text/plain", b"text\x00with nul"),
+            _ => ok("application/zip", b"PK\x03\x04"),
+        })
+        .await;
+        let (_temp, context) = context();
+        for (path, expected) in [
+            ("/image", "is image/png, not text"),
+            ("/pdf", "is application/pdf, not text"),
+            ("/zip", "is application/zip, not text"),
+            ("/blob", "returned binary data"),
+            ("/untyped", "returned binary data"),
+            ("/mislabelled", "returned binary data"),
+        ] {
+            let error =
+                local().execute(json!({"url": server.url(path)}), &context).await.unwrap_err();
+            assert!(denied(&error).contains(expected), "{path}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn undeclared_content_is_sniffed() {
+        let server = serve(|path| match path {
+            "/page" => response(
+                "200 OK",
+                &[],
+                b"  <!DOCTYPE HTML><html><body><h2>Sniffed</h2></body></html>",
+            ),
+            "/text" => ok("application/octet-stream", b"just text"),
+            _ => response("200 OK", &[], b""),
+        })
+        .await;
+        let (_temp, context) = context();
+        let page = local().execute(json!({"url": server.url("/page")}), &context).await.unwrap();
+        assert!(page.output.ends_with("\n\n## Sniffed"));
+        let text = local().execute(json!({"url": server.url("/text")}), &context).await.unwrap();
+        assert!(text.output.ends_with("\n\njust text"));
+        let empty = local().execute(json!({"url": server.url("/empty")}), &context).await.unwrap();
+        assert!(empty.output.ends_with("\n\n(empty response body)"));
+    }
+
+    #[tokio::test]
+    async fn error_statuses_are_reported_with_their_body() {
+        let server = serve(|_| {
+            response("404 Not Found", &[("Content-Type", "text/html")], b"<h1>Gone</h1>")
+        })
+        .await;
+        let (_temp, context) = context();
+        let output =
+            local().execute(json!({"url": server.url("/missing")}), &context).await.unwrap();
+        assert!(output.output.starts_with("HTTP 404 Not Found — "));
+        assert!(output.output.ends_with("# Gone"));
+        assert_eq!(output.structured["status"], 404);
+        assert_eq!(output.structured["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn latin1_bodies_are_decoded() {
+        let server = serve(|_| ok("text/plain; charset=ISO-8859-1", b"caf\xe9 \xfcber")).await;
+        let (_temp, context) = context();
+        let output = local().execute(json!({"url": server.url("/")}), &context).await.unwrap();
+        assert!(output.output.ends_with("café über"));
+    }
+
+    #[tokio::test]
+    async fn download_and_output_are_capped() {
+        let server = serve(|_| ok("text/plain", "0123456789".repeat(10_000).as_bytes())).await;
+        let (_temp, mut context) = context();
+
+        let capped = local().max_download_bytes(1000);
+        let output = capped.execute(json!({"url": server.url("/")}), &context).await.unwrap();
+        assert!(output.truncated);
+        assert_eq!(output.structured["download_truncated"], true);
+        assert_eq!(output.structured["downloaded_bytes"], 1000);
+        assert!(output.output.contains("[download stopped after 1000 bytes"));
+
+        let output = local()
+            .execute(json!({"url": server.url("/"), "max_bytes": 50}), &context)
+            .await
+            .unwrap();
+        assert!(output.truncated);
+        assert_eq!(output.structured["download_truncated"], false);
+        let body = output.output.split_once("\n\n").unwrap().1;
+        assert!(body.len() <= 50, "{body:?}");
+        assert!(body.starts_with("0123456789"));
+
+        // The session output limit wins over a larger request.
+        context.max_output_bytes = 40;
+        let output = local()
+            .execute(json!({"url": server.url("/"), "max_bytes": 5000}), &context)
+            .await
+            .unwrap();
+        assert!(output.output.split_once("\n\n").unwrap().1.len() <= 40);
+    }
+
+    #[tokio::test]
+    async fn redirects_are_followed_and_recorded() {
+        let server = serve(|path| match path {
+            "/a" => redirect("/b?x=1"),
+            "/b?x=1" => response("307 Temporary Redirect", &[("Location", "c/final")], b""),
+            "/c/final" => ok("text/plain", b"arrived"),
+            _ => response("404 Not Found", &[], b""),
+        })
+        .await;
+        let (_temp, context) = context();
+        let output = local().execute(json!({"url": server.url("/a")}), &context).await.unwrap();
+        assert!(output.output.ends_with("arrived"));
+        assert_eq!(output.structured["final_url"], server.url("/c/final"));
+        assert_eq!(output.structured["url"], server.url("/a"));
+        assert_eq!(output.structured["redirects"], json!([server.url("/a"), server.url("/b?x=1")]));
+        assert_eq!(server.hits(), ["/a", "/b?x=1", "/c/final"]);
+    }
+
+    #[tokio::test]
+    async fn redirect_limit_is_enforced() {
+        let server = serve(|path| {
+            let hop: usize = path.trim_start_matches("/hop").parse().unwrap_or(0);
+            redirect(&format!("/hop{}", hop + 1))
+        })
+        .await;
+        let (_temp, context) = context();
+        let error = local()
+            .max_redirects(3)
+            .execute(json!({"url": server.url("/hop0")}), &context)
+            .await
+            .unwrap_err();
+        assert!(denied(&error).contains("redirected more than 3 times"), "{error}");
+        assert_eq!(server.hits().len(), 4);
+
+        let error = local()
+            .max_redirects(0)
+            .execute(json!({"url": server.url("/hop0")}), &context)
+            .await
+            .unwrap_err();
+        assert!(denied(&error).contains("more than 0 times"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_without_a_usable_location_is_not_followed() {
+        let server = serve(|path| match path {
+            "/none" => response("302 Found", &[("Content-Type", "text/plain")], b"no location"),
+            _ => redirect("http://[not-a-host/"),
+        })
+        .await;
+        let (_temp, context) = context();
+        let output = local().execute(json!({"url": server.url("/none")}), &context).await.unwrap();
+        assert_eq!(output.structured["status"], 302);
+        let error =
+            local().execute(json!({"url": server.url("/bad")}), &context).await.unwrap_err();
+        assert!(denied(&error).contains("invalid redirect location"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn private_destinations_are_refused_without_any_request() {
+        let server = serve(|_| ok("text/plain", b"secret")).await;
+        let port = server.address.port();
+        let (_temp, context) = context();
+        for (url, class) in [
+            (format!("http://127.0.0.1:{port}/"), "loopback"),
+            (format!("http://localhost:{port}/"), "loopback"),
+            (format!("http://LOCALHOST.:{port}/"), "loopback"),
+            (format!("http://[::1]:{port}/"), "loopback"),
+            (format!("http://[::ffff:127.0.0.1]:{port}/"), "loopback"),
+            // Alternative spellings of 127.0.0.1 that the URL parser normalises.
+            (format!("http://2130706433:{port}/"), "loopback"),
+            (format!("http://0x7f.0.0.1:{port}/"), "loopback"),
+            (format!("http://127.1:{port}/"), "loopback"),
+            (format!("http://0.0.0.0:{port}/"), "unspecified"),
+            ("http://10.0.0.1/".to_owned(), "private network"),
+            ("http://192.168.1.1/admin".to_owned(), "private network"),
+            ("http://172.16.0.1/".to_owned(), "private network"),
+            ("http://100.64.0.1/".to_owned(), "carrier-grade NAT"),
+            ("http://169.254.169.254/latest/meta-data/".to_owned(), "cloud metadata"),
+            ("http://[fd00:ec2::254]/".to_owned(), "cloud metadata"),
+            ("http://[fe80::1]/".to_owned(), "link-local"),
+            ("http://[fc00::1]/".to_owned(), "private network"),
+            ("http://224.0.0.1/".to_owned(), "multicast"),
+            ("http://[64:ff9b::7f00:1]/".to_owned(), "loopback"),
+        ] {
+            let error = WebFetch::new().execute(json!({"url": url}), &context).await.unwrap_err();
+            let message = denied(&error);
+            assert!(message.contains("web_fetch refuses"), "{url}: {message}");
+            assert!(message.contains(class), "{url}: expected {class} in {message}");
+        }
+        assert_eq!(server.hits(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn every_redirect_hop_is_checked() {
+        let server = serve(move |path| match path {
+            "/to-name" => redirect("http://localhost:1/secret"),
+            "/to-v6" => redirect("http://[::1]:1/secret"),
+            "/to-metadata" => redirect("http://169.254.169.254/latest/meta-data/"),
+            "/to-private" => redirect("//10.0.0.5/internal"),
+            "/to-file" => redirect("file:///etc/passwd"),
+            "/to-ftp" => redirect("ftp://example.invalid/file"),
+            "/to-credentials" => redirect("http://user:pass@127.0.0.1/"),
+            _ => ok("text/plain", b"secret"),
+        })
+        .await;
+        let (_temp, context) = context();
+        // Only the literal test server address is exempt; nothing it redirects to is.
+        let tool = WebFetch::new().allow_host("127.0.0.1");
+        let direct = tool.execute(json!({"url": server.url("/ok")}), &context).await.unwrap();
+        assert!(direct.output.ends_with("secret"));
+
+        for (path, expected) in [
+            ("/to-name", "loopback"),
+            ("/to-v6", "loopback"),
+            ("/to-metadata", "cloud metadata"),
+            ("/to-private", "private network"),
+            ("/to-file", "only supports http and https"),
+            ("/to-ftp", "only supports http and https"),
+            ("/to-credentials", "credentials"),
+        ] {
+            let error = tool.execute(json!({"url": server.url(path)}), &context).await.unwrap_err();
+            assert!(denied(&error).contains(expected), "{path}: {error}");
+        }
+        assert!(!server.hits().iter().any(|path| path.contains("secret")));
+    }
+
+    #[tokio::test]
+    async fn allow_listed_hosts_are_matched_exactly() {
+        let server = serve(|_| ok("text/plain", b"dev server")).await;
+        let port = server.address.port();
+        let (_temp, context) = context();
+        let tool = WebFetch::new().allow_host("LocalHost");
+        let output = tool
+            .execute(json!({"url": format!("http://localhost:{port}/")}), &context)
+            .await
+            .unwrap();
+        assert!(output.output.ends_with("dev server"));
+        let error = tool
+            .execute(json!({"url": format!("http://127.0.0.1:{port}/")}), &context)
+            .await
+            .unwrap_err();
+        assert!(denied(&error).contains("loopback"));
+    }
+
+    #[tokio::test]
+    async fn only_http_urls_without_credentials_are_accepted() {
+        let (_temp, context) = context();
+        for (url, expected) in [
+            ("file:///etc/passwd", "only supports http and https"),
+            ("ftp://example.invalid/", "only supports http and https"),
+            ("gopher://example.invalid/", "only supports http and https"),
+            ("javascript:alert(1)", "only supports http and https"),
+            ("data:text/plain,hi", "only supports http and https"),
+            ("https://user:pw@example.invalid/", "credentials"),
+            ("https://token@example.invalid/", "credentials"),
+        ] {
+            let error = local().execute(json!({"url": url}), &context).await.unwrap_err();
+            assert!(denied(&error).contains(expected), "{url}: {error}");
+        }
+        for (arguments, expected) in [
+            (json!({"url": "example.invalid/page"}), "not an absolute URL"),
+            (json!({"url": "  "}), "must not be empty"),
+            (
+                json!({"url": format!("https://example.invalid/{}", "a".repeat(9000))}),
+                "longer than",
+            ),
+            (json!({"url": "https://example.invalid/", "max_bytes": 0}), "at least 1"),
+            (json!({"url": "https://example.invalid/", "method": "POST"}), "unknown field"),
+            (json!({}), "missing field"),
+        ] {
+            let error = local().execute(arguments, &context).await.unwrap_err();
+            assert!(matches!(error, ToolError::InvalidArguments { .. }), "{error}");
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unresponsive_servers_time_out() {
+        let server = serve(|_| ok("text/plain", b"never")).await;
+        let (_temp, context) = context();
+        let started = std::time::Instant::now();
+        let error = local()
+            .timeout(Duration::from_millis(200))
+            .execute(json!({"url": server.url("/hang")}), &context)
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(matches!(error, ToolError::Io { .. }), "{error}");
+        assert!(error.to_string().contains("no complete response within 200 ms"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn cancellation_aborts_the_request() {
+        let server = serve(|_| ok("text/plain", b"never")).await;
+        let (_temp, context) = context();
+        let cancel = context.cancellation.clone();
+        tokio::spawn(async move {
+            time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        });
+        let error =
+            local().execute(json!({"url": server.url("/hang")}), &context).await.unwrap_err();
+        assert!(matches!(error, ToolError::Cancelled), "{error}");
+    }
+
+    #[tokio::test]
+    async fn connection_failures_name_the_url() {
+        // Bind and release a port so nothing is listening on it.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let (_temp, context) = context();
+        let url = format!("http://{address}/");
+        let error = local().execute(json!({"url": url}), &context).await.unwrap_err();
+        assert!(matches!(error, ToolError::Io { .. }), "{error}");
+        assert!(error.to_string().contains(&url), "{error}");
+    }
+
+    #[test]
+    fn content_types_are_classified() {
+        for (header, expected) in [
+            ("text/html", BodyKind::Html),
+            ("TEXT/HTML; Charset=UTF-8", BodyKind::Html),
+            ("application/xhtml+xml", BodyKind::Html),
+            ("text/plain", BodyKind::Text),
+            ("text/markdown", BodyKind::Text),
+            ("text/csv", BodyKind::Text),
+            ("application/json", BodyKind::Text),
+            ("application/ld+json", BodyKind::Text),
+            ("application/rss+xml", BodyKind::Text),
+            ("image/svg+xml", BodyKind::Text),
+            ("application/javascript", BodyKind::Text),
+            ("application/x-yaml", BodyKind::Text),
+            ("application/octet-stream", BodyKind::Unknown),
+            ("", BodyKind::Unknown),
+            ("*/*", BodyKind::Unknown),
+            ("image/png", BodyKind::Binary),
+            ("application/pdf", BodyKind::Binary),
+            ("application/zip", BodyKind::Binary),
+            ("audio/mpeg", BodyKind::Binary),
+            ("video/mp4", BodyKind::Binary),
+            ("font/woff2", BodyKind::Binary),
+            ("application/wasm", BodyKind::Binary),
+            ("garbage", BodyKind::Binary),
+        ] {
+            assert_eq!(ContentType::parse(header).kind(), expected, "{header:?}");
+        }
+        let parsed = ContentType::parse("text/plain; boundary=x; charset=\"ISO-8859-1\"");
+        assert_eq!(parsed.essence, "text/plain");
+        assert_eq!(parsed.charset.as_deref(), Some("iso-8859-1"));
+    }
+
+    #[test]
+    fn sniffing_tolerates_a_sample_cut_inside_a_character() {
+        let mut body = "é".repeat(SNIFF_BYTES).into_bytes();
+        body.truncate(SNIFF_BYTES + 1);
+        assert_eq!(sniff(&body[..SNIFF_BYTES - 1]), BodyKind::Text);
+        assert_eq!(sniff(b"<HTML><body>"), BodyKind::Html);
+        assert_eq!(sniff(b"\xff\xfe\xfd"), BodyKind::Binary);
+        assert_eq!(sniff(b""), BodyKind::Text);
+    }
+
+    #[test]
+    fn spec_is_a_strict_object() {
+        let spec = WebFetch::new().spec();
+        assert_eq!(spec.name, "web_fetch");
+        assert_eq!(spec.input_schema["additionalProperties"], false);
+        assert_eq!(spec.input_schema["required"], json!(["url"]));
+    }
+}
