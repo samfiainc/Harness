@@ -529,3 +529,52 @@ fn project_mcp_servers_need_trust_and_then_serve_tools() {
     let revoked = stdout(&sandbox.harness(None, &["mcp", "untrust", "notes"]));
     assert!(revoked.contains("no longer trusted"), "{revoked}");
 }
+
+#[cfg(unix)]
+#[test]
+fn read_only_commands_run_unprompted_and_destructive_ones_never_do() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("marker.txt"), "x").unwrap();
+    let bash = |command: &str| json!({"tool_calls": [{"name": "bash", "arguments": {"command": command}}]});
+    // `git push --force` is classified destructive, and is harmless here even
+    // if it ran: the workspace is not a git repository.
+    let script = json!([
+        bash("ls"),
+        bash("touch created.txt"),
+        bash("git push --force origin main"),
+        {"text": "done"}
+    ]);
+
+    // Default mode, nobody to ask: the listing runs, the rest is refused.
+    let output = sandbox.harness(Some(&script), &["run", "go", "--provider", "mock"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!sandbox.path("created.txt").exists());
+    let sessions: Value =
+        serde_json::from_str(&stdout(&sandbox.harness(None, &["--json", "sessions"]))).unwrap();
+    let shown = stdout(&sandbox.harness(None, &["show", sessions[0]["id"].as_str().unwrap()]));
+    assert!(shown.contains("marker.txt"), "the read-only listing ran: {shown}");
+    assert_eq!(shown.matches("Permission denied").count(), 2, "{shown}");
+
+    // Auto mode runs ordinary commands but still stops at the destructive one.
+    let output =
+        sandbox.harness(Some(&script), &["run", "go", "--provider", "mock", "--mode", "auto"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(sandbox.path("created.txt").exists());
+    assert!(stderr(&output).contains("destructive command"), "{}", stderr(&output));
+
+    // An explicit allow rule is an informed choice and lifts the stop.
+    let output = sandbox.harness(
+        Some(&script),
+        &[
+            "run",
+            "go",
+            "--provider",
+            "mock",
+            "--mode",
+            "auto",
+            "--allow",
+            "bash(git push --force*)",
+        ],
+    );
+    assert!(!stderr(&output).contains("destructive command"), "{}", stderr(&output));
+}
