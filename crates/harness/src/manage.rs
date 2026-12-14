@@ -13,9 +13,17 @@ use harness_tools::{Checkpoint, SecretRedactor, Workspace};
 use serde_json::json;
 
 use crate::{
-    cli::{ExportFormat, McpCommand},
+    cli::{ExportFormat, McpCommand, SessionRef},
     integrations,
 };
+
+/// Find the session a command-line reference names.
+pub async fn resolve(data_dir: &Path, reference: &SessionRef) -> Result<SessionId> {
+    let known = open_store(data_dir).await?.list().await?;
+    reference
+        .resolve(known.into_iter().map(|summary| summary.id))
+        .map_err(|message| anyhow!(message))
+}
 
 async fn open_store(data_dir: &Path) -> Result<FileSessionStore> {
     FileSessionStore::new(data_dir.join("sessions"))

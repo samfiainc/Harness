@@ -101,14 +101,25 @@ async fn execute(cli: Cli) -> Result<ExitCode> {
             serve::run(workspace, data_dir, args).await
         }
         Command::Sessions { all } => manage::sessions(&data_dir, all, cli.json).await,
-        Command::Show { session } => manage::show(&data_dir, session, cli.json).await,
-        Command::Export { session, format, events, output } => {
-            manage::export(&data_dir, session, format, events, output.as_deref()).await
+        Command::Show { session } => {
+            let id = manage::resolve(&data_dir, &session).await?;
+            manage::show(&data_dir, id, cli.json).await
         }
-        Command::Delete { session } => manage::delete(&data_dir, session).await,
-        Command::Fork { session } => manage::fork(&data_dir, session, cli.json).await,
+        Command::Export { session, format, events, output } => {
+            let id = manage::resolve(&data_dir, &session).await?;
+            manage::export(&data_dir, id, format, events, output.as_deref()).await
+        }
+        Command::Delete { session } => {
+            let id = manage::resolve(&data_dir, &session).await?;
+            manage::delete(&data_dir, id).await
+        }
+        Command::Fork { session } => {
+            let id = manage::resolve(&data_dir, &session).await?;
+            manage::fork(&data_dir, id, cli.json).await
+        }
         Command::Verify { session } => {
-            return manage::verify(&data_dir, session, cli.json).await;
+            let id = manage::resolve(&data_dir, &session).await?;
+            return manage::verify(&data_dir, id, cli.json).await;
         }
         Command::Checkpoints => manage::checkpoints(workspace, &data_dir, cli.json).await,
         Command::Rollback { checkpoint, force } => {

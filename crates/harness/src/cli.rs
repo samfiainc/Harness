@@ -48,10 +48,10 @@ pub enum Command {
         all: bool,
     },
     /// Display a saved session transcript.
-    Show { session: SessionId },
+    Show { session: SessionRef },
     /// Write a session transcript as Markdown or JSON, with secrets redacted.
     Export {
-        session: SessionId,
+        session: SessionRef,
         /// Output format.
         #[arg(long, value_enum, default_value_t = ExportFormat::Markdown)]
         format: ExportFormat,
@@ -63,11 +63,11 @@ pub enum Command {
         output: Option<PathBuf>,
     },
     /// Permanently delete a saved session.
-    Delete { session: SessionId },
+    Delete { session: SessionRef },
     /// Copy a session so the original and the copy can continue separately.
-    Fork { session: SessionId },
+    Fork { session: SessionRef },
     /// Check a session's event log for corruption and internal consistency.
-    Verify { session: SessionId },
+    Verify { session: SessionRef },
     /// List per-run file checkpoints for this workspace.
     Checkpoints,
     /// Restore files changed by a run, refusing later edits unless forced.
@@ -205,6 +205,45 @@ pub enum ExportFormat {
     Json,
 }
 
+/// A session named on the command line: a full id, or any unique prefix of
+/// one, such as the short id `harness sessions` prints.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionRef(pub String);
+
+impl std::str::FromStr for SessionRef {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        let hex = text.strip_prefix("ses_").unwrap_or(text).replace('-', "");
+        if hex.is_empty() || hex.len() > 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "`{text}` is not a session id; use an id or id prefix from `harness sessions`"
+            ));
+        }
+        Ok(Self(hex.to_ascii_lowercase()))
+    }
+}
+
+impl SessionRef {
+    /// The one session among `known` that this reference names.
+    pub fn resolve(&self, known: impl IntoIterator<Item = SessionId>) -> Result<SessionId, String> {
+        let matches: Vec<SessionId> = known
+            .into_iter()
+            .filter(|id| id.into_uuid().simple().to_string().starts_with(&self.0))
+            .collect();
+        match matches.as_slice() {
+            [id] => Ok(*id),
+            [] => Err(format!("no session matches `{}`", self.0)),
+            many => Err(format!(
+                "`{}` matches {} sessions; use more characters of the id",
+                self.0,
+                many.len()
+            )),
+        }
+    }
+}
+
 /// Options shared by every command that drives the agent.
 #[derive(Clone, Debug, Default, Args)]
 pub struct AgentArgs {
@@ -230,7 +269,7 @@ pub struct AgentArgs {
     pub deny: Vec<String>,
     /// Resume this session instead of creating a new one.
     #[arg(long, short = 'r', value_name = "SESSION", conflicts_with = "continue_last")]
-    pub resume: Option<SessionId>,
+    pub resume: Option<SessionRef>,
     /// Resume the most recent session for this workspace.
     #[arg(long = "continue", short = 'c')]
     pub continue_last: bool,
@@ -373,8 +412,34 @@ mod tests {
     }
 
     #[test]
+    fn session_references_accept_full_ids_and_unique_prefixes() {
+        let first = SessionId::new();
+        let second = SessionId::new();
+        let known = [first, second];
+        let simple = first.into_uuid().simple().to_string();
+        for spelling in [first.to_string(), simple.clone(), first.into_uuid().to_string()] {
+            let reference: SessionRef = spelling.parse().unwrap();
+            assert_eq!(reference.resolve(known), Ok(first), "{spelling}");
+        }
+        let short: SessionRef = first.short().parse().unwrap();
+        assert_eq!(short.resolve(known), Ok(first));
+        assert!(short.resolve([second]).unwrap_err().contains("no session matches"));
+        // A prefix shared by several sessions is ambiguous, not a guess.
+        let twin = SessionId::from(uuid_with_prefix(&simple[..8]));
+        assert!(short.resolve([first, twin]).unwrap_err().contains("matches 2 sessions"));
+        for bad in ["", "ses_", "not-hex", "zzzz", &"a".repeat(33)] {
+            assert!(bad.parse::<SessionRef>().is_err(), "{bad:?}");
+        }
+    }
+
+    fn uuid_with_prefix(prefix: &str) -> uuid::Uuid {
+        let padded = format!("{prefix}{}", "f".repeat(32 - prefix.len()));
+        uuid::Uuid::parse_str(&padded).unwrap()
+    }
+
+    #[test]
     fn resume_and_continue_conflict() {
-        let id = SessionId::new().to_string();
+        let id = harness_core::SessionId::new().to_string();
         assert!(Cli::try_parse_from(["harness", "run", "x", "-c", "--resume", &id]).is_err());
     }
 

@@ -34,5 +34,6 @@ tracing-subscriber.workspace = true
 dunce.workspace = true
 
 [dev-dependencies]
+uuid.workspace = true
 futures.workspace = true
 tempfile = "3.23"

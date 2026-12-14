@@ -310,8 +310,10 @@ impl App {
 
     /// Open the session selected by `--resume` / `--continue`, or create one.
     pub async fn open_session(&self, args: &AgentArgs) -> Result<Session> {
-        let existing = match args.resume {
-            Some(id) => {
+        let existing = match &args.resume {
+            Some(reference) => {
+                let known = self.store.list().await?.into_iter().map(|summary| summary.id);
+                let id = reference.resolve(known).map_err(|message| anyhow!(message))?;
                 Some(self.store.load(id).await.with_context(|| format!("load session {id}"))?)
             }
             None if args.continue_last => Some(self.latest_session().await?.ok_or_else(|| {
