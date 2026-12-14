@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod cost;
 mod event;
 mod id;
 mod message;
@@ -14,6 +15,7 @@ mod tool;
 mod usage;
 
 pub use config::{DEFAULT_SYSTEM_PROMPT, RuntimeConfig};
+pub use cost::{Cost, MICROS_PER_MINOR_UNIT, ModelPricing, TOKENS_PER_PRICE_UNIT};
 pub use event::{Event, EventKind, FinishReason};
 pub use id::{EventId, MessageId, RunId, SessionId, TaskId, ToolCallId};
 pub use message::{ContentPart, Message, Role};
