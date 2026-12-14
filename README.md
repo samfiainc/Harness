@@ -4,7 +4,7 @@ Harness is a coding agent for your terminal, written in Rust. It reads, edits, a
 
 - **Fast.** One native binary. Read-only tool calls run concurrently, prompt-cache-stable requests, streaming everywhere, bounded output at every boundary.
 - **Safe by default.** Edits and commands ask first. Read-only commands are recognised and run without a prompt; destructive ones always ask. An optional OS sandbox confines what commands can touch. Everything a run changes can be undone.
-- **Inspectable.** Every session is an append-only event log with an atomic snapshot. You can resume it, fork it, export it, and verify it has not been tampered with.
+- **Inspectable.** Every session is an append-only event log with an atomic snapshot. You can resume it, fork it, export it, and check it for corruption and internal consistency.
 - **Open-ended.** Any provider, MCP servers, language servers, skills, hooks, custom commands, sub-agents, and an HTTP/WebSocket API, all behind narrow interfaces.
 
 > **Status:** under active development and not yet released. The test suite (about 2,000 tests) is deterministic and offline, including end-to-end tests that drive the real binary. See [Verification status](#verification-status) for what has and has not been exercised.
@@ -189,7 +189,7 @@ echo '[{"tool_calls":[{"name":"read_file","arguments":{"path":"README.md"}}]},{"
 HARNESS_MOCK_SCRIPT=/tmp/script.json harness run "read the readme" --provider mock
 ```
 
-See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and its invariants, [TOOLS.md](docs/TOOLS.md) for the tool reference, [PLATFORMS.md](docs/PLATFORMS.md) for what is verified on which operating system, and [ROADMAP.md](docs/ROADMAP.md) for what is next.
+The [user guide](docs/guide/README.md) covers each feature with examples run against the real binary, and lists [known issues](docs/guide/KNOWN_ISSUES.md). See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and its invariants, [TOOLS.md](docs/TOOLS.md) for the tool reference, [PLATFORMS.md](docs/PLATFORMS.md) for what is verified on which operating system, and [ROADMAP.md](docs/ROADMAP.md) for what is next.
 
 ## License
 
