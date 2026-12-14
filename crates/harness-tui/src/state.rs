@@ -5,6 +5,8 @@ use harness_core::{
 };
 use serde_json::Value;
 
+use crate::InputState;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RunState {
     #[default]
@@ -42,77 +44,6 @@ pub enum NoticeLevel {
 pub enum TranscriptEntry {
     Message { id: MessageId, role: Role, text: String, reasoning: String },
     Notice { level: NoticeLevel, text: String },
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct InputState {
-    value: String,
-    cursor: usize,
-}
-
-impl InputState {
-    #[must_use]
-    pub fn value(&self) -> &str {
-        &self.value
-    }
-
-    #[must_use]
-    pub const fn cursor(&self) -> usize {
-        self.cursor
-    }
-
-    pub fn insert(&mut self, character: char) {
-        self.value.insert(self.cursor, character);
-        self.cursor += character.len_utf8();
-    }
-
-    pub fn insert_str(&mut self, text: &str) {
-        self.value.insert_str(self.cursor, text);
-        self.cursor += text.len();
-    }
-
-    pub fn backspace(&mut self) {
-        if let Some((index, _)) = self.value[..self.cursor].char_indices().last() {
-            self.value.remove(index);
-            self.cursor = index;
-        }
-    }
-
-    pub fn delete(&mut self) {
-        if self.cursor < self.value.len() {
-            self.value.remove(self.cursor);
-        }
-    }
-
-    pub fn left(&mut self) {
-        if let Some((index, _)) = self.value[..self.cursor].char_indices().last() {
-            self.cursor = index;
-        }
-    }
-
-    pub fn right(&mut self) {
-        if let Some(character) = self.value[self.cursor..].chars().next() {
-            self.cursor += character.len_utf8();
-        }
-    }
-
-    pub fn home(&mut self) {
-        self.cursor = 0;
-    }
-
-    pub fn end(&mut self) {
-        self.cursor = self.value.len();
-    }
-
-    pub fn clear(&mut self) {
-        self.value.clear();
-        self.cursor = 0;
-    }
-
-    fn take(&mut self) -> String {
-        self.cursor = 0;
-        std::mem::take(&mut self.value)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -617,26 +548,6 @@ mod tests {
         ));
         assert_eq!(state.run_state(), RunState::Idle);
         assert_eq!(state.last_finish(), Some(FinishReason::Cancelled));
-    }
-
-    #[test]
-    fn input_editing_respects_utf8_boundaries() {
-        let mut input = InputState::default();
-        input.insert('a');
-        input.insert('界');
-        input.insert('b');
-        input.left();
-        input.backspace();
-        assert_eq!(input.value(), "ab");
-        input.left();
-        input.delete();
-        assert_eq!(input.value(), "b");
-        input.home();
-        input.insert('界');
-        input.end();
-        input.insert_str("!");
-        assert_eq!(input.value(), "界b!");
-        assert_eq!(input.cursor(), input.value().len());
     }
 
     #[test]
