@@ -15,7 +15,7 @@ use tracing::{debug, instrument, warn};
 
 use crate::{
     ApprovalHandler, ApprovalRequest, ApprovalResponse, PermissionOutcome, Permissions,
-    PromptContext, RuntimeError, SessionStore, build_system_prompt, call_subject,
+    PromptContext, RuntimeError, SessionStore, Steering, build_system_prompt, call_subject,
 };
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -28,6 +28,15 @@ pub struct RunReport {
     pub steps: usize,
     pub response: String,
     pub checkpoint_id: Option<RunId>,
+}
+
+/// Per-run controls.
+#[derive(Clone, Debug, Default)]
+pub struct RunOptions {
+    /// Cancels the run; the session is left in a durable, resumable state.
+    pub cancellation: CancellationToken,
+    /// Messages the user sends while the run is in progress.
+    pub steering: Steering,
 }
 
 #[derive(Clone)]
@@ -149,13 +158,25 @@ impl Agent {
         Ok(session)
     }
 
-    #[instrument(skip_all, fields(session = %session.id))]
+    /// Run the agent on `prompt` until it finishes, fails, or is cancelled.
     pub async fn run(
         &self,
         session: &mut Session,
         prompt: impl Into<String>,
         cancellation: CancellationToken,
     ) -> Result<RunReport, RuntimeError> {
+        self.run_with(session, prompt, RunOptions { cancellation, ..RunOptions::default() }).await
+    }
+
+    /// Like [`Agent::run`], with mid-run steering.
+    #[instrument(skip_all, fields(session = %session.id))]
+    pub async fn run_with(
+        &self,
+        session: &mut Session,
+        prompt: impl Into<String>,
+        options: RunOptions,
+    ) -> Result<RunReport, RuntimeError> {
+        let RunOptions { cancellation, steering } = options;
         let run_id = RunId::new();
         if session.status == SessionStatus::Running
             || session.status == SessionStatus::WaitingForApproval
@@ -191,6 +212,11 @@ impl Agent {
             if cancellation.is_cancelled() {
                 return self.cancelled(session, run_id, usage).await;
             }
+            // Deliver anything the user typed while the previous step ran.
+            for message in steering.drain() {
+                self.emit(session, Some(run_id), EventKind::Message(Message::user(message)))
+                    .await?;
+            }
             debug!(step, "starting model completion");
             let request = CompletionRequest {
                 model: self.config.model.clone(),
@@ -217,6 +243,10 @@ impl Agent {
             self.emit(session, Some(run_id), EventKind::Message(completion.message)).await?;
 
             if tool_calls.is_empty() {
+                // The model is done, but the user queued more: keep going.
+                if !steering.is_empty() && completion.stop_reason != StopReason::MaxTokens {
+                    continue;
+                }
                 let reason = if completion.stop_reason == StopReason::MaxTokens {
                     FinishReason::MaxTokens
                 } else {
