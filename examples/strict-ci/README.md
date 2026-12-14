@@ -17,7 +17,7 @@ Requirements: `sh`, `git`, `python3`, and the `harness` binary.
 - **`--mode plan`** is given on the command line, so the agent can read files and run commands that are provably read-only (`git diff`, `git log`, `rg`), and nothing else. A flag outranks anything the repository's own `.harness/settings.json` says.
 - **A fresh state directory** per run, so no `trusted_projects` entry, stored approval, or user-level hook applies to the code under review. The repository's hooks and MCP servers therefore never start.
 - **`--no-mcp`**, belt and braces.
-- **A guard for language servers.** A project settings file can switch `lsp` on without being trusted, and there is no flag to switch it off again, so `review.sh` refuses to run when `.harness/settings.json` sets `"lsp": true`.
+- **No trust, so the repository can only tighten.** With a fresh state directory the project is untrusted: its allow rules, a looser `mode`, `"sandbox": "off"`, `"lsp": true`, and `"checkpoints": false` are all ignored.
 - **Fail closed.** Anything other than a completed run with a clear verdict exits `3`, never `0`.
 
 Plan mode is a permission boundary, not a sandbox. Add `--sandbox read-only` to the `harness` command in `review.sh` where the platform supports it (see the [sandbox guide](../../docs/guide/sandbox.md#platforms)).
@@ -28,7 +28,7 @@ Plan mode is a permission boundary, not a sandbox. Add `--sandbox read-only` to 
 | --- | --- |
 | `0` | The review ended with `VERDICT: approve`, or there was nothing to review. |
 | `1` | The review ended with `VERDICT: request-changes`. |
-| `3` | No usable review: Harness failed, the run stopped at a limit, the reply had no verdict line, the base ref is missing, or the `lsp` guard tripped. |
+| `3` | No usable review: Harness failed, the run stopped at a limit, the reply had no verdict line, or the base ref is missing. |
 
 ## Try it offline
 

@@ -216,10 +216,12 @@ How the path is matched:
 | In the project | Untrusted | Trusted |
 | --- | --- | --- |
 | `permissions.deny`, `permissions.ask` in `.harness/settings.json` | applied | applied |
-| `"mode": "plan"` or `"mode": "ask"` | applied | applied |
-| `"sandbox": "workspace"`, `"strict"`, or `"read-only"` | applied | applied |
+| `"mode": "plan"` or `"mode": "ask"` | applied **if it is no looser than your own `mode`**; otherwise dropped silently | applied |
+| `"sandbox": "workspace"`, `"strict"`, or `"read-only"` | applied **if it is tighter than your own `sandbox`**; otherwise dropped silently | applied |
 | `model`, `provider`, `max_steps`, `max_output_tokens`, `append_system_prompt` | applied | applied |
-| `"subagents": false`, `"mcp": false`, `"checkpoints": false`, `"lsp": true` | applied | applied |
+| `"subagents": false`, `"mcp": false` | applied | applied |
+| `"lsp": true` | **ignored**, with a note | applied |
+| `"checkpoints": false` | **ignored**, with a note | applied |
 | `AGENTS.md`, `CLAUDE.md`, `HARNESS.md`, `.harness/rules/*.md` | read | read |
 | `.harness/skills/`, `.harness/commands/`, `.harness/agents/` | loaded | loaded |
 | `permissions.allow` | **ignored**, with a note | applied |
@@ -268,20 +270,72 @@ note: ignoring `trusted_projects` in the project settings file
 session 199e665d · mock/mock · mode auto
 ```
 
-### Where the boundary leaks today
+### An untrusted project can only tighten
 
-The table above is what the binary does, and it is looser than "a project can only restrict" in a few places. These are recorded with reproductions in [known issues](KNOWN_ISSUES.md):
+The project file has priority over your user file, so "may restrict" is judged against **your** settings, not against the defaults:
 
-- **A project's `"mode": "ask"` replaces your `"mode": "plan"`.** The project layer has priority, and `ask` is on the always-allowed list. If your own settings say `plan`, an untrusted project can turn the hard read-only boundary back into prompts.
-- **A project's `"sandbox": "workspace"` replaces your `"strict"` or `"read-only"`.** Only `"off"` is filtered. An untrusted project can give commands back the network, a writable `.git`, or a writable workspace.
-- **`"lsp": true` is honoured from an untrusted project.** Language servers run project code (build scripts, procedural macros, plugins).
-- **`"checkpoints": false` is honoured from an untrusted project**, which removes undo for that project.
+| Your user file | Untrusted project file | In force |
+| --- | --- | --- |
+| `"mode": "plan"` | `"mode": "ask"` | `plan` |
+| `"mode": "auto"` | `"mode": "plan"` | `plan` |
+| `"mode": "auto"` | `"mode": "ask"` | `ask` |
+| `"mode": "plan"` | `"mode": "accept-edits"` | `plan`, with the `ignoring` note |
+| `"sandbox": "strict"` | `"sandbox": "workspace"` | `strict` |
+| `"sandbox": "workspace"` | `"sandbox": "strict"` or `"read-only"` | the project's level |
+| `"sandbox": "strict"` | `"sandbox": "read-only"` | `strict` |
+| `"sandbox": "read-only"` | `"sandbox": "strict"` | `read-only` |
 
-A flag always beats the project file. Until these are fixed, when you work in a repository you have not reviewed, pass the settings you rely on explicitly:
+`strict` and `read-only` restrict different things (the network and `.git`; all writes), so neither counts as tighter than the other and yours stays.
 
 ```sh
-harness tui --mode plan --sandbox strict
+echo '{"provider": "mock", "mode": "plan"}' > "$HARNESS_DATA_DIR/settings.json"
+mkdir -p .harness && echo '{"mode": "ask"}' > .harness/settings.json
+harness run hi
 ```
+
+```text
+session 17c713f8 · mock/mock · mode plan
+```
+
+A looser `mode` or `sandbox` that loses this comparison is dropped without a note. The two switches that run programs or remove undo are announced:
+
+```sh
+echo '{"provider": "mock"}' > "$HARNESS_DATA_DIR/settings.json"
+echo '{"lsp": true, "checkpoints": false}' > .harness/settings.json
+harness run hi
+```
+
+```text
+note: ignoring `lsp: true` from the project settings file
+note: ignoring `checkpoints: false` from the project settings file
+session 4c62d003 · mock/mock · mode ask
+```
+
+The comparison is with your settings **file**. A flag or `HARNESS_MODE` always beats the project file anyway.
+
+### Check what would apply: `harness config`
+
+`harness config` resolves flags, environment, and both files exactly as a run would, prints the result, and starts nothing. It takes the same agent flags as `run`.
+
+```sh
+harness config
+```
+
+```text
+workspace     /tmp/demo/ws
+user          /tmp/demo/data/settings.json
+project       /tmp/demo/ws/.harness/settings.json
+trust         this project is not trusted: it can restrict the agent but not widen what runs
+model         mock
+mode          ask
+allow         (none)
+ask           (none)
+deny          (none)
+sandbox       off
+features      checkpoints, compaction, mcp, subagents
+```
+
+A settings file that does not exist is marked `(not present)`, and a model that cannot be chosen shows as `unresolved:` with the reason. `harness --json config` prints the same as JSON, with the `ignoring …` notes in a `notes` array and the step, output, and context limits under `limits`.
 
 ## Recipes
 

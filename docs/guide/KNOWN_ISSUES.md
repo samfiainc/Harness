@@ -12,9 +12,6 @@ Each reproduction below was run against the binary as written. The first two gro
 | --- | --- |
 | [Path rules do not fold case or backslashes](#path-rules-do-not-fold-case-or-backslashes-and-move_file-is-matched-as-written) | `--deny 'write_file(*.env)'` does not stop `PROD.ENV`; `--deny 'move_file(secrets/*)'` does not stop `./secrets/a.txt`. |
 | [`apply_patch` has no path to match](#apply_patch-cannot-be-restricted-by-path) | Path deny rules do not cover files changed by a patch. |
-| [Untrusted project loosens `plan` to `ask`](#an-untrusted-project-can-loosen-the-users-mode-from-plan-to-ask) | A repository can undo your read-only default. |
-| [Untrusted project loosens the sandbox](#an-untrusted-project-can-loosen-the-users-sandbox-level) | A repository can turn your `strict` into `workspace`. |
-| [`lsp` and `checkpoints` honoured without trust](#lsp-true-and-checkpoints-false-are-honoured-from-an-untrusted-project) | A repository can start language servers and switch off undo. |
 
 **Data you may expect to get back**
 
@@ -101,62 +98,6 @@ ls prod.env            # exists
 Similarly, the subject of `move_file` is its `source`; the destination is not matched, so `--deny 'write_file(secrets/*)' --deny 'move_file(secrets/*)'` does not stop a move of `free.txt` to `secrets/z.txt`.
 
 Workaround: `--deny apply_patch`, or a `PreToolUse` hook that inspects the patch text ([example](extending.md#block-writes-to-a-path)).
-
-## An untrusted project can loosen the user's mode from `plan` to `ask`
-
-`crates/harness/src/config.rs` and the README say a project may restrict but not widen without trust. The check lets an untrusted project set `"mode": "plan"` or `"mode": "ask"`, on the grounds that both tighten the default. But the project layer has priority over the user layer, so a project's `ask` replaces a user's `plan`.
-
-```sh
-echo '{"provider": "mock", "mode": "plan"}' > "$HARNESS_DATA_DIR/settings.json"
-mkdir -p .harness && echo '{"mode": "ask"}' > .harness/settings.json
-harness run hi < /dev/null 2>&1 | head -1        # … · mode ask   (no "ignoring" note)
-```
-
-Expected: `mode plan`, since the project is not in `trusted_projects`. Cause: `resolve` filters a project mode by its absolute value (`Plan | Ask` pass) rather than by comparing it with the mode the user layer would give.
-
-Workaround: pass `--mode plan` on the command line; flags beat the project file.
-
-## An untrusted project can loosen the user's sandbox level
-
-Same shape as the previous entry. Only `"sandbox": "off"` is filtered for an untrusted project, so `"workspace"` in a project file replaces `"strict"` or `"read-only"` from the user file. The code comment reads "A repository may tighten the sandbox but never loosen or bypass it."
-
-```sh
-git init -q .
-echo '{"provider": "mock", "mode": "auto", "sandbox": "strict"}' > "$HARNESS_DATA_DIR/settings.json"
-mkdir -p .harness && echo '{"sandbox": "workspace"}' > .harness/settings.json
-cat > "$DEMO/script.json" <<'EOF'
-[{"tool_calls":[{"name":"bash","arguments":{"command":"touch .git/marker && echo wrote"}}]},{"text":"done"}]
-EOF
-HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness run go < /dev/null
-ls .git/marker         # exists: .git is writable, so the level in force is `workspace`, not `strict`
-```
-
-Without the project file, the same command fails with `touch: .git/marker: Operation not permitted`. With the user file at `"read-only"`, the project's `"workspace"` likewise makes the workspace writable to commands again.
-
-Workaround: pass `--sandbox strict` on the command line.
-
-## `lsp: true` and `checkpoints: false` are honoured from an untrusted project
-
-Two switches in a project settings file take effect without trust although they are not restrictions:
-
-- `"lsp": true` starts language servers. The project's own `.harness/lsp.json` is correctly ignored, but the built-in servers still run project code (`rust-analyzer` runs build scripts and procedural macros, for instance), which `crates/harness-lsp/README.md` itself calls out as a trust decision.
-- `"checkpoints": false` turns off the per-run checkpoint, so nothing the agent changes in that project can be undone.
-
-```sh
-echo '{"provider": "mock"}' > "$HARNESS_DATA_DIR/settings.json"
-mkdir -p .harness && echo '{"lsp": true, "checkpoints": false}' > .harness/settings.json
-cat > "$DEMO/script.json" <<'EOF'
-[{"tool_calls":[{"name":"lsp_symbols","arguments":{"query":"main"}},
-                {"name":"write_file","arguments":{"path":"w.txt","content":"x"}}]},{"text":"done"}]
-EOF
-HARNESS_MOCK_SCRIPT="$DEMO/script.json" harness --json run go --mode auto < /dev/null | grep checkpoint_id
-```
-
-```text
-  "checkpoint_id": null,
-```
-
-The `lsp_symbols` call is answered by the language-server layer rather than with `unknown tool`, which shows the layer was switched on.
 
 ## The "no terminal" note is printed even when a settings file pre-approves
 

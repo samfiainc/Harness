@@ -419,7 +419,7 @@ Other facts:
 
 - Rollback restores file contents. It does not rewind the conversation: the session still contains the run, and the model still believes it made the changes. Tell it you undid them, or fork from an earlier point.
 - A checkpoint is created for every run, including runs that change nothing (`0 files`).
-- `--no-checkpoint`, or `"checkpoints": false` in settings, turns recording off. The JSON report then has `"checkpoint_id": null`.
+- `--no-checkpoint`, or `"checkpoints": false` in your settings or a trusted project's, turns recording off. The JSON report then has `"checkpoint_id": null`.
 - Checkpoints are never deleted automatically. They live under `<data dir>/checkpoints/` and can be removed by hand.
 - Rollback and git are independent. Rollback does not touch the index or create commits.
 

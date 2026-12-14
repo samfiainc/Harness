@@ -177,7 +177,7 @@ Rules:
 - The directory must be an absolute path that exists. `~` is expanded by your shell on the command line but **not** inside `settings.json`; write the full path there.
 - It applies to `workspace` and `strict`. With `read-only` it is ignored: the command above fails with `Operation not permitted`.
 - Without `--sandbox` it has no effect and is not an error.
-- A [project settings file](configuration.md#project-trust) cannot add writable directories or turn the sandbox off unless you trust the project. It can always make the sandbox stricter.
+- A [project settings file](configuration.md#project-trust) cannot add writable directories or turn the sandbox off unless you trust the project. It can make the sandbox stricter than your own setting, never looser.
 
 Mistakes are caught before anything runs:
 

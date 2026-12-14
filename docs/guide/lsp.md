@@ -5,7 +5,7 @@ With `--lsp`, Harness runs language servers for the workspace. That gives the mo
 - **compiler errors right after an edit**, appended to the edit's result, so a mistake is caught in the same step instead of at the next build;
 - **navigation by meaning**: definitions, references, types, outlines, and rename previews, instead of text search.
 
-It is off by default. Turn it on with `--lsp` or `"lsp": true` in [`settings.json`](configuration.md).
+It is off by default. Turn it on with `--lsp` or `"lsp": true` in [`settings.json`](configuration.md). In a project's own settings file, `"lsp": true` counts only if you [trust the project](configuration.md#project-trust); otherwise it is ignored with a note.
 
 The examples on this page are real output from `clangd` on a ten-line C file, driven through the binary with the scripted provider. `clangd` is the one built-in server that was installed on the machine used; the other built-in definitions come from the code and were not run. The project has not yet verified real servers beyond that; see [`crates/harness-lsp`](../../crates/harness-lsp/README.md).
 

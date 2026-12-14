@@ -525,8 +525,34 @@ rm "$D/settings.json"
 echo '{"provider": "mock", "mode": "plan"}' > "$D/settings.json"
 echo '{"mode": "ask"}' > "$W/.harness/settings.json"
 h run hi
-check "an untrusted project loosens plan to ask (known issue)" "mode ask"
+check "an untrusted project cannot loosen plan to ask" "· mock/mock · mode plan"
+echo '{"provider": "mock", "mode": "auto"}' > "$D/settings.json"
+h run hi
+check "an untrusted project can tighten auto to ask" "· mock/mock · mode ask"
+echo '{"provider": "mock", "sandbox": "strict"}' > "$D/settings.json"
+echo '{"sandbox": "workspace"}' > "$W/.harness/settings.json"
+h config
+check "an untrusted project cannot loosen the sandbox" "sandbox       strict"
+check "config: reports the trust state" "trust         this project is not trusted: it can restrict the agent but not widen what runs"
+echo '{"provider": "mock", "sandbox": "workspace"}' > "$D/settings.json"
+echo '{"sandbox": "strict"}' > "$W/.harness/settings.json"
+h config
+check "an untrusted project can tighten the sandbox" "sandbox       strict"
+echo '{"provider": "mock"}' > "$D/settings.json"
+echo '{"lsp": true, "checkpoints": false}' > "$W/.harness/settings.json"
+call '{"name":"lsp_symbols","arguments":{"query":"main"}}' --json
+check "untrusted: checkpoints stay on" '"checkpoint_id": "'
+hs run go
+check "untrusted: lsp ignored" 'note: ignoring `lsp: true` from the project settings file'
+check "untrusted: checkpoints: false ignored" 'note: ignoring `checkpoints: false` from the project settings file'
+check "untrusted: the lsp tools are absent" "unknown tool: lsp_symbols"
+printf '{"provider": "mock", "trusted_projects": ["%s"]}' "$W" > "$D/settings.json"
+hs --json run go
+check "trusted: checkpoints: false applies" '"checkpoint_id": null'
 rm "$D/settings.json" "$W/.harness/settings.json"
+h config --provider mock
+check "config: a missing file is marked" "settings.json (not present)"
+check "config: default features" "features      checkpoints, compaction, mcp, subagents"
 
 # Write the script with bash_call, then run it again with a credential-like
 # variable in the environment and read the result back from the transcript.

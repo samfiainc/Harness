@@ -30,14 +30,6 @@ if [ -z "${HARNESS_DATA_DIR:-}" ]; then
 fi
 report=${REVIEW_REPORT:-$(mktemp)}
 
-# A project settings file may switch language servers on without trust, and
-# language servers run project code (see docs/guide/KNOWN_ISSUES.md). There is
-# no flag to switch them back off, so refuse to review such a change.
-if [ -f .harness/settings.json ] && grep -Eq '"lsp"[[:space:]]*:[[:space:]]*true' .harness/settings.json; then
-    echo "review.sh: .harness/settings.json enables \"lsp\"; refusing to run on untrusted code" >&2
-    exit 3
-fi
-
 if ! git rev-parse --verify --quiet "$base^{commit}" > /dev/null; then
     echo "review.sh: base ref '$base' does not exist here; fetch it first (git fetch origin main)" >&2
     exit 3
