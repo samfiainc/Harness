@@ -77,7 +77,7 @@ pub fn extract_symbols(language: Language, source: &[u8]) -> Vec<Symbol> {
                     let qualified = qualify(&scope, &name);
                     let kind = if node.kind() == "struct_specifier" { "struct" } else { "class" };
                     push_symbol(&mut symbols, node, kind, qualified.clone());
-                    types.insert(qualified.clone());
+                    types.insert(without_template_arguments(&qualified));
                     child_scope = qualified;
                     child_type_scope = true;
                 }
@@ -89,12 +89,14 @@ pub fn extract_symbols(language: Language, source: &[u8]) -> Vec<Symbol> {
             }
             "function_definition" => {
                 if let Some(name_node) = function_name_node(node)
-                    && let Some(name) = node_text(name_node, source)
+                    && let Some(name) = function_name_text(name_node, source)
                 {
                     let qualified = qualify(&scope, &name);
                     let is_method = type_scope
-                        || explicit_qualifier(name_node, source)
-                            .is_some_and(|qualifier| types.contains(&qualify(&scope, &qualifier)));
+                        || explicit_qualifier(name_node, source).is_some_and(|qualifier| {
+                            let qualifier = qualify(&scope, &qualifier);
+                            types.contains(&without_template_arguments(&qualifier))
+                        });
                     push_symbol(
                         &mut symbols,
                         node,
@@ -178,20 +180,74 @@ fn declarator_child(node: Node<'_>) -> Option<Node<'_>> {
     })
 }
 
+fn function_name_text(name: Node<'_>, source: &[u8]) -> Option<String> {
+    let unqualified = unqualified_name_node(name)?;
+    let terminal = if unqualified.kind() == "operator_cast" {
+        conversion_operator_text(unqualified, source)?
+    } else {
+        node_text(unqualified, source)?
+    };
+    if unqualified == name {
+        return Some(terminal);
+    }
+
+    let prefix = source.get(name.start_byte()..unqualified.start_byte())?;
+    let prefix = std::str::from_utf8(prefix).ok()?.trim();
+    Some(format!("{prefix}{terminal}"))
+}
+
+fn unqualified_name_node(mut name: Node<'_>) -> Option<Node<'_>> {
+    for _ in 0..MAX_TREE_DEPTH {
+        if name.kind() != "qualified_identifier" {
+            return Some(name);
+        }
+        name = name.child_by_field_name("name")?;
+    }
+    None
+}
+
+fn conversion_operator_text(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut end = node.end_byte();
+    let mut current = node.child_by_field_name("declarator");
+    for _ in 0..MAX_TREE_DEPTH {
+        let Some(declarator) = current else {
+            break;
+        };
+        if declarator.kind() == "abstract_function_declarator" {
+            end = declarator.start_byte();
+            break;
+        }
+        current = declarator.child_by_field_name("declarator");
+    }
+    let text = std::str::from_utf8(source.get(node.start_byte()..end)?).ok()?.trim();
+    if text.is_empty() || text.chars().count() > MAX_SYMBOL_NAME_CHARS {
+        return None;
+    }
+    Some(text.to_owned())
+}
+
 fn explicit_qualifier(name: Node<'_>, source: &[u8]) -> Option<String> {
     if name.kind() != "qualified_identifier" {
         return None;
     }
-    let mut unqualified = name;
-    for _ in 0..MAX_TREE_DEPTH {
-        if unqualified.kind() != "qualified_identifier" {
-            break;
-        }
-        unqualified = unqualified.child_by_field_name("name")?;
-    }
+    let unqualified = unqualified_name_node(name)?;
     let prefix = source.get(name.start_byte()..unqualified.start_byte())?;
     let qualifier = std::str::from_utf8(prefix).ok()?.trim();
     Some(qualifier.trim_end_matches("::").trim().to_owned())
+}
+
+fn without_template_arguments(name: &str) -> String {
+    let mut depth = 0_usize;
+    let mut result = String::with_capacity(name.len());
+    for character in name.chars() {
+        match character {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => result.push(character),
+            _ => {}
+        }
+    }
+    result
 }
 
 fn qualify(scope: &str, name: &str) -> String {
@@ -199,7 +255,7 @@ fn qualify(scope: &str, name: &str) -> String {
     if let Some(global) = name.strip_prefix("::") {
         return global.trim_start().to_owned();
     }
-    if scope.is_empty() || name == scope || name.starts_with(&format!("{scope}::")) {
+    if scope.is_empty() || name.starts_with(&format!("{scope}::")) {
         name.to_owned()
     } else {
         format!("{scope}::{name}")
@@ -287,6 +343,19 @@ void free_function() {}
     }
 
     #[test]
+    fn extracts_function_pointer_returning_functions() {
+        let source = br#"
+int apply(int value) { return value; }
+int (*select_handler(int kind))(int) { return kind ? apply : 0; }
+"#;
+
+        let symbols = extract_symbols(Language::C, source);
+        let actual =
+            symbols.iter().map(|symbol| (symbol.kind, symbol.name.as_str())).collect::<Vec<_>>();
+        assert_eq!(actual, vec![("function", "apply"), ("function", "select_handler")]);
+    }
+
+    #[test]
     fn distinguishes_out_of_line_methods_from_namespace_functions() {
         let source = br#"
 namespace ns {
@@ -307,6 +376,59 @@ void ns::helper() {}
                 ("class", "ns::Engine"),
                 ("method", "ns::Engine::start"),
                 ("function", "ns::helper"),
+            ]
+        );
+    }
+
+    #[test]
+    fn qualifies_out_of_line_template_methods() {
+        let source = br#"
+template <typename T> class Box {
+public:
+    Box() {}
+    T value() const { return T{}; }
+};
+template <typename T> Box<T>::Box() {}
+template <typename T> T Box<T>::value() const { return T{}; }
+"#;
+
+        let symbols = extract_symbols(Language::Cpp, source);
+        let actual =
+            symbols.iter().map(|symbol| (symbol.kind, symbol.name.as_str())).collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            vec![
+                ("class", "Box"),
+                ("method", "Box::Box"),
+                ("method", "Box::value"),
+                ("method", "Box<T>::Box"),
+                ("method", "Box<T>::value"),
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_operator_methods_and_nested_namespaces() {
+        let source = br#"
+namespace outer::inner {
+struct Stream {
+    bool operator==(const Stream &other) const { return this == &other; }
+    operator bool() const;
+};
+Stream::operator bool() const { return true; }
+}
+"#;
+
+        let symbols = extract_symbols(Language::Cpp, source);
+        let actual =
+            symbols.iter().map(|symbol| (symbol.kind, symbol.name.as_str())).collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            vec![
+                ("namespace", "outer::inner"),
+                ("struct", "outer::inner::Stream"),
+                ("method", "outer::inner::Stream::operator=="),
+                ("method", "outer::inner::Stream::operator bool"),
             ]
         );
     }
