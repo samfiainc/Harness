@@ -686,6 +686,8 @@ pub struct TranscriptView {
     area: Rect,
     /// Entry index drawn on each viewport row of the last frame.
     rows: Vec<Option<usize>>,
+    /// First transcript line of each entry in the last frame.
+    tops: Vec<usize>,
 }
 
 impl TranscriptView {
@@ -717,6 +719,12 @@ impl TranscriptView {
         self.rows.get(usize::from(row - self.area.y)).copied().flatten()
     }
 
+    /// The transcript line an entry started at in the last frame, for jumping to it.
+    #[must_use]
+    pub(crate) fn entry_top(&self, index: usize) -> Option<usize> {
+        self.tops.get(index).copied()
+    }
+
     fn gap_after(transcript: &[TranscriptEntry], index: usize) -> usize {
         match (transcript.get(index), transcript.get(index + 1)) {
             (_, None) => 0,
@@ -731,6 +739,7 @@ impl TranscriptView {
     pub(crate) fn draw(&mut self, frame: &mut Frame, area: Rect, state: &mut AppState) {
         self.area = area;
         self.rows.clear();
+        self.tops.clear();
         if area.width == 0 || area.height == 0 {
             return;
         }
@@ -825,12 +834,11 @@ impl TranscriptView {
             return;
         }
 
-        let total: usize = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(index, cached)| cached.height + Self::gap_after(transcript, index))
-            .sum();
+        let mut total = 0;
+        for (index, cached) in self.entries.iter().enumerate() {
+            self.tops.push(total);
+            total += cached.height + Self::gap_after(transcript, index);
+        }
         let max_offset = total.saturating_sub(height);
         let transcript_len = transcript.len();
         state.scroll_mut().set_max_offset(max_offset);

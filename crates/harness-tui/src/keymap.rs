@@ -203,6 +203,8 @@ pub(crate) enum KeyAction {
     ScrollBottom,
     ScrollLineUp,
     ScrollLineDown,
+    PreviousPrompt,
+    NextPrompt,
     // Prompt.
     Newline,
     Submit,
@@ -326,6 +328,18 @@ pub(crate) const BINDINGS: &[Binding] = &[
     bind(Global, &[any(PageDown)], KeyAction::PageDown, "scroll the transcript down a page"),
     bind(Global, &[ctrl_key(Home)], KeyAction::ScrollTop, "jump to the top of the transcript"),
     bind(Global, &[ctrl_key(End)], KeyAction::ScrollBottom, "follow the end of the transcript"),
+    bind(
+        Global,
+        &[alt_key(Up), ctrl_key(Up)],
+        KeyAction::PreviousPrompt,
+        "jump to the previous prompt you sent",
+    ),
+    bind(
+        Global,
+        &[alt_key(Down), ctrl_key(Down)],
+        KeyAction::NextPrompt,
+        "jump to the next prompt you sent",
+    ),
     bind(Global, &[shift_key(Up)], KeyAction::ScrollLineUp, "scroll up one line"),
     bind(Global, &[shift_key(Down)], KeyAction::ScrollLineDown, "scroll down one line"),
     // --- prompt -----------------------------------------------------------------------

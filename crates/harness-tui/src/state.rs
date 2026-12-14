@@ -259,6 +259,12 @@ impl ScrollState {
         self.up(usize::MAX);
     }
 
+    /// Scrolls to an absolute line, clamped to the end (where following resumes).
+    pub fn set_offset(&mut self, offset: usize) {
+        self.offset = offset.min(self.max_offset);
+        self.follow = self.offset == self.max_offset;
+    }
+
     pub fn bottom(&mut self) {
         self.follow = true;
         self.offset = self.max_offset;
@@ -2457,6 +2463,10 @@ mod tests {
         assert_eq!(scroll.offset(), 0, "a scrolled-up view stays put as content grows");
         scroll.bottom();
         assert!(scroll.is_following());
+        scroll.set_offset(12);
+        assert_eq!((scroll.offset(), scroll.is_following()), (12, false));
+        scroll.set_offset(10_000);
+        assert_eq!((scroll.offset(), scroll.is_following()), (30, true));
         let mut empty = ScrollState::following();
         empty.up(3);
         assert!(empty.is_following(), "scrolling up with nothing above keeps following");

@@ -52,7 +52,7 @@ pub(crate) fn handle_event(
         TerminalEvent::Key(key)
             if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
         {
-            handle_key(key, state, view.page_height())
+            handle_key(key, state, view)
         }
         TerminalEvent::Paste(pasted) => {
             paste(state, &pasted);
@@ -111,11 +111,11 @@ fn paste(state: &mut AppState, pasted: &str) {
     state.refresh_completion();
 }
 
-fn handle_key(key: KeyEvent, state: &mut AppState, page_height: usize) -> Action {
+fn handle_key(key: KeyEvent, state: &mut AppState, view: &TranscriptView) -> Action {
     // Esc Esc clears the prompt: any other key in between disarms the first Esc.
     let escape_armed = state.escape_armed();
     state.set_escape_armed(false);
-    let action = dispatch_key(key, state, page_height);
+    let action = dispatch_key(key, state, view);
     if escape_armed && state.escape_armed() {
         // The second Esc in a row.
         state.set_escape_armed(false);
@@ -126,14 +126,14 @@ fn handle_key(key: KeyEvent, state: &mut AppState, page_height: usize) -> Action
     action
 }
 
-fn dispatch_key(key: KeyEvent, state: &mut AppState, page_height: usize) -> Action {
+fn dispatch_key(key: KeyEvent, state: &mut AppState, view: &TranscriptView) -> Action {
     let prompt_empty = state.input().is_empty();
     let find = |context| keymap::lookup(context, &key, prompt_empty);
 
     // The help overlay scrolls with the keys that otherwise scroll the transcript.
     if *state.overlay() == Overlay::Help && state.approval().is_none() {
         if let Some(action) = find(Context::Help).or_else(|| find(Context::Global)) {
-            return perform(action, key, state, page_height);
+            return perform(action, key, state, view);
         }
         state.set_overlay(Overlay::None);
         return Action::None;
@@ -142,7 +142,7 @@ fn dispatch_key(key: KeyEvent, state: &mut AppState, page_height: usize) -> Acti
     let modal = state.approval().is_some() || *state.overlay() != Overlay::None;
     if !modal && state.history_search().is_some() {
         if let Some(action) = find(Context::Search).or_else(|| find(Context::Global)) {
-            return perform(action, key, state, page_height);
+            return perform(action, key, state, view);
         }
         if let KeyCode::Char(character) = key.code
             && !key
@@ -157,13 +157,13 @@ fn dispatch_key(key: KeyEvent, state: &mut AppState, page_height: usize) -> Acti
         state.dismiss_completion();
     }
     if let Some(action) = find(Context::Global) {
-        return perform(action, key, state, page_height);
+        return perform(action, key, state, view);
     }
     if let Some(modal) = state.approval() {
         let context =
             if modal.feedback().is_some() { Context::Feedback } else { Context::Approval };
         return match find(context) {
-            Some(action) => perform(action, key, state, page_height),
+            Some(action) => perform(action, key, state, view),
             None => {
                 type_into_feedback(key, state);
                 Action::None
@@ -172,7 +172,7 @@ fn dispatch_key(key: KeyEvent, state: &mut AppState, page_height: usize) -> Acti
     }
     if matches!(state.overlay(), Overlay::Sessions(_)) {
         return match find(Context::Sessions) {
-            Some(action) => perform(action, key, state, page_height),
+            Some(action) => perform(action, key, state, view),
             None => {
                 if let (Overlay::Sessions(picker), KeyCode::Char(character)) =
                     (state.overlay_mut(), key.code)
@@ -187,10 +187,10 @@ fn dispatch_key(key: KeyEvent, state: &mut AppState, page_height: usize) -> Acti
     if state.completion().is_some()
         && let Some(action) = find(Context::Completion)
     {
-        return perform(action, key, state, page_height);
+        return perform(action, key, state, view);
     }
     match find(Context::Prompt) {
-        Some(action) => perform(action, key, state, page_height),
+        Some(action) => perform(action, key, state, view),
         None => {
             if let KeyCode::Char(character) = key.code
                 && !key
@@ -221,8 +221,13 @@ fn type_into_feedback(key: KeyEvent, state: &mut AppState) {
 }
 
 /// Carries out a bound key's action.
-fn perform(action: KeyAction, key: KeyEvent, state: &mut AppState, page_height: usize) -> Action {
-    let page = page_height.saturating_sub(1).max(1);
+fn perform(
+    action: KeyAction,
+    key: KeyEvent,
+    state: &mut AppState,
+    view: &TranscriptView,
+) -> Action {
+    let page = view.page_height().saturating_sub(1).max(1);
     // Whether the prompt's text or cursor changed, so the completion popup must follow.
     let mut edited = false;
     match action {
@@ -248,6 +253,8 @@ fn perform(action: KeyAction, key: KeyEvent, state: &mut AppState, page_height: 
         KeyAction::ScrollBottom => state.scroll_mut().bottom(),
         KeyAction::ScrollLineUp => state.scroll_mut().up(1),
         KeyAction::ScrollLineDown => state.scroll_mut().down(1),
+        KeyAction::PreviousPrompt => jump_to_prompt(state, view, false),
+        KeyAction::NextPrompt => jump_to_prompt(state, view, true),
 
         // --- prompt ---
         KeyAction::Newline => {
@@ -451,6 +458,30 @@ fn perform(action: KeyAction, key: KeyEvent, state: &mut AppState, page_height: 
         state.refresh_completion();
     }
     Action::None
+}
+
+/// Scrolls so the previous (or next) prompt the user sent is at the top of the
+/// transcript. Past the last prompt, "next" returns to following the end.
+fn jump_to_prompt(state: &mut AppState, view: &TranscriptView, forward: bool) {
+    let offset = state.scroll().offset();
+    let mut prompts = state
+        .transcript()
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            matches!(entry, crate::TranscriptEntry::Message { role: harness_core::Role::User, .. })
+        })
+        .filter_map(|(index, _)| view.entry_top(index));
+    let target = if forward {
+        prompts.find(|top| *top > offset)
+    } else {
+        prompts.take_while(|top| *top < offset).last()
+    };
+    match target {
+        Some(top) => state.scroll_mut().set_offset(top),
+        None if forward => state.scroll_mut().bottom(),
+        None => {}
+    }
 }
 
 fn submit(state: &mut AppState) -> Action {
@@ -696,6 +727,61 @@ mod tests {
         key(&mut state, KeyCode::Home);
         assert_eq!(state.input().cursor(), 0, "Home edits when there is input");
         assert!(state.scroll().is_following());
+    }
+
+    #[test]
+    fn alt_arrows_jump_between_the_prompts_the_user_sent() {
+        let (session, mut state, mut view) = setup();
+        let mut sequence = 0;
+        for turn in 0..4 {
+            for (user, lines) in [(true, 1), (false, 12)] {
+                sequence += 1;
+                let text: String =
+                    (0..lines).map(|line| format!("turn {turn} line {line}\n\n")).collect();
+                let message =
+                    if user { Message::user(text.trim()) } else { Message::assistant(text.trim()) };
+                state.apply(Event::new(session.id, sequence, EventKind::Message(message)));
+            }
+        }
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        let mut top_row = |state: &mut AppState, view: &mut TranscriptView| {
+            terminal.draw(|frame| view.draw(frame, frame.area(), state)).unwrap();
+            let buffer = terminal.backend().buffer();
+            // The last column is the scrollbar.
+            (0..39).map(|column| buffer[(column, 0)].symbol()).collect::<String>().trim().to_owned()
+        };
+        top_row(&mut state, &mut view);
+        assert!(state.scroll().is_following());
+
+        let jump = |state: &mut AppState, view: &TranscriptView, code, modifiers| {
+            handle_event(TerminalEvent::Key(KeyEvent::new(code, modifiers)), state, view)
+        };
+        for turn in (0..4).rev() {
+            jump(&mut state, &view, KeyCode::Up, KeyModifiers::ALT);
+            assert_eq!(top_row(&mut state, &mut view), format!("❯ turn {turn} line 0"));
+            assert!(!state.scroll().is_following());
+        }
+        jump(&mut state, &view, KeyCode::Up, KeyModifiers::ALT);
+        assert_eq!(state.scroll().offset(), 0, "nothing earlier: it stays at the first prompt");
+
+        jump(&mut state, &view, KeyCode::Down, KeyModifiers::CONTROL);
+        assert_eq!(top_row(&mut state, &mut view), "❯ turn 1 line 0");
+        // From the middle of an answer, "previous" is the prompt that asked for it.
+        state.scroll_mut().down(5);
+        jump(&mut state, &view, KeyCode::Up, KeyModifiers::CONTROL);
+        assert_eq!(top_row(&mut state, &mut view), "❯ turn 1 line 0");
+        for _ in 0..3 {
+            jump(&mut state, &view, KeyCode::Down, KeyModifiers::ALT);
+            top_row(&mut state, &mut view);
+        }
+        assert!(state.scroll().is_following(), "past the last prompt it follows the end again");
+        assert!(state.input().is_empty());
+
+        // Before the first frame there is no layout to jump through: nothing happens.
+        let (_, mut fresh, unseen) = setup();
+        fresh.apply(Event::new(fresh.session_id(), 1, EventKind::Message(Message::user("hi"))));
+        jump(&mut fresh, &unseen, KeyCode::Up, KeyModifiers::ALT);
+        assert!(fresh.scroll().is_following());
     }
 
     #[test]
